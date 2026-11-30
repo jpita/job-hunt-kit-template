@@ -1,8 +1,8 @@
 # Job hunt kit
 
-A Claude Code setup for your remote job search. Any role, any location you can legally work from.
+A Claude Code or Codex setup for your remote job search. Any role, any location you can legally work from.
 
-- **job-fit skill**: paste a job ad or link. Claude researches the company, scores your fit against your real history, and gives GO / GO WITH CAVEATS / SKIP.
+- **job-fit skill**: paste a job ad or link. Your selected agent researches the company, scores your fit against your real history, and gives GO / GO WITH CAVEATS / SKIP.
 - **CV builder**: one file of facts, a few focus CVs, ATS-safe PDFs, and a check that fails on repeated claims or tools you never used.
 - **Daily scan**: reads public Greenhouse, Lever and Ashby job boards every morning, and Google through your Chrome. Ranks matches in a local report page.
 
@@ -47,11 +47,11 @@ Tokens are the provider-reported units of input and generated text, including th
 
 ## Start
 
-Clone it, open Claude Code in the folder, and say:
+Clone it, open Claude Code or Codex in the folder, and say:
 
     Read SETUP.md and set me up.
 
-Nothing is filled in. Claude interviews you: your role, your location and work rights, your full work history, what you want and what you don't. Have a CV/resume on hand (paste it, or point Claude at the file) and it will pre-fill answers from it for you to confirm, instead of asking everything cold.
+Nothing is filled in. Your agent interviews you: your role, your location and work rights, your full work history, what you want and what you don't. Have a CV/resume on hand (paste it, or point the agent at the file) and it will pre-fill answers from it for you to confirm, instead of asking everything cold.
 
 ## Layout
 

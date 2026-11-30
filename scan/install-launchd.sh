@@ -11,23 +11,23 @@ SCAN_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(dirname "$SCAN_DIR")"
 STATE="${JOBKIT_ME:-$REPO/me}/scan"
 PYTHON="$(command -v python3 || true)"
-CLAUDE="$(command -v claude || true)"
+PROVIDER=$("$PYTHON" "$SCAN_DIR/scan_agent.py" provider) || exit 1
+AGENT=$(command -v "$PROVIDER") || { echo "Install $PROVIDER before scheduling the scan."; exit 1; }
 HOUR="${HOUR:-8}"
 MINUTE="${MINUTE:-12}"
 USER_ID="$(whoami)"
 DEST="$HOME/Library/LaunchAgents"
 
 [ -n "$PYTHON" ] || { echo "python3 not found on PATH"; exit 1; }
-[ -n "$CLAUDE" ] || echo "warning: claude not found on PATH. The Google step will be skipped."
 [ -f "$REPO/me/search.py" ] || [ -n "${JOBKIT_ME:-}" ] || { echo "me/search.py missing. Run: cp -R templates/me me"; exit 1; }
 
 mkdir -p "$DEST" "$STATE"
-PATHS="$(dirname "$PYTHON"):$(dirname "${CLAUDE:-/usr/bin/true}"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+PATHS="$(dirname "$PYTHON"):$(dirname "$AGENT"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 for kind in job-scan job-scan-server; do
   label="com.$USER_ID.$kind"
   sed -e "s|__LABEL__|$label|g" -e "s|__REPO__|$REPO|g" -e "s|__STATE__|$STATE|g" \
-      -e "s|__PYTHON__|$PYTHON|g" -e "s|__CLAUDE__|$CLAUDE|g" -e "s|__HOME__|$HOME|g" \
+      -e "s|__PYTHON__|$PYTHON|g" -e "s|__HOME__|$HOME|g" \
       -e "s|__PATH__|$PATHS|g" -e "s|__HOUR__|$HOUR|g" -e "s|__MINUTE__|$MINUTE|g" \
       "$SCAN_DIR/launchd/$kind.plist.template" > "$DEST/$label.plist"
   echo "wrote $DEST/$label.plist"

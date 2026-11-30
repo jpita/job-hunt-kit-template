@@ -9,7 +9,6 @@ REPO="$(dirname "$SCAN_DIR")"
 ME="${JOBKIT_ME:-$REPO/me}"
 STATE="$ME/scan"
 REPORT="$STATE/report.html"
-CLAUDE_BIN="${CLAUDE_BIN:-$(command -v claude)}"
 PY="${PYTHON:-$(command -v python3)}"
 
 mkdir -p "$STATE"
@@ -40,24 +39,14 @@ STARTED=$("$PY" -c 'import runlog; print(runlog.now())') || exit 1
 # gives every board a weekly refresh, and a Google block costs the Google half only.
 "$PY" scan.py --slice >>"$STATE/board-slice.log" 2>>"$STATE/board-slice.err.log" || STATUS=1
 
-AUTOMATION_PROMPT="Run the unattended daily job scan. Read and follow $SCAN_DIR/DAILY-AUTOMATION.md exactly. Use the connected Chrome session for Google and do all harvesting, validation, Python processing, and report verification yourself. Board discovery and the board rotation have already run, so do not run discover.py or scan.py. The wrapper opens the report after you exit, so do not open it. Finish with a concise summary of new viable jobs or state that there were none."
-
-if [ -z "$CLAUDE_BIN" ]; then
-  echo "claude not found on PATH, skipping the Google step" >&2
-  STATUS=1
-else
-  /usr/bin/caffeinate -i "$CLAUDE_BIN" \
-    --print \
-    --chrome \
-    --no-session-persistence \
-    --dangerously-skip-permissions \
-    "$AUTOMATION_PROMPT" || STATUS=1
-fi
+/usr/bin/caffeinate -i "$PY" scan_agent.py harvest || STATUS=1
 
 "$PY" verify.py --bucket clean --bucket check --bucket level >>"$STATE/verification.log" 2>&1 || STATUS=1
 if "$PY" -c 'import config, sys; sys.exit(0 if getattr(config.S, "GMAIL_CHECK", False) else 1)'; then
   "$PY" gmail_check.py >>"$STATE/gmail-check.log" 2>&1 || STATUS=1
 fi
+
+"$PY" scan_agent.py review >>"$STATE/posting-review.log" 2>&1 || STATUS=1
 
 # Rebuild the report whatever the browser did, so the board results show
 # even when Google was blocked.

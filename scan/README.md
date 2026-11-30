@@ -7,7 +7,7 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 - Reads the public job boards (Ashby, Greenhouse, Lever) of about 900 companies.
 - Reads a seventh of the boards each day, so each board refreshes weekly.
 - Finds new boards through GitHub code search (`discover.py`, needs `gh` logged in).
-- Searches Google for more job pages, through your Chrome, driven by Claude.
+- Searches Google for more job pages, through your Chrome, using the agent and model chosen during setup.
 - Sorts every job into lists: Clean, Worth a glance, One level down, Wrong kind of role, Wrong country.
 - Never deletes a job. It only moves it between lists.
 - Sends a macOS notification only when there is a new job worth reading, or a scan failed.
@@ -16,12 +16,12 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 
 - macOS.
 - Python 3 (standard library only).
-- Claude Code with the Claude in Chrome extension for Google search. Optional application-history checks also require Gmail connected to Claude Code.
+- Claude Code with Claude in Chrome, or Codex CLI with its Chrome extension and the `cua_repl` connection available. Optional application-history checks also require Gmail connected to Claude Code.
 - Optional: `gh` CLI, logged in, for board discovery.
 
 ## Set up
 
-1. `cp -R templates/me me` at the repo root, if `me/` does not exist.
+1. Run `./setup.sh` at the repo root and select your scanner provider and model.
 2. Edit `me/search.py`. Each key has a comment. Set your role, level, places and queries.
 3. Try it: `python3 scan/scan.py --slice`, then `python3 scan/report.py`.
 4. Open `me/scan/report.html`.
@@ -47,6 +47,12 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 | `python3 scan/rejudge.py` | Apply it |
 | `python3 scan/notify.py --dry` | Show what the notification would say |
 
+## Choose the scanner agent
+
+Run `./setup.sh` from the kit root to choose Claude Code or Codex and enter a model ID. Press Enter at the model prompt to use that CLI’s default. Existing installations can run the same setup. After switching providers, rerun `scan/install-launchd.sh --load` if you use the daily schedule.
+
+The selected agent uses your connected Chrome profile for Google discovery. If the Codex CLI reports that its browser access host is unavailable, open the kit in Codex Desktop and ask it to follow `scan/DAILY-AUTOMATION.md` using its connected Chrome profile. Then run the manual posting review below. After link verification and any Gmail checks, it reviews open postings against `me/preferences.md`. It uses saved posting text when available and requests missing text through the same agent’s Chrome connection. The dashboard shows the resulting category, reason, and a quotation. Unreadable postings and failed reviews stay visible for retry. Run `python3 scan/scan_agent.py review` for a manual review. The first run can review the existing backlog. Later runs reuse completed reviews until the posting, preferences, provider, or model changes.
+
 ## Verify links and check application history
 
 The daily scan rechecks links in Clean, Worth a glance, and One level down. It checks public posting pages and supported board APIs. A working replacement opens from the job title. Inconclusive checks leave the job available for review. To preview the results without saving them, run `python3 scan/verify.py --bucket clean --dry-run`. Use `--all` to check every open row.
@@ -71,4 +77,4 @@ The dashboard sorts each list when you click a column heading. High salary ads s
 - Good jobs in "Wrong kind of role": widen `ROLE_GATE`.
 - Good jobs in "Wrong country": add the place to `HOME_PLACES` or its code to `HOME_COUNTRY_CODES`.
 - After each change, run `python3 scan/rejudge.py --dry`, then `python3 scan/rejudge.py`.
-- In the report, "wrong list" reports go to `me/scan/rule-reports.json`. Ask Claude to read them and fix `me/search.py`.
+- In the report, "wrong list" reports go to `me/scan/rule-reports.json`. Ask your agent to read them and fix `me/search.py`.

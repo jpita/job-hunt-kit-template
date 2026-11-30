@@ -33,7 +33,7 @@ PAGE = HERE / "report.html"
 ASIDE = HERE / "report-rejected.html"
 # Any of these changing means the page is out of date.
 WATCH = [HERE / n for n in ("board-seen.json", "google-seen.json",
-         "feedback.json", "rule-reports.json", "runs.json", "gmail-applications.json", "link-checks.json", "salary-boards.json", "salary-rates.json")] + [
+         "feedback.json", "rule-reports.json", "runs.json", "gmail-applications.json", "link-checks.json", "posting-reviews.json", "salary-boards.json", "salary-rates.json")] + [
          CODE / n for n in ("report.py", "rules.py", "judge.py", "rank.py",
          "marks.py")] + [config.FILE]
 ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]")

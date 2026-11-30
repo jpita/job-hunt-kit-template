@@ -3,7 +3,7 @@
 Run this once a day. Paths are relative to the repo root.
 All state and output is in `me/scan/`.
 
-1. Use the connected Chrome session (Claude in Chrome). Do not use a generic web search or background HTTP requests for Google.
+1. Use the connected Chrome session provided by the scanner agent selected during setup. Do not use a generic web search or background HTTP requests for Google.
 2. Run `python3 scan/queries.py`. Inject its output into the Google tab, then inject `scan/harvest-google.js`.
 3. For each URL in `window._queries()`: navigate to it, run `window._page()`, follow the real **Next** link. Wait about 10 seconds between navigations. Read at most five result pages per query.
 4. If Google shows `/sorry/` or "unusual traffic", stop the browser part at once. Do not retry. Run `python3 scan/runlog.py google --blocked`, then `python3 scan/report.py`, and report the block.

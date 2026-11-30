@@ -1,4 +1,4 @@
-# Setup (instructions for Claude)
+# Set up the job hunt kit
 
 This kit starts empty. Your job: interview the user for every fact below, then fill `me/` from
 their answers. Never invent or assume a fact they did not give you.
@@ -10,8 +10,8 @@ not proceed past the interview until every question below is answered or explici
 
 ## 1. Install
 
-- Run `./setup.sh`. It copies `templates/me/` to `me/`, makes `me/.venv` with reportlab, and
-  links the skill into `~/.claude/skills/job-fit`.
+- Ask which scanner provider to use (Claude Code or Codex) and which model ID to pass. The user can choose their CLI’s default model. Run `./setup.sh --provider PROVIDER --model "MODEL"` with their answers. For the CLI default, omit `--model`. Running `./setup.sh` in a terminal prompts for both choices.
+- Setup saves the choices in `me/agent.json`, installs the job-fit skill for the selected agent, and prepares the CV builder. Rerun setup to switch providers or models.
 - Fix anything it prints as MISSING. Ask before installing software.
 
 ## 2. The interview
@@ -90,12 +90,11 @@ Write the interview into, in this order:
 - Ask before the first run. Then run `me/.venv/bin/python scan/scan.py --slice` and
   `me/.venv/bin/python scan/report.py`, and open `me/scan/report.html`.
 - Ask before installing the daily schedule: `scan/install-launchd.sh --load`.
-- The Google step needs Claude Code with the Chrome extension connected. Skip it if they don't
-  use Chrome.
+- Connect the chosen agent to the user’s Chrome profile. Claude Code uses Claude in Chrome. Codex needs its Chrome extension and the `cua_repl` connection available to the Codex CLI. Check the connection by asking the selected agent to identify an open Chrome tab before scheduling the scan.
 
 ## 6. Done
 
 Tell them, in 3 lines:
-- paste any job ad or link into Claude to get a verdict
+- paste any job ad or link into the selected agent to get a verdict
 - `cv/build.sh` rebuilds the CVs after a fact changes
 - where the daily report opens

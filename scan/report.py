@@ -167,7 +167,7 @@ def role_identity(row):
             " ".join(row["title"].casefold().split()))
 
 
-def load(include_verification=True):
+def load(include_verification=True, include_reviews=True):
     """Both history files, normalised to one row shape, merged by URL."""
     marks = feedback.load()
     marks_by_job = {}
@@ -258,6 +258,18 @@ def load(include_verification=True):
         # outranks every rule, and a closed board listing.
         if feedback.is_handled(m):
             r["bucket"] = "handled"
+    reviews_file = HERE / "posting-reviews.json"
+    if include_reviews and reviews_file.exists():
+        for url, item in json.loads(reviews_file.read_text()).items():
+            row = rows.get(url)
+            if not row or row["bucket"] in ("handled", "closed", "reported"):
+                continue
+            if item.get("pending"):
+                row["bucket"] = "check"
+                row["soft"].append("Posting review pending")
+            else:
+                row.update(bucket=item["bucket"], hard=[], soft=[
+                    item["reason"], "Posting: " + item["quote"]])
     cache = bodies.load()
     by_job = {job_identity(r["url"]): r for r in rows.values()}
     applied_companies = {}

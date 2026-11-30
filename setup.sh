@@ -9,12 +9,19 @@ for f in $(cd templates/me && find . -type f); do
   [ -e "me/$f" ] || { mkdir -p "me/$(dirname "$f")"; cp "templates/me/$f" "me/$f"; echo "created me/${f#./}"; }
 done
 
-mkdir -p ~/.claude/skills
-if [ -L ~/.claude/skills/job-fit ] || [ ! -e ~/.claude/skills/job-fit ]; then
-  ln -sfn "$KIT/skills/job-fit" ~/.claude/skills/job-fit
-  echo "linked ~/.claude/skills/job-fit"
+python3 scan/scan_agent.py setup "$@" || exit 1
+provider=$(python3 scan/scan_agent.py provider) || exit 1
+if [ "$provider" = codex ]; then
+  skills="$HOME/.agents/skills"
 else
-  echo "~/.claude/skills/job-fit exists and is not a link. Left it alone."
+  skills="$HOME/.claude/skills"
+fi
+mkdir -p "$skills"
+if [ -L "$skills/job-fit" ] || [ ! -e "$skills/job-fit" ]; then
+  ln -sfn "$KIT/skills/job-fit" "$skills/job-fit"
+  echo "linked $skills/job-fit"
+else
+  echo "$skills/job-fit already exists"
 fi
 
 # A private Python for the CV builder. Homebrew Python refuses a global pip install.
@@ -23,4 +30,4 @@ if [ ! -x me/.venv/bin/python ]; then
 fi
 me/.venv/bin/python -c "import reportlab" 2>/dev/null && echo "ok reportlab" || echo "MISSING reportlab in me/.venv"
 command -v pdftotext >/dev/null && echo "ok pdftotext" || echo "MISSING pdftotext: brew install poppler"
-command -v claude >/dev/null && echo "ok claude" || echo "MISSING claude CLI"
+command -v "$provider" >/dev/null && echo "ok $provider" || echo "MISSING $provider CLI"

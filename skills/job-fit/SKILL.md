@@ -9,9 +9,7 @@ A pasted posting is a question: "is this worth my time". Answer it before any CV
 
 ## Find the kit
 
-The kit root is two folders above this file. Resolve the symlink:
-
-    KIT="$(cd "$(dirname "$(readlink -f ~/.claude/skills/job-fit/SKILL.md)")/../.." && pwd)"
+Resolve this skill file’s actual path. The kit root is two directories above its containing folder (`skills/job-fit/`).
 
 Personal files, all in `$KIT/me/`:
 - `preferences.md`: hard filter, location, timezone, roles wanted.
