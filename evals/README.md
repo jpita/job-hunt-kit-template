@@ -14,6 +14,25 @@ document-classification dataset. Those scores were not obtained from the support
 example. The original documents and policy are withheld, so the public example cannot
 reproduce those historical scores.
 
+## Evaluate the job scanner
+
+From the repository root, run the posting reviewer with an authenticated Claude Code or Codex CLI.
+
+```sh
+python3 evals/review_postings.py --provider claude --model haiku --output evals/runs/haiku.json
+python3 evals/review_postings.py --provider codex --model gpt-6-luna --output evals/runs/luna.json
+```
+
+Use the provider and model you want to compare. Omit `--model` to use the CLI default.
+The eval runs the shipped reviewer with a temporary profile and fictional postings.
+It makes model calls for the readable postings and simulates an unreadable browser result for
+one case. Your scanner data stays untouched.
+
+The JSON includes category matches, false exclusions, unsupported quotes, pending cases,
+runtime, and token counts reported by the CLI. Check `calls_with_usage` before comparing
+token totals. The unreadable case is expected to stay pending. A category mismatch or
+unexpected pending case makes the command exit with status 1.
+
 ## Run the offline example
 
 Requires Python 3.10+ on macOS or Linux. From the repository root:

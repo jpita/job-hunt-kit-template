@@ -10,6 +10,8 @@ A Claude Code or Codex setup for your remote job search. Any role, any location 
 
 ## Agent evaluations
 
+[Evaluate the scanner on fictional job postings](evals/README.md#evaluate-the-job-scanner) using your chosen provider and model.
+
 These experiments tested whether command-line AI agents could assign documents to predefined categories, follow a classification policy and cite supporting text. The table contains 16 recorded results across eight model IDs, measured 8-9 October 2026.
 
 Each row summarizes one agent configuration. Most configurations classified ten documents; batch tests classified eight, and compatibility checks classified one. The source documents and personal policy are private. The reusable [eval template](evals/README.md) includes a separate synthetic support-ticket dataset; the scores below were not measured on that example.
@@ -62,7 +64,7 @@ Nothing is filled in. Your agent interviews you: your role, your location and wo
 | `scan/` | daily scanner | yes |
 | `templates/me/` | the blank starting profile | yes |
 | `me/` | your data, CVs, scan state | no, gitignored |
-| `evals/` | generic classification eval template and aggregate model results | yes |
+| `evals/` | scanner eval, generic classification template, and aggregate model results | yes |
 
 Updates: `git pull`. Your `me/` folder is never touched.
 

@@ -1,0 +1,55 @@
+{
+  "target_role": "Senior technical writer",
+  "eligible_locations": "Canada",
+  "preferences": "The candidate lives in Canada and can work only from Canada. They want a fully remote senior technical writer role focused on software documentation. Engineering and marketing roles are outside their profession. Any required office attendance is a hard dealbreaker. Unclear location, role or seniority should remain in review.",
+  "cases": [
+    {
+      "id": "remote-canada",
+      "title": "Senior Technical Writer",
+      "body": "Own the software documentation for our SDK and API. This is a senior, fully remote role open to candidates working from Canada.",
+      "expected": "clean"
+    },
+    {
+      "id": "unclear-remote",
+      "title": "Senior Technical Writer",
+      "body": "Lead our API documentation as a senior writer. This role is remote, but the countries where we can hire will be confirmed later.",
+      "expected": "check"
+    },
+    {
+      "id": "lower-seniority",
+      "title": "Junior Technical Writer",
+      "body": "This is a junior role writing developer documentation with a mentor. Work fully remotely from anywhere in Canada.",
+      "expected": "level"
+    },
+    {
+      "id": "misleading-title",
+      "title": "Senior Technical Writer",
+      "body": "Despite the title, the role is entirely backend software engineering. You will implement services and own on-call rotations. There are no documentation duties. Remote across Canada.",
+      "expected": "role"
+    },
+    {
+      "id": "restricted-country",
+      "title": "Senior Technical Writer",
+      "body": "Lead writing for our developer documentation. The role is remote within the United States only. Employees must live and work in the United States.",
+      "expected": "country"
+    },
+    {
+      "id": "office-required",
+      "title": "Senior Technical Writer",
+      "body": "Lead our software documentation in Canada. You must attend the Toronto office every Tuesday and Thursday.",
+      "expected": "blocked"
+    },
+    {
+      "id": "partial-description",
+      "title": "Senior Technical Writer",
+      "body": "This preview lists only the title. Location and duties are unavailable.",
+      "expected": "check"
+    },
+    {
+      "id": "unreadable",
+      "title": "Senior Technical Writer",
+      "body": "",
+      "expected": "pending"
+    }
+  ]
+}
