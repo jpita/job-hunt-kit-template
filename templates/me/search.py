@@ -53,3 +53,9 @@ HOME_COUNTRY_CODES = []
 # Google queries the daily agent runs. Each one is combined with the
 # site: filter for Lever, Greenhouse and Ashby (see scan/harvest-google.js).
 GOOGLE_QUERIES = []
+
+# Highlight annual pay ranges whose upper end exceeds this amount in US dollars.
+SALARY_THRESHOLD_USD = 90_000
+
+# Enable after connecting Gmail to Claude Code.
+GMAIL_CHECK = False

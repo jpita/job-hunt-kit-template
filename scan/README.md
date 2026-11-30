@@ -16,7 +16,7 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 
 - macOS.
 - Python 3 (standard library only).
-- Claude Code, with the Claude in Chrome extension connected. Only the Google step needs it.
+- Claude Code with the Claude in Chrome extension for Google search. Optional application-history checks also require Gmail connected to Claude Code.
 - Optional: `gh` CLI, logged in, for board discovery.
 
 ## Set up
@@ -46,6 +46,14 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 | `python3 scan/rejudge.py --dry` | Show what a change to `me/search.py` moves |
 | `python3 scan/rejudge.py` | Apply it |
 | `python3 scan/notify.py --dry` | Show what the notification would say |
+
+## Verify links and check application history
+
+The daily scan rechecks links in Clean, Worth a glance, and One level down. It checks public posting pages and supported board APIs. A working replacement opens from the job title. Inconclusive checks leave the job available for review. To preview the results without saving them, run `python3 scan/verify.py --bucket clean --dry-run`. Use `--all` to check every open row.
+
+To include application history, connect your Gmail account to Claude Code and set `GMAIL_CHECK = True` in `me/search.py`. Run `python3 scan/gmail_check.py` for an immediate check. An exact posting match moves to Handled with a link to the confirmation. A previous application at the same company gets a warning. Incomplete searches stay pending. The checker uses read-only Gmail tools and saves message evidence and tool transcripts in your private `me/scan/` folder.
+
+The dashboard sorts each list when you click a column heading. High salary ads shows eligible roles whose advertised annual range exceeds `SALARY_THRESHOLD_USD` in `me/search.py` (default US$90,000). Open **Salary-disclosing company boards** to see which boards published pay and when they were checked.
 
 ## Where output lands
 

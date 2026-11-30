@@ -15,7 +15,7 @@ import config
 
 F = config.STATE / "bodies.json.gz"
 
-FIELDS = ("title", "loc", "country", "remote", "pay", "body")
+FIELDS = ("title", "loc", "country", "remote", "pay", "pay_ranges", "body")
 
 
 def load():

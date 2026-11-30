@@ -13,6 +13,11 @@ it came from and the day it first showed up.
 """
 import datetime, html, json, pathlib, re
 
+import bodies
+import compensation
+import gmail_check
+import salary_boards
+import salary_rates
 import config
 
 import judge
@@ -62,7 +67,11 @@ def health(today):
     items, worst = [], "ok"
     rank = {"ok": 0, "warn": 1, "bad": 2}
 
-    for kind, label in (("boards", "Direct board scan"), ("google", "Google scan")):
+    sources = [("boards", "Direct board scan"), ("google", "Google scan")]
+    for kind, label in (("verification", "Job link verification"), ("gmail", "Gmail application check")):
+        if runlog.last(kind, ok_only=False):
+            sources.append((kind, label))
+    for kind, label in sources:
         ok_run = runlog.last(kind, ok_only=True, completed_only=True)
         any_run = runlog.last(kind, ok_only=False, completed_only=True)
         age = runlog.age_days(ok_run.get("when"), today)
@@ -120,7 +129,13 @@ def health_html(today):
     words = {"ok": "Both scans are current",
              "warn": "One scan is falling behind",
              "bad": "This page is not backed by a fresh search"}
-    return (f'<section class="health {worst}">'
+    daily = runlog.last("daily", ok_only=False)
+    finished = ""
+    if daily:
+        when = html.escape(daily["when"].replace("T", " "))
+        status = "completed" if daily.get("ok") else "finished with errors"
+        finished = f'<p class="hnote">Daily scan {status} · {when}</p>'
+    return (finished + f'<section class="health {worst}">'
             f'<div class="hverdict">{words[worst]}</div>{cells}</section>')
 
 
@@ -146,7 +161,13 @@ def job_identity(url):
     return ("greenhouse", m.group(1).lower(), m.group(2)) if m else ("url", url)
 
 
-def load():
+def role_identity(row):
+    """Use the same role boundary for duplicate display and applications."""
+    return (row["company"].strip().casefold(),
+            " ".join(row["title"].casefold().split()))
+
+
+def load(include_verification=True):
     """Both history files, normalised to one row shape, merged by URL."""
     marks = feedback.load()
     marks_by_job = {}
@@ -161,7 +182,7 @@ def load():
             hard, soft = v.get("blocked", []), v.get("check", [])
             closed = v.get("closed", "")
             rows[url] = dict(
-                company=v.get("company", "?"), title=v.get("title", ""), url=url,
+                company=v.get("company", "?"), src=v.get("src", ""), title=v.get("title", ""), url=url,
                 hard=hard, soft=soft,
                 # The board no longer lists it. That outranks every other
                 # verdict: a role you cannot apply to is not worth reviewing.
@@ -204,6 +225,18 @@ def load():
                     moved_on=r.get("moved_on", ""),
                     closed=r.get("closed", ""), alt_url=r.get("alt_url", ""),
                     link_broken=r.get("link_broken", ""))
+    checks = HERE / "link-checks.json"
+    if include_verification and checks.exists():
+        for url, check in json.loads(checks.read_text()).items():
+            row = rows.get(url)
+            if (not row or row["closed"] or check["date"] < row["first_seen"]
+                    or (datetime.date.today() - datetime.date.fromisoformat(check["date"])).days > 7):
+                continue
+            if check["status"] == "closed":
+                row.update(bucket="closed", closed=check["date"])
+            elif check["status"] == "live":
+                link = check["link"]
+                row.update(alt_url=link if link != url else "", link_broken="" if link else check["date"])
     reported = {}
     for i in rule_reports.load():
         if i.get("open"):
@@ -225,6 +258,40 @@ def load():
         # outranks every rule, and a closed board listing.
         if feedback.is_handled(m):
             r["bucket"] = "handled"
+    cache = bodies.load()
+    by_job = {job_identity(r["url"]): r for r in rows.values()}
+    applied_companies = {}
+    for url, mark in marks.items():
+        if mark.get("state") != "applied":
+            continue
+        snapshot = mark.get("application") or {}
+        row = by_job.get(job_identity(url)) or {}
+        company = snapshot.get("company") or row.get("company", "")
+        title = (snapshot.get("title") or (cache.get(url) or {}).get("title")
+                 or row.get("title", ""))
+        if not company:
+            continue
+        identity = role_identity({"company": company, "title": title})
+        applied_companies.setdefault(identity[0], []).append({
+            "url": url, "title": title or company,
+            "date": snapshot.get("date") or mark.get("date", "")})
+    for r in rows.values():
+        if (r["bucket"] in ("clean", "check", "level")
+              and r["state"] not in ("applied", "wont")
+              and role_identity(r)[0] in applied_companies):
+            previous = max(applied_companies[role_identity(r)[0]], key=lambda a: a["date"])
+            r.update(application_warning=previous)
+            if r["bucket"] == "clean":
+                r["bucket"] = "check"
+            r["soft"].append("Check application history: previously applied at this company")
+    if gmail_check.STATE.exists() or getattr(config.S, "GMAIL_CHECK", False):
+        gmail_check.apply(rows.values(), job_identity)
+    rates = salary_rates.load()
+    for row in rows.values():
+        cached = cache.get(row['url']) or {}
+        ranges = compensation.extract(cached.get('pay') or row.get('pay', ''),
+                                      cached.get('body', ''), cached.get('pay_ranges'))
+        row['salary'] = compensation.best(ranges, rates)
     return list(rows.values())
 
 
@@ -293,6 +360,11 @@ details[open] .chev{transform:rotate(90deg)}
 .scroll::-webkit-scrollbar{width:8px;height:8px}.scroll::-webkit-scrollbar-thumb{background:#35434b;border-radius:20px}.scroll::-webkit-scrollbar-track{background:transparent}
 .job-head,.job{display:grid;grid-template-columns:minmax(86px,.65fr) minmax(250px,2.15fr) minmax(150px,1.15fr) minmax(100px,.7fr) 70px 82px 88px 118px;
  gap:16px;align-items:start;padding-left:20px;padding-right:20px}
+.salary-source{display:block;color:var(--muted);margin-top:5px}
+.job-head button{background:transparent;border:0;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.job-head button::after{content:' ↕'}
+.job-head button[data-direction="asc"]::after{content:' ↑'}
+.job-head button[data-direction="desc"]::after{content:' ↓'}
 .job-head{position:sticky;top:0;z-index:2;padding-top:9px;padding-bottom:8px;background:#10181d;color:var(--faint);
  font-size:9px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;border-bottom:1px solid var(--line)}
 .job{padding-top:13px;padding-bottom:13px;border-bottom:1px solid rgba(36,49,57,.72);position:relative;transition:background .16s ease}
@@ -542,6 +614,20 @@ def render(rows, today, sections=None, aside=True):
             when = "today" if fresh else r["first_seen"]
             note = (f'<span class="note">{html.escape(r["note"])}</span>'
                     if r.get("note") else "")
+            if r.get('gmail_evidence') and r['state'] == 'applied':
+                evidence = r['gmail_evidence']
+                note += (f'<span class="note said">Applied: '
+                         f'<a href="https://mail.google.com/mail/u/0/#all/{html.escape(evidence["email_id"], quote=True)}" '
+                         f'target="_blank" rel="noopener">Gmail confirmation</a> '
+                         f'({html.escape(evidence["email_date"])}).</span>')
+            if r.get("application_warning"):
+                previous = r["application_warning"]
+                note += (f'<span class="note said">Check before applying: '
+                         f'<a href="{html.escape(previous["url"], quote=True)}" '
+                         f'target="_blank" rel="noopener">previous application</a> '
+                         f'for {html.escape(previous["title"])} '
+                         f'({html.escape(previous["date"] or "date unknown")}). '
+                         'This opening may be different.</span>')
             # The board publishes some postings on the company's own domain,
             # and that URL rots while the posting stays open. Say which link
             # to click rather than leaving you to find the dead one.
@@ -550,8 +636,8 @@ def render(rows, today, sections=None, aside=True):
                          f'<a href="{html.escape(r["alt_url"])}" target="_blank" '
                          f'rel="noopener">open it here</a></span>')
             elif r.get("link_broken"):
-                note += ('<span class="note link">no working link, the board '
-                         'lists it but every page 404s</span>')
+                note += ('<span class="note link">the board lists this job, but the '
+                         'verifier could not confirm a working link</span>')
             if r.get("moved_from"):
                 was = dict((k, n) for k, n, _ in SECTIONS).get(
                     r["moved_from"], r["moved_from"])
@@ -575,21 +661,39 @@ def render(rows, today, sections=None, aside=True):
                 r.get("state") or "", r.get("note") or "",
                 " ".join(sorted(r["sources"]))
             ]).lower(), quote=True)
+            pay = html.escape(r.get('pay') or '—')
+            salary = r.get('salary')
+            attrs += (f' data-detected="{html.escape(r["first_seen"], quote=True)}"'
+                      f' data-salary="{salary["annual_max"] if salary else ""}"')
+            if salary:
+                low, high = salary['annual_min'], salary['annual_max']
+                amount = f'{low:,.0f}–{high:,.0f}' if low != high else f'{high:,.0f}'
+                pay = f'US${amount}/year'
+                if salary.get('conversion_date'):
+                    original = f'{salary["currency"]} {salary["original_annual_min"]:,.0f}–{salary["original_annual_max"]:,.0f}/year'
+                    pay = f'{html.escape(original)}<span class="salary-source">≈ US${amount}/year · FX {salary["conversion_date"]}</span>'
+                if low <= compensation.THRESHOLD < high:
+                    pay += f'<span class="salary-source">range crosses US${compensation.THRESHOLD:,}</span>'
+                if salary.get('scope'):
+                    pay += f'<span class="salary-source">{html.escape(salary["scope"])}</span>'
             out.append(
                 f'<article class="job {"fresh" if fresh else ""}" data-search="{search}"{attrs}>'
                 f'<div class="co">{html.escape(r["company"])}</div>'
-                f'<div class="role">{tag}<a href="{html.escape(r["url"])}" '
+                f'<div class="role">{tag}<a href="{html.escape(r.get("alt_url") or r["url"])}" '
                 f'target="_blank" rel="noopener">{html.escape(r["title"] or r["url"])}</a>'
                 f'{dupe_bits(r)}{note}</div><div class="why">{why or "-"}</div>'
-                f'<div class="pay">{html.escape(r.get("pay") or "-")}</div>'
+                f'<div class="pay">{pay}</div>'
                 f'<div class="src">{src_tag(r["sources"])}</div>'
                 f'<div class="posted">{html.escape(r.get("posted") or "-")}</div>'
                 f'<div class="seen">{when}<span class="pts" title="{html.escape("; ".join(ranked))}">{points}</span></div>'
                 f'<div class="act">{actions(r)}</div>'
                 f'{feedback_box(r)}</article>')
-        head = ('<div class="job-head"><span>company</span><span>role</span>'
-                '<span>review note</span><span>compensation</span>'
-                '<span>source</span><span>posted</span><span>first detected</span></div>')
+        columns = (("company", "Company"), ("role", "Role"), ("review", "Review note"),
+                   ("salary", "Compensation"), ("source", "Source"), ("posted", "Posted"),
+                   ("detected", "First detected"))
+        head = '<div class="job-head">' + ''.join(
+            f'<button type="button" data-sort="{key}">{label}</button>' for key, label in columns
+        ) + '</div>'
         return f'<div class="scroll">{head}{"".join(out)}</div>'
 
     # Clean and Worth a glance open; the long lists start shut so they do not
@@ -597,8 +701,16 @@ def render(rows, today, sections=None, aside=True):
     OPEN = {"clean", "check", "reported"}
     sections = sections or MAIN
     parts = []
+    high_urls = set()
+    if aside:
+        high = [row for row in rows if compensation.qualifies(row)]
+        high_urls = {row["url"] for row in high}
+        parts.append(f'<details class="highsalary" open><summary><span class="chev">›</span>'
+                     f'<span class="section-name">High salary ads</span><span>Above US${compensation.THRESHOLD:,}</span> '
+                     f'<span class="count">{len(group_dupes(high))}</span></summary>{table(high)}'
+                     '<a href="salary-boards.html">Salary-disclosing company boards</a></details>')
     for key, name, note in sections:
-        items = [r for r in rows if r["bucket"] == key]
+        items = [r for r in rows if r["bucket"] == key and r["url"] not in high_urls]
         n_new = len([r for r in items if r["first_seen"] == today])
         extra = f", {n_new} new" if n_new else ""
         op = " open" if key in OPEN else ""
@@ -644,8 +756,57 @@ def render(rows, today, sections=None, aside=True):
             "board stopped listing. Nothing here is waiting on you.")
     script = r"""
 <script>
-const input=document.querySelector('#job-filter');
 const store=window.sessionStorage;
+const collation=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
+const sortValues={
+ company:row=>row.querySelector('.co').textContent,
+ role:row=>row.querySelector('.role > a').textContent,
+ review:row=>row.querySelector('.why').textContent,
+ salary:row=>row.dataset.salary,
+ source:row=>row.querySelector('.src').textContent,
+ posted:row=>row.querySelector('.posted').textContent,
+ detected:row=>row.dataset.detected
+};
+document.querySelectorAll('.job-head').forEach(head=>{
+ const buttons=[...head.querySelectorAll('button')];
+ const table=head.parentElement;
+ const key='sort:'+table.closest('details').className;
+ function sort(button,direction){
+  const column=button.dataset.sort;
+  const entries=[...table.querySelectorAll('.job')].map(row=>{
+   const value=sortValues[column](row).trim();
+   return {row,value:value==='—'?'':value};
+  });
+  entries.sort((a,b)=>{
+   if(!a.value||!b.value) return Number(!a.value)-Number(!b.value);
+   const order=column==='salary'?Number(a.value)-Number(b.value):collation.compare(a.value,b.value);
+   return direction==='asc'?order:-order;
+  });
+  table.append(...entries.map(entry=>entry.row));
+  buttons.forEach(other=>{
+   if(other!==button) delete other.dataset.direction;
+   other.setAttribute('aria-label',other.textContent);
+  });
+  button.dataset.direction=direction;
+  button.setAttribute('aria-label',button.textContent+', sorted '+(direction==='asc'?'ascending':'descending'));
+ }
+ buttons.forEach(button=>button.addEventListener('click',()=>{
+  const column=button.dataset.sort;
+  const direction=button.dataset.direction?(button.dataset.direction==='asc'?'desc':'asc'):
+   (['salary','posted','detected'].includes(column)?'desc':'asc');
+  sort(button,direction);
+  try{store.setItem(key,column+':'+direction)}catch(e){}
+ }));
+ try{
+  const [column,direction]=(store.getItem(key)||'').split(':');
+  const button=buttons.find(item=>item.dataset.sort===column);
+  if(button&&['asc','desc'].includes(direction)) sort(button,direction);
+ }catch(e){}
+});
+
+
+const input=document.querySelector('#job-filter');
+
 
 // ---------- filter
 const chips=[...document.querySelectorAll('.chips button')];
@@ -849,12 +1010,59 @@ if(live){
             f'</main>{script}</body></html>')
 
 
+def salary_board_page():
+    records = salary_boards.load()
+    publishers = [(board, item) for board, item in records.items()
+                  if item.get('ok') and item.get('with_salary')]
+    failed = [(board, item) for board, item in records.items() if not item.get('ok')]
+    parts = []
+    for board, item in sorted(publishers, key=lambda pair: pair[0].split(':', 1)[1].casefold()):
+        source, company = board.split(':', 1)
+        example = (item.get('examples') or [{}])[0]
+        link = (f'<a href="{html.escape(example["url"], quote=True)}" target="_blank" rel="noopener">'
+                f'{html.escape(example.get("title", "View ad"))}</a>' if example.get('url') else '—')
+        parts.append(f'<tr><td><a href="{html.escape(salary_boards.board_url(board), quote=True)}" '
+                     f'target="_blank" rel="noopener">{html.escape(company)}</a><small>{html.escape(source)}</small></td>'
+                     f'<td>{item["with_salary"]:,} / {item["jobs"]:,}</td><td>{link}</td>'
+                     f'<td>{html.escape(item["checked_at"][:10])}</td></tr>')
+    failures = ''.join(f'<li>{html.escape(board)}: {html.escape(item.get("error", "Unavailable"))}</li>'
+                       for board, item in sorted(failed))
+    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>Salary-disclosing company boards</title><style>{CSS}'
+            'table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:14px;border-bottom:1px solid var(--line)}'
+            'th,small{color:var(--muted);font-size:12px}small{display:block;margin-top:5px}'
+            '.intro{color:var(--muted);line-height:1.6;margin:20px 0}.board-search{width:100%;padding:14px;'
+            'background:var(--panel);border:1px solid var(--line);color:var(--paper);border-radius:10px;margin:10px 0}'
+            '</style></head><body><main class="page"><a href="report.html">← Back to shortlist</a>'
+            '<header class="masthead" style="margin-top:20px"><div><div class="eyebrow">Published compensation</div>'
+            '<h1>Salary-disclosing company boards</h1></div>'
+            f'<div class="stats"><div class="stat"><span class="stat-value">{len(publishers):,}</span>'
+            '<span class="stat-label">boards with salary ads</span></div></div></header>'
+            '<p class="intro">A company appears here when at least one current ad publishes a salary amount or range. '
+            'Disclosure can vary by role, location and currency. This inventory covers all roles on each board; '
+            'the High salary ads section keeps the shortlist’s role, location and application-history filters. '
+            'Its threshold uses the maximum of a published annual salary range, compared in USD. Other currencies '
+            'use dated <a href="https://frankfurter.dev/" target="_blank" rel="noopener">reference exchange rates</a>; '
+            'the original amount and conversion date stay visible. Regional pay bands can differ. Equity and on-target earnings '
+            'do not count as base salary; unclear currencies and hourly rates are not compared with the annual threshold.</p>'
+            f'<p class="intro">{sum(bool(i.get("ok")) for i in records.values()):,} boards answered; '
+            f'{len(failed):,} could not be checked. A failed check does not mean a company omits salary.</p>'
+            '<input class="board-search" aria-label="Filter salary-disclosing boards" placeholder="Filter company or role…" '
+            'oninput="const q=this.value.toLowerCase();document.querySelectorAll(\'tbody tr\').forEach(r=>r.hidden=!r.textContent.toLowerCase().includes(q))">'
+            '<div class="scroll"><table><thead><tr><th>Company / board</th><th>Ads with salary / all ads</th>'
+            '<th>Example salary ad</th><th>Checked</th></tr></thead><tbody>' + ''.join(parts) + '</tbody></table></div>'
+            + (f'<details style="margin-top:20px"><summary>Unavailable boards ({len(failed)})</summary><ul>{failures}</ul></details>' if failed else '')
+            + '</main></body></html>')
+
+
 def main():
     rows = load()
     today = str(datetime.date.today())
     runlog.record("report", ok=True, rows=len(rows),
                   viable=len([r for r in rows
                               if r["bucket"] in ("clean", "check")]))
+    storage.write_text(HERE / "salary-boards.html", salary_board_page())
     storage.write_text(OUT, render(rows, today, MAIN, aside=True))
     storage.write_text(OUT_NO, render(rows, today, ASIDE, aside=False))
     for key, name, _ in SECTIONS:

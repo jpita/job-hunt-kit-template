@@ -7,6 +7,9 @@ US-only remote, on-site). Prints only postings not seen before.
 """
 import argparse, json, os, re, sys, time, urllib.request, urllib.error
 
+import compensation
+import salary_boards
+import salary_rates
 import config
 import pathlib, datetime, html, zlib
 
@@ -70,6 +73,7 @@ def ashby(slug):
                    loc=" / ".join(x for x in locs if x), country="",
                    remote=j.get("isRemote"), body=strip(j.get("descriptionHtml")),
                    pay=j.get("compensation", {}).get("compensationTierSummary") or "",
+                   pay_ranges=compensation.ashby(j.get("compensation")),
                    posted=posted_date(j.get("publishedAt"))))
     return out
 
@@ -93,6 +97,7 @@ def lever(slug):
                    country=j.get("country") or "",
                  remote=(j.get("workplaceType") == "remote"),
                  body=(j.get("descriptionPlain", "") + " " + j.get("additionalPlain", "")), pay="",
+                 pay_ranges=compensation.lever(j.get("salaryRange")),
                  posted=posted_date(j.get("createdAt")))
             for j in d]
 
@@ -172,6 +177,7 @@ def main():
                     help="scan only this tracked source:slug; repeat for multiple boards")
     args = ap.parse_args()
 
+    salary_rates.refresh()
     started = time.time()
     asked = boards_read()
 
@@ -182,6 +188,7 @@ def main():
         discovered boards takes long enough that one exception used to throw
         away every board already read.
         """
+        salary_boards.save()
         storage.write_json(SEEN, seen, indent=1)
         storage.write_json(BOARD_LOG, asked, indent=1, sort_keys=True)
         bodies.save(store)
@@ -227,6 +234,7 @@ def main():
             jobs = None
         # None means the board did not answer. Its postings keep their old
         # verdict and are never called closed on the strength of a failure.
+        salary_boards.observe(line, jobs)
         if jobs is None:
             failed.append(f"{src}:{slug}")
             continue

@@ -33,7 +33,7 @@ PAGE = HERE / "report.html"
 ASIDE = HERE / "report-rejected.html"
 # Any of these changing means the page is out of date.
 WATCH = [HERE / n for n in ("board-seen.json", "google-seen.json",
-         "feedback.json", "rule-reports.json", "runs.json")] + [
+         "feedback.json", "rule-reports.json", "runs.json", "gmail-applications.json", "link-checks.json", "salary-boards.json", "salary-rates.json")] + [
          CODE / n for n in ("report.py", "rules.py", "judge.py", "rank.py",
          "marks.py")] + [config.FILE]
 ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]")
@@ -45,7 +45,7 @@ def version():
     """A token that changes when any source of the page changes."""
     stamps = []
     for f in WATCH:
-        stamps.append(int(f.stat().st_mtime) if f.exists() else 0)
+        stamps.append(f.stat().st_mtime_ns if f.exists() else 0)
     return "-".join(str(s) for s in stamps)
 
 
@@ -53,9 +53,9 @@ def build_if_stale(which=None):
     """Rebuild both pages when their sources are newer. Returns one page."""
     which = which or PAGE
     with _build_lock:
-        newest = max(int(f.stat().st_mtime) for f in WATCH if f.exists())
-        stale = [f for f in (PAGE, ASIDE)
-                 if not f.exists() or int(f.stat().st_mtime) < newest]
+        newest = max(f.stat().st_mtime_ns for f in WATCH if f.exists())
+        stale = [f for f in (PAGE, ASIDE, HERE / "salary-boards.html")
+                 if not f.exists() or f.stat().st_mtime_ns < newest]
         if stale:
             report.main()
         return which.read_bytes()
@@ -95,10 +95,10 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/version":
             return self._send(200, {"version": version()})
-        if path in ("/", "/report.html", "/report-rejected.html"):
+        if path in ("/", "/report.html", "/report-rejected.html", "/salary-boards.html"):
             try:
                 html = build_if_stale(
-                    ASIDE if path == "/report-rejected.html" else PAGE)
+                    HERE / path.lstrip("/") if path != "/" else PAGE)
             except Exception as e:
                 return self._send(500, f"could not build the report: {e}",
                                   "text/plain; charset=utf-8")
