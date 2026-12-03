@@ -50,9 +50,20 @@ HOME_PLACES = r""
 # ISO country codes the boards may return, that you can work in.
 HOME_COUNTRY_CODES = []
 
-# Google queries the daily agent runs. Each one is combined with the
-# site: filter for Lever, Greenhouse and Ashby (see scan/harvest-google.js).
+# Google queries the daily scan runs. Each one is combined with the
+# site: filter for Lever, Greenhouse and Ashby (see scan/harvest.py).
+# One result page per query. Keep each query short, or Google drops terms.
 GOOGLE_QUERIES = []
+
+# Chrome profile the scan reads pages with, through the Claude in Chrome
+# extension. The first session of each run stops unless google.com shows this
+# signed-in email. Leave empty to skip the check.
+CHROME_PROFILE_EMAIL = ""
+
+# The extension's device id for that Chrome, when more than one Chrome is
+# connected. Ask Claude to list connected browsers to find it. Display names
+# like "Browser 2" change order between sessions; the id does not.
+CHROME_DEVICE = ""
 
 # Highlight annual pay ranges whose upper end exceeds this amount in US dollars.
 SALARY_THRESHOLD_USD = 90_000
