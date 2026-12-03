@@ -7,7 +7,7 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 - Reads the public job boards (Ashby, Greenhouse, Lever) of about 900 companies.
 - Reads a seventh of the boards each day, so each board refreshes weekly.
 - Finds new boards through GitHub code search (`discover.py`, needs `gh` logged in).
-- Searches Google for more job pages, through your Chrome, using the agent and model chosen during setup.
+- Searches Google for more job pages through your real Chrome, one result page per query, with paced page loads.
 - Sorts every job into lists: Clean, Worth a glance, One level down, Wrong kind of role, Wrong country.
 - Never deletes a job. It only moves it between lists.
 - Sends a macOS notification only when there is a new job worth reading, or a scan failed.
@@ -16,7 +16,8 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 
 - macOS.
 - Python 3 (standard library only).
-- Claude Code with Claude in Chrome, or Codex CLI with its Chrome extension and the `cua_repl` connection available. Optional application-history checks also require Gmail connected to Claude Code.
+- Claude Code with Claude in Chrome. The scan loads every page through it.
+- Claude Code or Codex CLI to review postings, chosen during setup. Optional application-history checks also require Gmail connected to Claude Code.
 - Optional: `gh` CLI, logged in, for board discovery.
 
 ## Set up
@@ -28,10 +29,12 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 
 ## Daily schedule
 
-- `scan/install-launchd.sh` writes two launchd agents and prints the load commands.
+- `scan/install-launchd.sh` writes three launchd agents (scan, watchdog, report server) and prints the load commands.
 - `scan/install-launchd.sh --load` also loads them.
 - `HOUR=7 MINUTE=30 scan/install-launchd.sh` sets the daily time. Default is 08:12.
 - The daily agent runs `scan/daily-agent.sh`. The server keeps the report live on `http://127.0.0.1:<PORT>`.
+- The watchdog runs 4 hours later and shows a notification if the scan did not finish clean. Change it with `WATCH_HOUR`.
+- How a run works, step by step: `scan/DAILY-AUTOMATION.md`.
 
 ## Manual commands
 
@@ -51,7 +54,7 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 
 Run `./setup.sh` from the kit root to choose Claude Code or Codex and enter a model ID. Press Enter at the model prompt to use that CLI’s default. Existing installations can run the same setup. After switching providers, rerun `scan/install-launchd.sh --load` if you use the daily schedule.
 
-The selected agent uses your connected Chrome profile for Google discovery. If the Codex CLI reports that its browser access host is unavailable, open the kit in Codex Desktop and ask it to follow `scan/DAILY-AUTOMATION.md` using its connected Chrome profile. Then run the manual posting review below. After link verification and any Gmail checks, it reviews open postings against `me/preferences.md`. It uses saved posting text when available and requests missing text through the same agent’s Chrome connection. The dashboard shows the resulting category, reason, and a quotation. Unreadable postings and failed reviews stay visible for retry. Run `python3 scan/scan_agent.py review` for a manual review. The first run can review the existing backlog. Later runs reuse completed reviews until the posting, preferences, provider, or model changes.
+The selected agent reviews open postings against `me/preferences.md`, after link verification and any Gmail checks. It uses saved posting text when available. Missing text is read through the Chrome bridge during the daily run; outside a run, those postings stay pending. The dashboard shows the resulting category, reason, and a quotation. Unreadable postings and failed reviews stay visible for retry. Run `python3 scan/scan_agent.py review` for a manual review. The first run can review the existing backlog. Later runs reuse completed reviews until the posting, preferences, provider, or model changes.
 
 ## Verify links and check application history
 
