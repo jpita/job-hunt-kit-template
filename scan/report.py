@@ -12,6 +12,8 @@ Nothing is hidden. Every job either scanner saw appears here, tagged with where
 it came from and the day it first showed up.
 """
 import datetime, html, json, pathlib, re
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import bodies
 import compensation
@@ -23,19 +25,45 @@ import config
 import judge
 import marks as feedback
 import rank
+import review_decisions
 import rule_reports
 import rules
 import runlog
+import scan_agent_state
 import storage
 
 HERE = config.STATE
 OUT = HERE / "report.html"
 OUT_NO = HERE / "report-rejected.html"
+OUT_SALARY = HERE / "salary-boards.html"
 BOARD = HERE / "board-seen.json"
 GOOGLE = HERE / "google-seen.json"
 
 GEO = ("location:", "board says country", "body says based in")
 OFF_TITLE = f"title is not a {config.TARGET_LABEL}"
+
+LINKEDIN = bool(getattr(config.S, "LINKEDIN_SCAN", False))
+if LINKEDIN:
+    import linkedin_scan
+    LINKEDIN_KEYS = tuple(linkedin_scan.SOURCES)
+else:
+    LINKEDIN_KEYS = ()
+# Extra report sections, in reading order: {bucket: (title, note)}. A bucket
+# that a private source writes and that is not listed here still gets a
+# section, titled from the bucket name.
+EXTRA_SECTIONS = dict(getattr(config.S, "EXTRA_SECTIONS", {}))
+# Home-and-remote rows move to this bucket on the dashboard. "" keeps them where they are.
+HOME_REMOTE_BUCKET = getattr(config.S, "HOME_REMOTE_BUCKET", "")
+AGENT_NAME = getattr(config.S, "AGENT_NAME", "Agent")
+SOURCE_PENDING_REASON = getattr(config.S, "SOURCE_PENDING_REASON",
+                                "Waiting for a review of the full posting")
+SOURCE_NOT_CHECKED = getattr(config.S, "SOURCE_NOT_CHECKED", "Not checked yet")
+ONSITE_WORDS = getattr(config.S, "ONSITE_WORDS", r"hybrid|on[- ]?site")
+ONSITE = re.compile(r"\b(?:" + ONSITE_WORDS + r")\b", re.I)
+AGGREGATORS = tuple(n.lower() for n in getattr(config.S, "HIDE_AGGREGATORS", ()))
+SIDE_LINKS = tuple(getattr(config.S, "SIDE_LINKS", ()))
+HOME_CHIP_TITLE = getattr(config.S, "HOME_CHIP_TITLE", "")
+REPORTED_CHECK = bool(getattr(config.S, "REPORTED_CHECK", False))
 
 
 
@@ -44,6 +72,23 @@ OFF_TITLE = f"title is not a {config.TARGET_LABEL}"
 # loudest: a regenerated file must never read as a successful search.
 STALE_WARN, STALE_BAD = 2, 4
 BOARD_LOG = HERE / "boards-read.json"
+
+
+def job_finished_html():
+    """Only the wrapper's completion record can advance this timestamp."""
+    finished = runlog.last("daily", ok_only=False)
+    try:
+        when = datetime.datetime.fromisoformat(finished["when"])
+        if when.tzinfo is None:
+            raise ValueError("completion time needs a timezone")
+        local = when.astimezone(ZoneInfo(config.TIMEZONE or "UTC"))
+    except (KeyError, TypeError, ValueError):
+        return '<div class="job-finished">job finished at: —</div>'
+    label = local.strftime("%d %b %Y · %H:%M")
+    status = " · with errors" if not finished.get("ok") else ""
+    return (f'<div class="job-finished">job finished at: '
+            f'<time datetime="{local.isoformat()}" title="{html.escape(config.TIMEZONE or "UTC")} time">'
+            f'{label}</time>{status}</div>')
 # Every board should be read once a week. Two rotations without one means it
 # is failing quietly, because a board that never answers never gets a date.
 BOARD_STALE = 15
@@ -126,17 +171,7 @@ def health_html(today):
         f'<span class="hwhen">{html.escape(i["when"])}</span>'
         f'<span class="hnote">{html.escape(i["note"] or i["stamp"] or "")}</span></div>'
         for i in items)
-    words = {"ok": "Both scans are current",
-             "warn": "One scan is falling behind",
-             "bad": "This page is not backed by a fresh search"}
-    daily = runlog.last("daily", ok_only=False)
-    finished = ""
-    if daily:
-        when = html.escape(daily["when"].replace("T", " "))
-        status = "completed" if daily.get("ok") else "finished with errors"
-        finished = f'<p class="hnote">Daily scan {status} · {when}</p>'
-    return (finished + f'<section class="health {worst}">'
-            f'<div class="hverdict">{words[worst]}</div>{cells}</section>')
+    return f'<section class="health {worst}" aria-label="Scan freshness">{cells}</section>'
 
 
 def row_for(url):
@@ -154,7 +189,7 @@ def bucket_of(hard, soft):
 
 
 def job_identity(url):
-    """Treat Greenhouse host variants for one posting as the same job."""
+    """Treat Greenhouse's old and new hosts as the same posting."""
     m = re.match(
         r"https://(?:job-)?boards(?:\.eu)?\.greenhouse\.io/([^/]+)/jobs/(\d+)(?:[/?#]|$)",
         url, re.I)
@@ -167,8 +202,49 @@ def role_identity(row):
             " ".join(row["title"].casefold().split()))
 
 
-def load(include_verification=True, include_reviews=True):
-    """Both history files, normalised to one row shape, merged by URL."""
+def is_jobgether(row):
+    """Rows from an aggregator named in HIDE_AGGREGATORS are left out of the lists."""
+    if not AGGREGATORS:
+        return False
+    url = urlsplit(row["url"])
+    host = (url.hostname or "").lower()
+    return any(row["company"].strip().lower() == name
+               or host == name + ".com" or host.endswith("." + name + ".com")
+               or (host == "jobs.lever.co" and url.path.lower().startswith(f"/{name}/"))
+               for name in AGGREGATORS)
+
+
+def private_sources():
+    """{source name: {url: listing}} from every STATE/sources/<name>.json."""
+    found = {}
+    for path in sorted((HERE / "sources").glob("*.json")):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            found[path.stem] = data
+    return found
+
+
+def private_buckets(rows):
+    """Buckets no built-in section owns, in the order the rows show them."""
+    known = {key for key, _, _ in SECTIONS}
+    found = []
+    for r in rows:
+        if r["bucket"] not in known and r["bucket"] not in found and r["bucket"] != "awaiting":
+            found.append(r["bucket"])
+    return found
+
+
+def source_buckets(rows):
+    """Buckets whose rows come from a source, not from the rules."""
+    keys = list(EXTRA_SECTIONS) + (list(LINKEDIN_KEYS) if LINKEDIN else [])
+    return keys + [b for b in private_buckets(rows) if b not in keys]
+
+
+def load(include_verification=True, include_reviews=True, *, dashboard=False, review_sources=False):
+    """Merge history, saved reviews and, when requested, discovered postings."""
     marks = feedback.load()
     marks_by_job = {}
     for url, mark in marks.items():
@@ -189,9 +265,9 @@ def load(include_verification=True, include_reviews=True):
                 bucket="closed" if closed else bucket_of(hard, soft),
                 first_seen=v.get("date", ""), sources={"boards"},
                 pay=v.get("pay", ""), posted=v.get("posted", ""),
-                loc=v.get("loc", ""), home=bool(v.get("home")),
+                loc=v.get("loc", ""), home=bool(v.get("home") or v.get("latam")),
                 moved_from=v.get("moved_from", ""), moved_on=v.get("moved_on", ""),
-                closed=closed, alt_url=v.get("alt_url", ""),
+                closed=closed, closure_evidence=v.get('closure_evidence'), alt_url=v.get("alt_url", ""),
                 link_broken=v.get("link_broken", ""))
 
     if GOOGLE.exists():
@@ -206,7 +282,7 @@ def load(include_verification=True, include_reviews=True):
                 if not rows[url].get("loc"):
                     rows[url]["loc"] = r.get("loc", "")
                 rows[url]["home"] = (rows[url].get("home")
-                                      or bool(r.get("home")))
+                                     or bool(r.get("home") or r.get("latam")))
                 google_posted = r.get("posted", "")
                 if google_posted and (not rows[url].get("posted")
                                       or google_posted < rows[url]["posted"]):
@@ -217,14 +293,17 @@ def load(include_verification=True, include_reviews=True):
             else:
                 rows[url] = dict(
                     company=r["company"], title=r["title"], url=url,
-                    hard=r["hard"], soft=r["soft"], bucket=r["bucket"],
+                    hard=r["hard"], soft=r["soft"], bucket=rules.canonical_bucket(r["bucket"]),
                     first_seen=r["first_seen"], sources={"google"},
                     pay=r.get("pay", ""), posted=r.get("posted", ""),
-                    loc=r.get("loc", ""), home=bool(r.get("home")),
+                    loc=r.get("loc", ""), home=bool(r.get("home") or r.get("latam")),
                     moved_from=r.get("moved_from", ""),
                     moved_on=r.get("moved_on", ""),
-                    closed=r.get("closed", ""), alt_url=r.get("alt_url", ""),
-                    link_broken=r.get("link_broken", ""))
+                    closed=r.get("closed", ""), closure_evidence=r.get('closure_evidence'), alt_url=r.get("alt_url", ""),
+                    link_broken=r.get("link_broken", ""), source_section=r.get("source_section", ""))
+                if r.get('source_section'):
+                    rows[url]['sources'] = {'linkedin' if r['source_section'] in LINKEDIN_KEYS
+                                            else r['source_section']}
     checks = HERE / "link-checks.json"
     if include_verification and checks.exists():
         for url, check in json.loads(checks.read_text()).items():
@@ -233,48 +312,119 @@ def load(include_verification=True, include_reviews=True):
                     or (datetime.date.today() - datetime.date.fromisoformat(check["date"])).days > 7):
                 continue
             if check["status"] == "closed":
-                row.update(bucket="closed", closed=check["date"])
+                row.update(bucket="closed", closed=check["date"],
+                           closure_evidence=check.get("closure_evidence"))
             elif check["status"] == "live":
                 link = check["link"]
                 row.update(alt_url=link if link != url else "", link_broken="" if link else check["date"])
+    active_sources = {}
+    if dashboard or review_sources:
+        for name, listings in private_sources().items():
+            active_sources.update({url: (listing, listing.get('bucket') or name, name)
+                                   for url, listing in listings.items()})
+        if LINKEDIN:
+            import linkedin_scan
+            active_sources.update({url: (listing, listing['bucket'], 'linkedin')
+                                   for url, listing in linkedin_scan.load().get('rows', {}).items()})
+        for url, (listing, section, source) in active_sources.items():
+            row = rows.setdefault(url, dict(listing, bucket='check', sources=set()))
+            row['sources'].add(source)
+            row['source_section'] = section
+            row['first_seen'] = min(row['first_seen'] or listing['first_seen'], listing['first_seen'])
+    pending = scan_agent_state.load()
+    present = {scan_agent_state.identity(url) for url in rows}
+    for key, item in pending.items():
+        if key in present or not item.get('url'):
+            continue
+        saved = item.get('row') or {}
+        rows[item['url']] = dict(company=saved.get('company', '?'),
+            title=saved.get('title') or item['url'], url=item['url'],
+            hard=saved.get('hard', []), soft=saved.get('soft', []),
+            bucket=saved.get('bucket', 'failed'), first_seen=saved.get('first_seen') or
+            datetime.date.today().isoformat(), sources=set(saved.get('sources') or ['google']), pay=saved.get('pay', ''),
+            posted=saved.get('posted', ''), loc=saved.get('loc', ''),
+            closed=saved.get('closed', ''), alt_url=saved.get('alt_url', ''), home=False,
+            source_section=saved.get('source_section', ''))
+    # A long-running board scan may save a snapshot loaded before a review.
+    # Read the independent review store instead of trusting those older
+    # derived reasons. Changed content/policy needs another glance, rather
+    # than silently inheriting an obsolete positive recommendation.
+    reviews = review_decisions.load()
+    reviewed_rows = [(url, r, reviews.get(review_decisions.identity(url)) or {})
+                     for url, r in rows.items()]
+    positive = [(url, r, item) for url, r, item in reviewed_rows
+                if item.get("luna_review_version") and item.get("bucket") in ("clean", "check", "level")
+                and not r.get("closed")]
+    if positive:
+        cache = bodies.load()
+        for url, r, item in positive:
+            job = bodies.as_job(url, cache.get(url) or {})
+            same = (item.get("fingerprint") == review_decisions.fingerprint(job)
+                    and item.get("geography_policy") == rules.GEOGRAPHY_POLICY)
+            bucket = item["bucket"] if same else "check"
+            reason = item.get("reason") or f"{AGENT_NAME} review"
+            if not same:
+                reason += f"; posting content or location policy changed; refresh {AGENT_NAME} review"
+            r.update(bucket=bucket, hard=[], soft=[review_decisions.PREFIX+bucket, f"{AGENT_NAME}: "+reason])
     reported = {}
+    history = {}
     for i in rule_reports.load():
+        history[job_identity(i["url"])] = i
         if i.get("open"):
-            reported[job_identity(i["url"])] = i.get("note", "")
+            reported[job_identity(i["url"])] = i
     for url, r in rows.items():
         identity = job_identity(url)
         r["reported"] = identity in reported
-        r["reported_note"] = reported.get(identity, "")
+        entry = reported.get(identity) or history.get(identity) or {}
+        r["reported_note"] = entry.get("note", "")
+        check = entry.get("last_check") or {}
+        r["report_check_note"] = ((check.get("date", "") + ": " + check["note"])
+                                  if check.get("note") else "")
         # A row you have disputed is not clean. It waits under Reported until
         # the rule behind it is fixed, so it stops competing for attention.
-        if r["reported"]:
+        if r["reported"] and not r.get("closed"):
             r["bucket"] = "reported"
         alias = marks_by_job.get(identity) or {}
         m = alias if feedback.is_handled(alias) else (marks.get(url) or alias)
         r["mark"] = m.get("verdict", "")
         r["state"] = m.get("state", "")
         r["note"] = m.get("note", "")
+        if r["state"] == "luna_filtered":
+            decision = reviews.get(review_decisions.identity(url)) or {}
+            r["luna_filter_label"] = luna_filter_label(r["note"], decision, r.get("closed"))
         # A job you have dealt with leaves the live lists. Your own decision
         # outranks every rule, and a closed board listing.
         if feedback.is_handled(m):
-            r["bucket"] = "handled"
+            r["bucket"] = "luna_filtered" if m.get("state") == "luna_filtered" else "handled"
     reviews_file = HERE / "posting-reviews.json"
     if include_reviews and reviews_file.exists():
         for url, item in json.loads(reviews_file.read_text()).items():
             row = rows.get(url)
-            if not row or row["bucket"] in ("handled", "closed", "reported"):
+            if not row or row["bucket"] in ("handled", "luna_filtered", "closed", "reported"):
                 continue
             if item.get("pending"):
                 row["bucket"] = "check"
                 row["soft"].append("Posting review pending")
             else:
-                row.update(bucket=item["bucket"], hard=[], soft=[
+                row.update(bucket=rules.canonical_bucket(item["bucket"]), hard=[], soft=[
                     item["reason"], "Posting: " + item["quote"]])
+    # Pending/failed reviews annotate the existing category. Only a saved
+    # review decision may reroute a job; waiting is not a recommendation.
+    for r in rows.values():
+        item = pending.get(scan_agent_state.identity(r['url']))
+        if (item and r['state'] not in ('applied', 'wont')
+                and (not r.get('closed') or (not r.get('closure_evidence') and r['state'] != 'luna_filtered'))):
+            r.update(agent_pending=True, agent_pending_reason=item.get('reason', ''),
+                     soft=r['soft'] + [f'{AGENT_NAME} check pending: '+item.get('reason', '')])
+    # An application is to the role, not one regional/reposted URL. Retain
+    # explicit Won't marks; automatic exclusions must not resurrect a role
+    # already applied to. Historical rows also cover newly discovered URLs.
     cache = bodies.load()
     by_job = {job_identity(r["url"]): r for r in rows.values()}
+    applied_roles = set()
     applied_companies = {}
     for url, mark in marks.items():
-        if mark.get("state") != "applied":
+        if mark["state"] != "applied":
             continue
         snapshot = mark.get("application") or {}
         row = by_job.get(job_identity(url)) or {}
@@ -284,11 +434,15 @@ def load(include_verification=True, include_reviews=True):
         if not company:
             continue
         identity = role_identity({"company": company, "title": title})
+        if title and identity[1] != role_identity({"company": company, "title": company})[1]:
+            applied_roles.add(identity)
         applied_companies.setdefault(identity[0], []).append({
             "url": url, "title": title or company,
             "date": snapshot.get("date") or mark.get("date", "")})
     for r in rows.values():
-        if (r["bucket"] in ("clean", "check", "level")
+        if role_identity(r) in applied_roles and r["state"] != "wont":
+            r.update(state="applied", bucket="handled")
+        elif (r["bucket"] in ("clean", "check", "level")
               and r["state"] not in ("applied", "wont")
               and role_identity(r)[0] in applied_companies):
             previous = max(applied_companies[role_identity(r)[0]], key=lambda a: a["date"])
@@ -303,8 +457,28 @@ def load(include_verification=True, include_reviews=True):
         cached = cache.get(row['url']) or {}
         ranges = compensation.extract(cached.get('pay') or row.get('pay', ''),
                                       cached.get('body', ''), cached.get('pay_ranges'))
+        ranges = [value for value in ranges if value.get('scope', '').strip().casefold()
+                  not in ('united states', 'us', 'usa', 'canada', 'united kingdom', 'uk')]
         row['salary'] = compensation.best(ranges, rates)
-    return list(rows.values())
+    if not dashboard:
+        return list(rows.values())
+    for r in rows.values():
+        if r.get('source_section') and r['bucket'] in ('clean', 'check', 'level', 'failed'):
+            if not r.get('agent_pending') and review_decisions.identity(r['url']) not in reviews:
+                r.update(agent_pending=True, agent_pending_reason=SOURCE_PENDING_REASON)
+            r['bucket'] = r['source_section']
+            continue
+        if r['bucket'] not in ('clean', 'check', 'level'):
+            continue
+        if ONSITE.search(r['title'] + ' ' + r['loc']):
+            r['bucket'] = 'onsite'
+            continue
+        if (HOME_REMOTE_BUCKET and not r.get('closed') and rules.remote_signal(dict(cache.get(r['url']) or {}, title=r['title'], loc=r['loc']))
+                and (rank.HOME.search(r['loc']) or rank.WORLDWIDE.search(r['loc']))):
+            r['soft'].insert(0, r['loc'])
+            r['bucket'] = HOME_REMOTE_BUCKET
+    return [r for r in rows.values() if not r.get('source_section')
+            or r['url'] in active_sources or r.get('agent_pending') or r['bucket'] in REJECTED]
 
 
 CSS = r"""
@@ -323,24 +497,22 @@ body{margin:0;background:
  min-height:100vh}
 body::before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.035;
  background-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 160 160' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.7'/%3E%3C/svg%3E")}
-.page{width:min(1560px,calc(100% - 40px));margin:0 auto;padding:42px 0 64px}
-.masthead{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(420px,.8fr);gap:36px;
- align-items:end;padding:30px 32px 28px;border:1px solid var(--line);border-radius:20px;
+.page{width:min(1560px,calc(100% - 40px));margin:0 auto;padding:24px 0 64px}
+.masthead{display:flex;justify-content:space-between;gap:24px;
+ align-items:center;padding:20px 24px;border:1px solid var(--line);border-radius:16px;
  background:linear-gradient(145deg,rgba(20,31,38,.96),rgba(11,17,21,.96));box-shadow:var(--shadow);
  overflow:hidden;position:relative}
-.masthead::after{content:"";position:absolute;width:260px;height:260px;border:1px solid rgba(184,240,106,.16);
- border-radius:50%;right:-90px;top:-130px;box-shadow:0 0 0 38px rgba(184,240,106,.025),0 0 0 76px rgba(184,240,106,.018)}
-.eyebrow{color:var(--acid);font-size:11px;font-weight:700;letter-spacing:.2em;text-transform:uppercase;margin-bottom:12px}
-h1{font:600 clamp(38px,5vw,68px)/.98 "Iowan Old Style","Palatino Linotype",Georgia,serif;
+.eyebrow{color:var(--muted);font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;margin-bottom:6px}
+.job-finished{color:var(--muted);font-size:12px;margin-top:10px}
+.job-finished time{color:var(--paper);font-variant-numeric:tabular-nums}
+h1{font:600 clamp(26px,3vw,36px)/1.1 "Iowan Old Style","Palatino Linotype",Georgia,serif;
  letter-spacing:-.045em;margin:0;max-width:780px}
-.lede{color:var(--muted);font-size:15px;margin:16px 0 0;max-width:640px}
-.stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;position:relative;z-index:1}
-.stat{background:rgba(8,13,16,.62);border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-height:82px}
+.stats{display:flex;align-items:center;gap:24px;position:relative;z-index:1}
+.stat{padding:0 0 0 20px;border-left:1px solid var(--line);min-width:110px}
 .stat-value{display:block;font:600 27px/1 "Iowan Old Style",Georgia,serif;letter-spacing:-.03em}
 .stat-label{display:block;color:var(--muted);font-size:10px;font-weight:700;letter-spacing:.13em;text-transform:uppercase;margin-top:8px}
 .stat.hot .stat-value{color:var(--acid)}
-.source-line{grid-column:1/-1;color:var(--muted);font-size:12px;padding:5px 3px 0}
-.source-line strong{color:var(--paper);font-weight:600}
+.archive-link{font-size:13px;color:var(--sky);white-space:nowrap}
 .bar{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:8px;margin:18px 0 12px;
  padding:10px;background:rgba(9,13,16,.82);border:1px solid rgba(36,49,57,.9);border-radius:14px;
  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
@@ -354,9 +526,11 @@ h1{font:600 clamp(38px,5vw,68px)/.98 "Iowan Old Style","Palatino Linotype",Georg
  padding:0 13px;font:600 11px/1 "Avenir Next",sans-serif;letter-spacing:.06em;text-transform:uppercase;cursor:pointer;transition:.18s ease}
 .bar button:hover{color:var(--paper);border-color:#53626a;background:var(--panel)}
 .results{display:grid;gap:12px}
+.salary-source{display:block;color:var(--muted);margin-top:5px}
+.salary-boards{padding:14px 20px;border-top:1px solid var(--line);font-size:12px}
 details{--section:var(--sky);border:1px solid var(--line);border-radius:16px;background:rgba(13,19,24,.82);overflow:hidden}
 details.clean{--section:var(--acid)} details.check{--section:var(--amber)}
-details.country{--section:var(--sky)} details.blocked{--section:var(--coral)} details.failed{--section:var(--violet)}
+details.country{--section:var(--sky)} details.blocked{--section:var(--coral)} details.onsite{--section:var(--coral)} details.failed{--section:var(--violet)}
 details.reported{--section:var(--violet)}
 details.closed{--section:#7c8a93} details.closed .role a{color:#9aa7ad}
 summary{display:grid;grid-template-columns:34px minmax(150px,.7fr) minmax(220px,1.5fr) auto;gap:12px;
@@ -372,13 +546,14 @@ details[open] .chev{transform:rotate(90deg)}
 .scroll::-webkit-scrollbar{width:8px;height:8px}.scroll::-webkit-scrollbar-thumb{background:#35434b;border-radius:20px}.scroll::-webkit-scrollbar-track{background:transparent}
 .job-head,.job{display:grid;grid-template-columns:minmax(86px,.65fr) minmax(250px,2.15fr) minmax(150px,1.15fr) minmax(100px,.7fr) 70px 82px 88px 118px;
  gap:16px;align-items:start;padding-left:20px;padding-right:20px}
-.salary-source{display:block;color:var(--muted);margin-top:5px}
-.job-head button{background:transparent;border:0;color:inherit;font:inherit;text-align:left;cursor:pointer}
-.job-head button::after{content:' ↕'}
-.job-head button[data-direction="asc"]::after{content:' ↑'}
-.job-head button[data-direction="desc"]::after{content:' ↓'}
 .job-head{position:sticky;top:0;z-index:2;padding-top:9px;padding-bottom:8px;background:#10181d;color:var(--faint);
  font-size:9px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;border-bottom:1px solid var(--line)}
+.job-head button{justify-self:start;background:none;border:0;padding:2px 0;color:var(--muted);
+ font:inherit;letter-spacing:inherit;text-transform:inherit;text-align:left;cursor:pointer}
+.job-head button:hover,.job-head button:focus-visible,.job-head button[data-direction]{color:var(--paper)}
+.job-head button::after{content:' ↕';white-space:nowrap}
+.job-head button[data-direction="asc"]::after{content:' ↑'}
+.job-head button[data-direction="desc"]::after{content:' ↓'}
 .job{padding-top:13px;padding-bottom:13px;border-bottom:1px solid rgba(36,49,57,.72);position:relative;transition:background .16s ease}
 .job:last-child{border-bottom:0}.job:hover{background:rgba(255,255,255,.025)}
 .job.fresh{background:linear-gradient(90deg,rgba(184,240,106,.07),transparent 46%)}
@@ -397,12 +572,9 @@ details[open] .chev{transform:rotate(90deg)}
 .dupe{background:#293139;color:#bdc7cd;margin-left:7px}.also{display:block;color:var(--faint);font-size:10px;margin-top:5px}
 .also a{color:#809dac;margin-right:7px;font-size:10px}.src{font-size:10px;white-space:nowrap;padding-top:1px}
 .tag.g{background:#203b51;color:#abd8ff}.tag.b{background:#493b22;color:#f0cc85}.tag.both{background:#3c3054;color:#d8c3ff}
-.health{display:grid;grid-template-columns:minmax(200px,.9fr) repeat(2,minmax(180px,1fr));gap:1px;
+.health{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;
  margin:14px 0 0;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--line)}
 .health>*{background:rgba(13,19,24,.92);padding:13px 16px}
-.hverdict{display:flex;align-items:center;font:600 14px/1.25 "Iowan Old Style",Georgia,serif;letter-spacing:-.01em}
-.health.ok .hverdict{color:var(--acid)}.health.warn .hverdict{color:var(--amber)}
-.health.bad .hverdict{color:var(--coral)}
 .health.bad{border-color:rgba(255,143,120,.45)}
 .hcell{display:grid;gap:3px;border-left:2px solid transparent}
 .hcell.ok{border-left-color:var(--acid)}.hcell.warn{border-left-color:var(--amber)}
@@ -435,6 +607,7 @@ details[open] .chev{transform:rotate(90deg)}
 .act select.expect{background:var(--panel);color:var(--paper);border:1px solid #53626a;
  border-radius:7px;font:600 10px/1 "Avenir Next",sans-serif;padding:4px 5px;max-width:112px;cursor:pointer}
 .mark.flagged{background:#3c3054;color:#d8c3ff}
+.mark.reason{background:#26323a;color:#c4d5df}
 .fb{grid-column:1/-1;display:grid;gap:7px;margin-top:11px;padding:12px;
  border:1px solid #5b4a7d;border-radius:11px;background:rgba(60,48,84,.22)}
 .fb textarea{width:100%;background:var(--ink-2);color:var(--paper);border:1px solid var(--line);
@@ -454,8 +627,7 @@ details[open] .chev{transform:rotate(90deg)}
 .note.moved{color:#9fb4c4}
 .note.link{color:#f4bd67;font-style:normal}.note.link a{color:var(--sky)}
 details.notqa{--section:#6f7a82} details.notqa .role a{color:#a2adb4}
-details.level{--section:#8ecbff} details.role{--section:#9aa7ad}
-details.role .role a{color:#aeb9c0}
+details.level{--section:#8ecbff}
 .chips{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 12px;padding:0 2px}
 .chips button{background:transparent;color:var(--muted);border:1px solid var(--line);border-radius:999px;
  padding:5px 11px;font:650 10px/1 "Avenir Next",sans-serif;letter-spacing:.06em;text-transform:uppercase;
@@ -481,39 +653,45 @@ details.role .role a{color:#aeb9c0}
 @keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 .masthead,.bar,.results>details{animation:rise .5s both}.bar{animation-delay:.06s}.results>details:nth-child(1){animation-delay:.1s}
 .results>details:nth-child(2){animation-delay:.14s}.results>details:nth-child(3){animation-delay:.18s}
-@media(max-width:1050px){.masthead{grid-template-columns:1fr}.stats{grid-template-columns:repeat(4,1fr)}.source-line{grid-column:1/-1}
- .job-head{display:none}.job{grid-template-columns:110px minmax(240px,1.6fr) minmax(160px,1fr) 90px}.job .act{grid-row:2;grid-column:1}.job .src,.job .posted,.job .seen{grid-row:2}.job .src{grid-column:2}.job .posted{grid-column:3}.job .seen{grid-column:4}}
-@media(max-width:720px){.page{width:min(100% - 22px,1560px);padding-top:12px}.masthead{padding:24px 20px;border-radius:15px}.stats{grid-template-columns:repeat(2,1fr)}
+@media(max-width:1050px){.masthead{gap:18px}.stats{gap:18px}
+ .job-head{display:flex;flex-wrap:wrap;gap:8px 16px}.job{grid-template-columns:110px minmax(240px,1.6fr) minmax(160px,1fr) 90px}.job .act{grid-row:2;grid-column:1}.job .src,.job .posted,.job .seen{grid-row:2}.job .src{grid-column:2}.job .posted{grid-column:3}.job .seen{grid-column:4}}
+@media(max-width:720px){.page{width:min(100% - 22px,1560px);padding-top:12px}.masthead{padding:18px;align-items:flex-start;flex-direction:column;border-radius:15px}.stats{gap:16px;flex-wrap:wrap}.stat{padding-left:0;border-left:0;min-width:90px}
  .bar{flex-wrap:wrap}.search{flex-basis:100%}.bar button{flex:1}summary{grid-template-columns:30px 1fr auto;padding:15px}.section-note{display:none}
  .job{grid-template-columns:1fr;gap:7px;padding:15px 16px}.job .co,.job .role,.job .why,.job .pay,.job .src,.job .posted,.job .seen,.job .act{grid-column:1;grid-row:auto}.co{color:var(--muted)} }
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
 """
 
-SECTIONS = [
+_LINKEDIN_TITLES = {"linkedin_jobs": "LinkedIn Jobs", "linkedin_feed": "LinkedIn Feed"}
+_FRONT = dict(EXTRA_SECTIONS)
+for _key in LINKEDIN_KEYS:
+    _FRONT.setdefault(_key, (_LINKEDIN_TITLES.get(_key, _key), ""))
+
+SECTIONS = [(key, title, note) for key, (title, note) in _FRONT.items()] + [
     ("clean", "Clean", "nothing against them"),
     ("check", "Worth a glance", "right role, only the arrangement is unclear"),
     ("level", "One level down", f"a real {config.ROLE_NOUN}, below the level you want"),
-    ("role", "Wrong kind of role", f"not a {config.ROLE_NOUN}"),
-    ("reported", "Reported", "you said the bucket is wrong, waiting on a rules fix"),
+    ("notqa", f"Not a {config.ROLE_NOUN}", "the title does not match your role"),
+    ("reported", "Reported", "checked daily; unresolved corrections stay here" if REPORTED_CHECK
+     else "you said the bucket is wrong, waiting on a rules fix"),
     ("failed", "Could not read", "likely closed, still listed by Google"),
     ("handled", "Handled", "applied, or you decided against it"),
+    ("luna_filtered", f"{AGENT_NAME} filtered", f"reviewed by {AGENT_NAME}; findings saved in the review note"),
     ("country", "Wrong country", "tied to a place you cannot work from"),
+    ("onsite", "On-site / hybrid", "requires office attendance; not fully remote"),
     ("blocked", "Legally impossible", "US persons, clearance, US-only"),
     ("closed", "Archived", "the board stopped listing it"),
-
-    ("notqa", f"Not a {config.ROLE_NOUN}", "the title does not match your role"),
 ]
 # Keep SECTIONS in the order they should be read, not the order they grew in.
-_ORDER = ["clean", "check", "level", "role", "reported", "failed",
-          "country", "blocked", "notqa", "handled", "closed"]
+_ORDER = list(_FRONT) + ["clean", "check", "level", "notqa", "reported", "failed",
+                         "country", "onsite", "blocked", "handled", "luna_filtered", "closed"]
 SECTIONS = sorted(SECTIONS, key=lambda x: _ORDER.index(x[0]))
 
 # Only what you have finished with leaves the main page: a posting the board
 # took down, and one you have applied to or ruled out yourself. Everything else
 # stays in front of you, because you tag these by hand and a row you cannot
 # see is a row you cannot correct.
-REJECTED = {"closed", "handled"}
-MAIN = [x for x in SECTIONS if x[0] not in REJECTED]
+REJECTED = {"closed", "handled", "luna_filtered"}
+MAIN = [x for x in SECTIONS if x[0] not in REJECTED and x[0] != "onsite"]
 ASIDE = [x for x in SECTIONS if x[0] in REJECTED]
 
 
@@ -534,11 +712,10 @@ def group_dupes(items):
     """
     groups = {}
     for r in items:
-        groups.setdefault((r["company"], r["title"].strip().lower()), []).append(r)
+        groups.setdefault((role_identity(r), r['url'] if set(r.get('sources', ())) - {'boards', 'google'} else ''), []).append(r)
     out = []
     for g in groups.values():
-        # Prefer a listing that carries pay, then the earliest sighting.
-        g.sort(key=lambda x: (not x.get("pay"), x["first_seen"]))
+        g.sort(key=lambda x: (x.get("state") != "applied", x["first_seen"]))
         head = dict(g[0])
         head["dupes"] = g[1:]
         seen = [x["first_seen"] for x in g if x["first_seen"]]
@@ -551,19 +728,56 @@ def group_dupes(items):
     return out
 
 
+def viable_buckets(rows):
+    return source_buckets(rows) + ["clean", "check", "level"]
+
+
+def viable_count(rows):
+    """Count roles shown, rather than URL variants of one role."""
+    return sum(len(group_dupes([r for r in rows if r["bucket"] == bucket and not is_jobgether(r)
+                               and not (r.get("source_section") and r.get("agent_pending"))]))
+               for bucket in viable_buckets(rows))
+
+
+def luna_filter_label(note, decision, closed):
+    """Summarize the saved review, with the written note for older decisions."""
+    labels = {"notqa": f"Not a {config.ROLE_NOUN}", "country": "Wrong country",
+              "onsite": "On-site / hybrid", "blocked": "Legal restriction",
+              "closed": "Closed"}
+    bucket = decision.get("bucket")
+    reason = decision.get("reason") or ""
+    saved = re.search(r"^\w+ review \(\d{4}-\d{2}-\d{2}\) [—-] ([^:\n]+): ([^\n]*)", note, re.M)
+    if saved:
+        name, reason = saved.groups()
+        bucket = next((key for key, label in labels.items() if label == name),
+                      "blocked" if name == "Legally impossible" else bucket)
+    if bucket == "notqa" and re.search(r"\bnon[- ]technical (?:role|position|work)\b", reason, re.I):
+        return "Non-technical"
+    if bucket == "country":
+        for region, label in ((r"(?:U\.?S\.?A?\.?|United States)", "US only"),
+                              (r"(?:Europe|EU|European Union)", "Europe only")):
+            if re.search(rf"\b{region}[- ]only\b|\bonly (?:in |within )?(?:the )?{region}\b", reason, re.I):
+                return label
+    return labels.get(bucket, "Closed" if closed else "Reason unavailable")
+
+
 def dupe_bits(r):
     """A count badge plus a link to every other listing of the same role."""
     d = r.get("dupes") or []
     if not d:
         return ""
     links = " ".join(
-        f'<a href="{html.escape(x["url"])}" target="_blank">'
+        f'<a href="{html.escape(x.get("alt_url") or x["url"])}" target="_blank">'
         f'{html.escape(variant_label(x))}</a>' for x in d)
     return (f'<span class="dupe">&times;{len(d) + 1}</span>'
             f'<span class="also">also: {links}</span>')
 
 
 def src_tag(s):
+    if s == {'linkedin'}:
+        return '<span class="tag b">LinkedIn</span>'
+    if len(s) == 1 and not s & {"boards", "google"}:
+        return f'<span class="tag b">{html.escape(next(iter(s)).replace("_", " ").title())}</span>'
     if s == {"boards", "google"}:
         return '<span class="tag both">both</span>'
     if s == {"google"}:
@@ -575,7 +789,7 @@ def src_tag(s):
 def actions(r):
     """The buttons on one row. They post to serve.py, which owns the writes."""
     u = html.escape(r["url"], quote=True)
-    if r.get("state") in ("applied", "wont"):
+    if feedback.is_handled(r):
         return f'<button data-mark="" data-url="{u}">reopen</button>'
     return (f'<button class="applied" data-mark="applied" data-url="{u}">applied</button>'
             f'<button class="wont" data-mark="wont" data-url="{u}">won\'t</button>'
@@ -583,13 +797,12 @@ def actions(r):
 
 
 def feedback_box(r):
-    """Where you say in your own words what is wrong with this row.
-
-    A picker could only say which bucket. The reasons that put it there are
-    captured by serve.py, so the words are the part only you can supply.
-    """
+    """Include the classification shown when the user wrote the note."""
     u = html.escape(r["url"], quote=True)
-    return (f'<form class="fb hidden" data-url="{u}">'
+    context = dict(company=r['company'][:80], title=r['title'][:200], bucket=r['bucket'],
+                   reasons=[reason[:200] for reason in (r['hard'] + r['soft'])[:12]])
+    encoded = html.escape(json.dumps(context), quote=True)
+    return (f'<form class="fb hidden" data-url="{u}" data-context="{encoded}">'
             f'<textarea rows="2" placeholder="What is wrong with this one? '
             f'Plain words. I read these and change rules.py." '
             f'aria-label="what is wrong with this row"></textarea>'
@@ -599,6 +812,15 @@ def feedback_box(r):
 
 
 def render(rows, today, sections=None, aside=True):
+    rows = [r for r in rows if not is_jobgether(r)]
+    waiting = [r for r in rows if r.get('agent_pending') and (r['bucket'] in REJECTED or r['bucket'] == 'onsite')
+               and r.get('state') not in ('applied', 'wont')]
+    waiting_urls = {r['url'] for r in waiting}
+    if not aside:
+        rows = [r for r in rows if r['url'] not in waiting_urls]
+    mark_groups = {}
+    for row in rows:
+        mark_groups.setdefault(role_identity(row), []).append(row['url'])
     def table(items):
         if not items:
             return '<div class="empty">none in this category</div>'
@@ -609,7 +831,8 @@ def render(rows, today, sections=None, aside=True):
         out = []
         for r in items:
             fresh = r["first_seen"] == today
-            why = html.escape("; ".join(r["hard"] + r["soft"]))
+            why = html.escape("; ".join(reason for reason in r["hard"] + r["soft"]
+                if not reason.startswith(review_decisions.PREFIX)))
             if r.get("closed"):
                 why = f'closed {r["closed"]}' + (f' &middot; {why}' if why else "")
             tag = '<span class="new">NEW</span>' if fresh else ""
@@ -623,9 +846,18 @@ def render(rows, today, sections=None, aside=True):
                 tag = '<span class="mark applied">APPLIED</span>' + tag
             elif r.get("state") == "wont":
                 tag = '<span class="mark wont">WON\'T</span>' + tag
+            elif r.get("state") == "luna_filtered" and not r.get('agent_pending'):
+                label = html.escape(r.get("luna_filter_label") or "Reason unavailable")
+                tag = (f'<span class="mark flagged">{html.escape(AGENT_NAME.upper())} FILTERED</span>'
+                       f'<span class="mark reason">{label}</span>' + tag)
+            if r.get('agent_pending'):
+                tag = '<span class="mark flagged">REVIEW PENDING</span>' + tag
             when = "today" if fresh else r["first_seen"]
             note = (f'<span class="note">{html.escape(r["note"])}</span>'
                     if r.get("note") else "")
+            if r.get('agent_pending'):
+                note += (f'<span class="note said">Review pending: '
+                         f'{html.escape(r.get("agent_pending_reason") or "full posting needs review")}.</span>')
             if r.get('gmail_evidence') and r['state'] == 'applied':
                 evidence = r['gmail_evidence']
                 note += (f'<span class="note said">Applied: '
@@ -652,25 +884,33 @@ def render(rows, today, sections=None, aside=True):
                          'verifier could not confirm a working link</span>')
             if r.get("moved_from"):
                 was = dict((k, n) for k, n, _ in SECTIONS).get(
-                    r["moved_from"], r["moved_from"])
+                    rules.canonical_bucket(r["moved_from"]), r["moved_from"])
                 note += (f'<span class="note moved">was in {html.escape(was)} '
                          f'until {html.escape(r["moved_on"])}</span>')
             if r.get("reported_note"):
                 note += (f'<span class="note said">reported: '
                          f'{html.escape(r["reported_note"])}</span>')
+            if r.get("report_check_note"):
+                note += (f'<span class="note said">'
+                         f'{html.escape(r["report_check_note"])}</span>')
             # Not "why": that is the review note, and rank's reasons are the
             # ordering, which belongs in the score tooltip only.
             points, ranked = rank.score(r)
             age = rank.age_days(r)
             attrs = (f' data-score="{points}" data-age="{age if age is not None else -1}"'
                      f' data-pay="{1 if r.get("pay") else 0}"'
-                     f' data-home="{1 if (r.get("home") or rank.HOME.search(r.get("loc") or "")) else 0}"'
+                     f' data-home="{1 if (r.get("home") or r.get("latam") or rank.HOME.search(r.get("loc") or "") or rules.IBERIA.search(r.get("loc") or "") or (rules.EUROPE_REGION.search(r.get("loc") or "") and r["bucket"] in ("clean", "check", "level"))) else 0}"'
                      f' data-src="{"both" if len(r["sources"]) == 2 else next(iter(r["sources"]))}"'
                      f' data-mark="{r.get("mark") or "none"}"')
+            context = dict(company=r['company'], title=r['title'], state=r.get('state', ''),
+                           urls=mark_groups[role_identity(r)])
+            attrs += (f' data-job-url="{html.escape(r["url"], quote=True)}"'
+                      f' data-state="{html.escape(r.get("state", ""), quote=True)}"'
+                      f' data-context="{html.escape(json.dumps(context), quote=True)}"')
             search = html.escape(" ".join([
-                r["company"], r["title"], " ".join(r["hard"] + r["soft"]),
+                r["company"], r["title"], r.get("loc", ""), " ".join(r["hard"] + r["soft"]),
                 r.get("pay") or "", r.get("posted") or "",
-                r.get("state") or "", r.get("note") or "",
+                r.get("state") or "", r.get("note") or "", r.get("luna_filter_label") or "",
                 " ".join(sorted(r["sources"]))
             ]).lower(), quote=True)
             pay = html.escape(r.get('pay') or '—')
@@ -710,40 +950,60 @@ def render(rows, today, sections=None, aside=True):
 
     # Clean and Worth a glance open; the long lists start shut so they do not
     # bury the short ones. 1,144 wrong-country rows made the page unusable.
-    OPEN = {"clean", "check", "reported"}
+    OPEN = set(source_buckets(rows)) | {"level", "clean", "check", "reported"}
     sections = sections or MAIN
+    if aside:
+        known = {key for key, _, _ in sections}
+        sections = [(b, b.replace("_", " ").capitalize(), "from a private source")
+                    for b in private_buckets(rows) if b not in known] + list(sections)
     parts = []
     high_urls = set()
     if aside:
-        high = [row for row in rows if compensation.qualifies(row)]
+        sections = [('awaiting', 'Awaiting review',
+                     'unfinished checks · retained here until the full posting can be reviewed')] + sections
+        high = [row for row in rows if compensation.qualifies(row) and row['url'] not in waiting_urls]
         high_urls = {row["url"] for row in high}
         parts.append(f'<details class="highsalary" open><summary><span class="chev">›</span>'
                      f'<span class="section-name">High salary ads</span><span>Above US${compensation.THRESHOLD:,}</span> '
                      f'<span class="count">{len(group_dupes(high))}</span></summary>{table(high)}'
                      '<a href="salary-boards.html">Salary-disclosing company boards</a></details>')
+    side_links = ''.join(
+        f'<a class="jump" href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">'
+        f'<span class="chev">›</span><span class="section-name">{html.escape(name)}</span>'
+        f'<span class="section-note">{html.escape(note)}</span>'
+        '<span class="count">Open →</span></a>' for name, note, url in SIDE_LINKS) if aside else ''
+    linkedin = linkedin_scan.load() if LINKEDIN else {}
     for key, name, note in sections:
-        items = [r for r in rows if r["bucket"] == key and r["url"] not in high_urls]
-        n_new = len([r for r in items if r["first_seen"] == today])
+        if key == "clean":
+            parts.append(side_links)
+        if key in LINKEDIN_KEYS:
+            status = linkedin.get('status', {}).get(key, SOURCE_NOT_CHECKED)
+            note += ' · ' + html.escape(linkedin.get('date', '') + ' ' + status)
+        items = waiting if key == 'awaiting' else [
+            r for r in rows if r["bucket"] == key and r['url'] not in waiting_urls
+            and r['url'] not in high_urls]
+        grouped = group_dupes(items)
+        n_new = len([r for r in grouped if r["first_seen"] == today])
         extra = f", {n_new} new" if n_new else ""
         op = " open" if key in OPEN else ""
         parts.append(
-            f'<details class="{key}"{op}><summary>'
+            f'<details id="{key}" class="{key}"{op}><summary>'
             f'<span class="chev">›</span><span class="section-name">{name}</span>'
             f'<span class="section-note">{note}</span>'
-            f'<span class="count">{len(items)}{extra}</span>'
-            f'</summary>{table(items)}</details>')
+            f'<span class="count">{len(grouped)}{extra}</span>'
+            f'</summary>{table(items)}'
+            + '</details>')
 
-    n_g = len([r for r in rows if "google" in r["sources"]])
-    n_b = len([r for r in rows if "boards" in r["sources"]])
-    n_both = len([r for r in rows if len(r["sources"]) == 2])
-    n_new = len([r for r in rows if r["first_seen"] == today])
-    n_viable = len([r for r in rows if r["bucket"] in {"clean", "check"}])
+    n_viable = viable_count(rows)
+    n_new_viable = sum(sum(r["first_seen"] == today for r in group_dupes(
+        [r for r in rows if r["bucket"] == key
+         and not (r.get("source_section") and r.get("agent_pending"))])) for key in viable_buckets(rows))
     shown = [r for r in rows if r["bucket"] in {k for k, _, _ in sections}]
     date_label = datetime.date.fromisoformat(today).strftime("%d %b %Y").upper()
-    n_aside = len([r for r in rows if r["bucket"] in REJECTED])
+    n_aside = len([r for r in rows if r["bucket"] in REJECTED and r['url'] not in waiting_urls])
     aside_counts = ", ".join(
-        f'{len([r for r in rows if r["bucket"] == k]):,} {n.lower()}'
-        for k, n, _ in ASIDE if any(r["bucket"] == k for r in rows))
+        f'{len([r for r in rows if r["bucket"] == k and r["url"] not in waiting_urls]):,} {n.lower()}'
+        for k, n, _ in ASIDE if any(r["bucket"] == k and r["url"] not in waiting_urls for r in rows))
     jump = (f'<a class="jump" href="report-rejected.html">'
             f'<span class="chev">\u203a</span>'
             f'<span class="section-name">Done with</span>'
@@ -755,20 +1015,20 @@ def render(rows, today, sections=None, aside=True):
             f'<span class="section-name">Back to the shortlist</span>'
             f'<span class="section-note">everything still in play</span>'
             f'<span class="count">go back</span></a>')
-    if aside:
-        other = (f'<a href="report-rejected.html">{n_aside:,} done with</a>'
-                 if n_aside else "nothing set aside")
-    else:
-        other = '<a href="report.html">back to the shortlist</a>'
-    head_title = "Job scan" if aside else "Applied and archived"
-    lede = ("Every role found by the board sweep and Google, classified "
-            "without hiding a single result."
-            if aside else
-            "Roles you have applied to or decided against, and roles the "
-            "board stopped listing. Nothing here is waiting on you.")
+    head_title = "Job shortlist" if aside else "Done with"
+    header_stats = (
+        f'<div class="stat"><span class="stat-value">{n_viable:,}</span><span class="stat-label">worth reviewing</span></div>'
+        f'<div class="stat hot"><span class="stat-value">{n_new_viable:,}</span><span class="stat-label">new to review</span></div>'
+        '<a class="archive-link" href="report-rejected.html">Done with →</a>'
+        if aside else
+        f'<div class="stat"><span class="stat-value">{sum(len(group_dupes([r for r in shown if r["bucket"] == key])) for key, _, _ in sections):,}</span><span class="stat-label">jobs</span></div>'
+        '<a class="archive-link" href="report.html">← Back to shortlist</a>')
     script = r"""
 <script>
+const input=document.querySelector('#job-filter');
 const store=window.sessionStorage;
+
+// ---------- sort each table independently
 const collation=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
 const sortValues={
  company:row=>row.querySelector('.co').textContent,
@@ -816,14 +1076,11 @@ document.querySelectorAll('.job-head').forEach(head=>{
  }catch(e){}
 });
 
-
-const input=document.querySelector('#job-filter');
-
-
 // ---------- filter
 const chips=[...document.querySelectorAll('.chips button')];
 function chipOn(b){return b.classList.contains('on')}
 function passes(row,q){
+ if(row.classList.contains('going')) return false;
  if(q&&!row.dataset.search.includes(q)) return false;
  const ages=chips.filter(b=>b.dataset.chip==='age'&&chipOn(b)).map(b=>+b.dataset.max);
  if(ages.length){
@@ -900,19 +1157,29 @@ if(!live){
 }
 
 // The section header count has to follow a row leaving, or the page lies.
-function bumpCount(row){
+function bumpCount(row,delta=-1){
  const d=row.closest('details'), c=d&&d.querySelector('.count');
  if(!c) return;
- c.textContent=c.textContent.replace(/^\d+/,n=>String(Math.max(0,+n-1)));
+ c.textContent=c.textContent.replace(/^\d+/,n=>String(Math.max(0,+n+delta)));
 }
 
 let known=null;
+let pendingWrites=0;
+let localMarks={};
+try{localMarks=JSON.parse(store.getItem('localMarks')||'{}')}catch(e){}
+function rememberMarks(){try{store.setItem('localMarks',JSON.stringify(localMarks))}catch(e){}}
 async function post(path,body){
- const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
- const d=await r.json().catch(()=>({}));
- if(!r.ok) throw new Error(d.error||('http '+r.status));
- if(d.version) known=d.version;   // do not reload for our own write
- return d;
+ const controller=path==='/mark'?new AbortController():null;
+ const timer=controller&&setTimeout(()=>controller.abort(),30000);
+ try{
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:controller?.signal});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(d.error||('http '+r.status));
+  if(path==='/mark'&&d.saved!==true) throw new Error('Save was not confirmed');
+  if(path==='/rule-report'&&d.item?.url!==body.url) throw new Error('Save was not confirmed');
+  if(d.version) known=d.version;
+  return d;
+ }finally{if(timer)clearTimeout(timer)}
 }
 
 // ---------- say what is wrong, in your own words
@@ -929,23 +1196,24 @@ document.addEventListener('click',e=>{
 });
 
 async function sendFeedback(form){
+ const row=form.closest('.job');
+ if(row.classList.contains('going')) return;
  const text=form.querySelector('textarea').value.trim();
  if(!text){say('Write what is wrong first.',true);return}
  form.querySelectorAll('button,textarea').forEach(el=>el.disabled=true);
+ pendingWrites++;
+ row.classList.add('going','hidden');bumpCount(row);
+ say('Saving report…');
  try{
-  await post('/rule-report',{url:form.dataset.url,note:text});
+  await post('/rule-report',{url:form.dataset.url,note:text,context:JSON.parse(form.dataset.context)});
   form.classList.add('hidden');
-  const row=form.closest('.job');
-  // Out of this list now, not on the next rebuild. It reappears under
-  // Reported when the page next refreshes.
-  row.classList.add('going');
-  setTimeout(()=>row.classList.add('hidden'),260);
-  bumpCount(row);
   say('Sent, and moved out of this list. Waiting on a rules fix.');
  }catch(err){
+  row.classList.remove('going','hidden');bumpCount(row,1);applyFilter();
   say('Could not send it: '+err.message,true);
   form.querySelectorAll('button,textarea').forEach(el=>el.disabled=false);
- }
+  if(!row.classList.contains('hidden')) form.querySelector('textarea').focus();
+ }finally{pendingWrites--}
 }
 document.addEventListener('submit',e=>{
  const form=e.target.closest('form.fb');
@@ -964,44 +1232,53 @@ document.addEventListener('click',async e=>{
  if(!b) return;
  if(!live){say('Writes need serve.py. See the note above.',true);return}
  const row=b.closest('.job'), state=b.dataset.mark;
+ if(row.classList.contains('going')) return;
  b.disabled=true;
+ pendingWrites++;
+ localMarks[b.dataset.url]=state;rememberMarks();
+ row.classList.add('going','hidden');bumpCount(row);
+ say(state==='applied'?'Saving Applied…':state==='wont'?"Saving Won’t apply…":'Reopening…');
  try{
-  await post('/mark',{url:b.dataset.url,state:state});
+  await post('/mark',{url:b.dataset.url,state:state,context:JSON.parse(row.dataset.context)});
   if(state){
-   row.classList.add('going');
-   setTimeout(()=>row.classList.add('hidden'),260);
-   bumpCount(row);
    say('Marked '+(state==='wont'?"won't apply":'applied')+', and moved to Handled.');
   }
-  else{row.classList.remove('going');say('Reopened.')}
- }catch(err){say('Could not save: '+err.message,true);b.disabled=false}
+  else{say('Reopened.')}
+ }catch(err){
+  delete localMarks[b.dataset.url];rememberMarks();
+  row.classList.remove('going','hidden');bumpCount(row,1);applyFilter();
+  say('Could not confirm save. Row restored; try again. '+err.message,true);b.disabled=false;
+ }finally{pendingWrites--}
 });
 
 // ---------- refresh when a scan finishes
+document.querySelectorAll('.job').forEach(row=>{
+ const url=row.dataset.jobUrl;
+ if(!Object.prototype.hasOwnProperty.call(localMarks,url)) return;
+ if(localMarks[url]===row.dataset.state){delete localMarks[url]}
+ else{row.classList.add('going','hidden');bumpCount(row)}
+});
+rememberMarks();
 if(live){
  setInterval(async()=>{
+  if(pendingWrites) return;
   try{
    const v=(await (await fetch('/version',{cache:'no-store'})).json()).version;
+   if(pendingWrites) return;
    if(known===null){known=v;return}
    if(v!==known){saveView();location.reload()}
   }catch(e){}
  },4000);
 }
 </script>"""
+    home_title = (' title="' + html.escape(HOME_CHIP_TITLE, quote=True) + '"') if HOME_CHIP_TITLE else ""
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{head_title} · {date_label}</title><style>{CSS}</style></head><body>'
             f'<main class="page"><header class="masthead"><div>'
-            f'<div class="eyebrow">{"Daily opportunity intelligence" if aside else "Done with"} · {date_label}</div>'
-            f'<h1>Find the signal.<br>Skip the noise.</h1>'
-            f'<p class="lede">{lede}</p>'
-            f'</div><div class="stats">'
-            f'<div class="stat"><span class="stat-value">{len(shown):,}</span><span class="stat-label">{"in front of you" if aside else "done with"}</span></div>'
-            f'<div class="stat hot"><span class="stat-value">{n_new:,}</span><span class="stat-label">new today</span></div>'
-            f'<div class="stat"><span class="stat-value">{n_viable:,}</span><span class="stat-label">worth reviewing</span></div>'
-            f'<div class="stat"><span class="stat-value">{n_both:,}</span><span class="stat-label">found by both</span></div>'
-            f'<div class="source-line"><strong>{n_b:,}</strong> board results &nbsp;·&nbsp; '
-            f'<strong>{n_g:,}</strong> Google results &nbsp;·&nbsp; {other}</div></div></header>'
+            f'<div class="eyebrow">{date_label}</div><h1>{head_title}</h1>'
+            + job_finished_html() +
+            f'</div><div class="stats">{header_stats}</div></header>'
             + health_html(today) +
             f'<nav class="bar"><label class="search"><input id="job-filter" type="search" '
             f'placeholder="Filter company, role, reason, salary…" autocomplete="off" aria-label="Filter jobs"></label>'
@@ -1011,7 +1288,7 @@ if(live){
             f'<button data-chip="age" data-max="7">posted 7 days</button>'
             f'<button data-chip="age" data-max="14">14 days</button>'
             f'<button data-chip="age" data-max="30">30 days</button>'
-            f'<button data-chip="home">{config.HOME_LABEL}</button>'
+            f'<button data-chip="home"{home_title}>{html.escape(config.HOME_LABEL)}</button>'
             f'<button data-chip="pay">pay disclosed</button>'
             f'<button data-chip="mark" data-val="good">marked good</button>'
             f'<button data-chip="mark" data-val="none">unreviewed</button>'
@@ -1069,18 +1346,21 @@ def salary_board_page():
 
 
 def main():
-    rows = load()
+    rows = [r for r in load(dashboard=True) if not is_jobgether(r)]
     today = str(datetime.date.today())
+    main_page = render(rows, today, MAIN, aside=True)
+    archive_page = render(rows, today, ASIDE, aside=False)
+    extra = [(b, b.replace("_", " ").capitalize(), "") for b in private_buckets(rows)]
     runlog.record("report", ok=True, rows=len(rows),
-                  viable=len([r for r in rows
-                              if r["bucket"] in ("clean", "check")]))
-    storage.write_text(HERE / "salary-boards.html", salary_board_page())
-    storage.write_text(OUT, render(rows, today, MAIN, aside=True))
-    storage.write_text(OUT_NO, render(rows, today, ASIDE, aside=False))
-    for key, name, _ in SECTIONS:
+                  viable=viable_count(rows))
+    storage.write_text(OUT, main_page)
+    storage.write_text(OUT_NO, archive_page)
+    storage.write_text(OUT_SALARY, salary_board_page())
+    for key, name, _ in extra + SECTIONS:
         items = [r for r in rows if r["bucket"] == key]
-        new = len([r for r in items if r["first_seen"] == today])
-        print(f"  {name}: {len(items)}" + (f" ({new} new)" if new else ""))
+        grouped = group_dupes(items)
+        new = len([r for r in grouped if r["first_seen"] == today])
+        print(f"  {name}: {len(grouped)}" + (f" ({new} new)" if new else ""))
     print(OUT)
 
 

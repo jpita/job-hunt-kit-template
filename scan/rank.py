@@ -20,7 +20,7 @@ FRESH_DAYS, STALE_DAYS = 7, 120
 WORLDWIDE = re.compile(
     r"\b(worldwide|global|globally|anywhere|any country|any location|"
     r"international)\b", re.I)
-HOME = config.HOME
+HOME = rules.HOME_NAMED
 
 
 def age_days(row, today=None):
@@ -57,7 +57,14 @@ def score(row, today=None):
     if HOME.search(text):
         points += 25
         why.append(f"names {config.HOME_LABEL}")
-    elif WORLDWIDE.search(text) or row.get("home"):
+    elif rules.IBERIA.search(text):
+        points += 25
+        why.append(f"names {rules.REGION_TARGET.replace('/', ' or ')}")
+    elif rules.EUROPE_REGION.search(text) and (rules.REMOTE.search(text)
+            or any(reason.startswith("remote EMEA") for reason in row.get("soft", []))):
+        points += 18
+        why.append(f"remote {rules.REGION_LABEL}; check {rules.REGION_TARGET} scope")
+    elif WORLDWIDE.search(text) or row.get("home") or row.get("latam"):
         points += 18
         why.append("open worldwide")
     elif rules.BARE_REMOTE.match((row.get("loc") or "").strip()):

@@ -4,6 +4,7 @@
 launchd runs it (see install-launchd.sh). Rerun the scan by hand with: scan/daily-agent.sh
 """
 from datetime import datetime
+import json
 import os
 from zoneinfo import ZoneInfo
 
@@ -22,7 +23,12 @@ def main():
         return
     except (OSError, ValueError):
         pass
-    daily = [r for r in runlog.load() if r.get("kind") == "daily"
+    try:
+        runs = json.loads(runlog.F.read_text()) if runlog.F.exists() else []
+    except (OSError, ValueError) as error:
+        notify.notify("Job scan warning", f"runs.json unreadable: {error}")
+        return
+    daily = [r for r in runs if r.get("kind") == "daily"
              and datetime.fromisoformat(r["when"]).astimezone(ZONE).date() == today]
     if not daily:
         notify.notify("Job scan did not run today", "Run scan/daily-agent.sh when you can.")
