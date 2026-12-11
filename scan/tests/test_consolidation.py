@@ -164,7 +164,8 @@ class ProcessingTests(unittest.TestCase):
                  mock.patch.object(report.feedback, "load", return_value={
                      old_url: {"verdict": "good", "state": "applied", "note": ""}
                  }), \
-                 mock.patch.object(report.rule_reports, "load", return_value=[]):
+                 mock.patch.object(report.rule_reports, "load", return_value=[]), \
+                 mock.patch.object(report.scan_agent_state, "load", return_value={}):
                 rows = report.load()
         self.assertEqual(len(rows), 2)
         self.assertEqual({row["bucket"] for row in rows}, {"handled"})
