@@ -22,8 +22,8 @@ import storage
 HERE = config.STATE
 STATE = HERE / "notified.json"
 PORT = config.PORT
-# Only these two buckets are worth interrupting you for.
-WORTH = ("clean", "check")
+# Only these buckets are worth interrupting you for.
+WORTH = tuple(getattr(config.S, "NOTIFY_BUCKETS", ("clean", "check")))
 
 
 def already():
@@ -43,7 +43,11 @@ def failures():
     """Which sources did not complete, in words."""
     out = []
     for kind, label in (("discovery", "board discovery"),
-                        ("boards", "board scan"), ("google", "Google scan")):
+                        ("boards", "board scan"), ("google", "Google scan"),
+                        ("verification", "shortlist verification"),
+                        ("review", "posting review"),
+                        ("agent_check", "posting review"),
+                        ("report", "report build")):
         ok = runlog.last(kind, ok_only=True, completed_only=True)
         any_run = runlog.last(kind, ok_only=False, completed_only=True)
         if any_run and not any_run.get("ok") and (
@@ -83,14 +87,20 @@ def main():
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args()
 
-    rows = report.load()
+    broke = failures()
+    try:
+        rows = report.load(dashboard=True)
+    except (OSError, ValueError, KeyError, TypeError):
+        rows = []
+        if not broke:
+            broke = ["report data could not be read"]
     seen = already()
     groups = report.group_dupes([
-        r for r in rows if r["bucket"] in WORTH and not r.get("state")
-        and r.get("mark") != "bad"])
+        r for r in rows if r["bucket"] in WORTH and not report.is_jobgether(r) and not r.get("state")
+        and r.get("mark") != "bad" and not r.get("agent_pending")
+        and not r.get("application_warning") and not r.get("gmail_pending")])
     fresh = [r for r in groups if not any(
         x["url"] in seen for x in [r] + r["dupes"])]
-    broke = failures()
 
     lines = []
     if fresh:
@@ -108,7 +118,7 @@ def main():
 
     n = len(fresh)
     title = (f'{n} job{"s" if n != 1 else ""} worth reading' if n
-             else "Job scan did not finish")
+             else "Job scan needs attention")
     body = " · ".join(lines) or "no news"
     print(f"  {title}\n  {body}")
 

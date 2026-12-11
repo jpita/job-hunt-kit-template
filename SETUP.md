@@ -90,7 +90,9 @@ Write the interview into, in this order:
 - Ask before the first run. Then run `me/.venv/bin/python scan/scan.py --slice` and
   `me/.venv/bin/python scan/report.py`, and open `me/scan/report.html`.
 - Ask before installing the daily schedule: `scan/install-launchd.sh --load`.
-- Connect the chosen agent to the user’s Chrome profile. Claude Code uses Claude in Chrome. Codex needs its Chrome extension and the `cua_repl` connection available to the Codex CLI. Check the connection by asking the selected agent to identify an open Chrome tab before scheduling the scan.
+- Install Claude in Chrome in the user's Chrome profile. The scan loads every page through it, whichever provider reviews postings.
+- Ask Claude to list the connected browsers. If more than one is listed, set `CHROME_DEVICE` in `me/search.py` to the right device id.
+- Set `CHROME_PROFILE_EMAIL` to the Google account that Chrome profile is signed in to.
 
 ## 6. Done
 
