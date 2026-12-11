@@ -1,12 +1,14 @@
 """Read pages through the real Chrome profile, driven by a Claude in Chrome session.
 
 The scripts call read(url). It writes a request file and waits.
-A Claude session loops on <bridge>/next. The bridge waits until the next page
-is due, then redirects the tab to it. The page posts its own text back to
+`chrome_bridge.py --next <bridge>/next` is a small MCP server with one tool,
+next. It polls the bridge locally and gives the Chrome session the URL when the
+page is due. The page posts its own text back to
 <bridge>/evidence as a form, so the text never passes through the model.
 Chrome blocks fetch() from a public page to 127.0.0.1, but not a form post.
 """
 import hashlib
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -18,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import storage
 
@@ -32,8 +34,7 @@ HEARTBEAT = 240
 GAP_ANY = (6, 10)
 GAP_SITE = (15, 22)
 GAP_GOOGLE = (20, 30)
-# The Chrome navigate tool gives up after a few seconds, so /next answers fast.
-# A longer pause is a WAIT page that the pump script sleeps on.
+# Return WAIT during longer pauses so the local queue client can poll again.
 HOLD = 3
 IDLE_SLEEP = 8
 CHALLENGE_TITLE = re.compile(r'^(just a moment|access denied|attention required|too many requests)', re.I)
@@ -179,10 +180,16 @@ class Queue:
     def receive(self, evidence):
         with self.lock:
             key = self.current
-            self.current = None
             if not key:
                 return False
             request = json.loads((self.path / f'{key}.request').read_text())
+            if evidence.get('linkedin_relay'):
+                expected = urlsplit(request['url'])
+                actual = urlsplit(evidence['resolved_url'])
+                if (site(request['url']) != 'linkedin.com' or actual.hostname != expected.hostname
+                        or actual.path.rstrip('/') != expected.path.rstrip('/')):
+                    return False
+            self.current = None
             title, body = evidence.get('page_title', ''), evidence.get('body', '')
             challenge = (evidence.get('http_status') in (403, 429)
                          or '/sorry/' in evidence.get('resolved_url', '')
@@ -285,8 +292,112 @@ PUMP_JS = r"""await (async()=>{const S=t=>new Promise(r=>setTimeout(r,t)),m=docu
 """
 
 
+def relay_chrome_output(next_url, trace_path):
+    """Forward LinkedIn JS results locally when a page cannot post to loopback."""
+    endpoint = urlsplit(next_url)
+    text_calls = set()
+    with open(trace_path, 'w') as trace:
+        for line in sys.stdin:
+            if not line.startswith('{'):
+                trace.write(line)
+                continue
+            event = json.loads(line)
+            message = event.get('message')
+            blocks = message.get('content') or [] if isinstance(message, dict) else []
+            forwarded = False
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                if block.get('type') == 'tool_use' and block['name'].endswith('__get_page_text'):
+                    text_calls.add(block['id'])
+                if block.get('type') != 'tool_result' or block.get('tool_use_id') not in text_calls:
+                    continue
+                for part in block.get('content') or []:
+                    if not isinstance(part, dict):
+                        continue
+                    match = re.match(r'Title: ([^\n]*)\nURL: (https://www\.linkedin\.com/[^\n]+)\n(.*)',
+                                     part.get('text', ''), re.S)
+                    if not match:
+                        continue
+                    title, url, body = match.groups()
+                    path = urlsplit(url).path
+                    if not path.startswith(('/jobs/view/', '/posts/', '/feed/update/')):
+                        continue
+                    forwarded = True
+                    evidence = dict(resolved_url=url, page_title=title, body=body.strip(),
+                                    linkedin_relay=True)
+                    connection = http.client.HTTPConnection('127.0.0.1', endpoint.port, timeout=10)
+                    try:
+                        connection.request('POST', endpoint.path.rsplit('/', 1)[0] + '/evidence',
+                                           urlencode({'evidence': json.dumps(evidence)}))
+                        reply = connection.getresponse()
+                        state = 'saved' if reply.status == 200 and b'>SAVED<' in reply.read() else 'rejected'
+                    except (OSError, http.client.HTTPException) as error:
+                        state = type(error).__name__
+                    finally:
+                        connection.close()
+                    trace.write(json.dumps({'type': 'linkedin_relay', 'status': state}) + '\n')
+            if not forwarded:
+                trace.write(line)
+            trace.flush()
+
+
+def next_page(next_url):
+    endpoint = urlsplit(next_url)
+    time.sleep(2)
+    while True:
+        conn = http.client.HTTPConnection('127.0.0.1', endpoint.port, timeout=15)
+        try:
+            conn.request('GET', endpoint.path)
+            response = conn.getresponse()
+            body = response.read().decode()
+            if response.status == 302:
+                return urljoin(endpoint.geturl(), response.getheader('Location'))
+            if response.status != 200:
+                raise RuntimeError(f'Queue returned HTTP {response.status}')
+            for state in ('DONE', 'IDLE'):
+                if f'>{state}</p>' in body:
+                    if state == 'IDLE':
+                        time.sleep(IDLE_SLEEP)
+                    return state
+            if '>WAIT</p>' not in body:
+                raise RuntimeError('Unknown queue response')
+        finally:
+            conn.close()
+
+
+def serve_next(next_url):
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if 'id' not in msg:
+            continue
+        reply = dict(jsonrpc='2.0', id=msg['id'])
+        method = msg['method']
+        if method == 'initialize':
+            reply['result'] = dict(protocolVersion='2024-11-05', capabilities={'tools': {}},
+                                   serverInfo=dict(name='scan', version='1'))
+        elif method == 'tools/list':
+            reply['result'] = {'tools': [dict(name='next', description='Get the next scan URL, IDLE or DONE',
+                                             inputSchema={'type': 'object', 'properties': {}})]}
+        elif method == 'tools/call' and msg['params']['name'] == 'next':
+            try:
+                reply['result'] = {'content': [dict(type='text', text=next_page(next_url))]}
+            except Exception as exc:
+                reply['result'] = dict(isError=True, content=[dict(type='text', text=str(exc))])
+        elif method == 'ping':
+            reply['result'] = {}
+        else:
+            reply['error'] = dict(code=-32601, message='Unknown method')
+        print(json.dumps(reply), flush=True)
+
+
 if __name__ == '__main__':
     try:
-        serve()
+        if len(sys.argv) == 4 and sys.argv[1] == '--relay':
+            relay_chrome_output(sys.argv[2], sys.argv[3])
+        elif len(sys.argv) == 3 and sys.argv[1] == '--next':
+            serve_next(sys.argv[2])
+        else:
+            serve()
     except KeyboardInterrupt:
         sys.exit(0)
