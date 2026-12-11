@@ -1,5 +1,6 @@
 #!/bin/bash
 # Install the daily scan, its watchdog and the report server as launchd agents (macOS).
+# With SHARE_EMAIL = True in me/search.py it also installs the share email sender.
 #
 #   scan/install-launchd.sh              write the plists, print the load commands
 #   scan/install-launchd.sh --load       write them and load them now
@@ -27,7 +28,12 @@ DEST="$HOME/Library/LaunchAgents"
 mkdir -p "$DEST" "$STATE"
 PATHS="$(dirname "$PYTHON"):$(dirname "$AGENT"):$(dirname "$CLAUDE"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-for kind in job-scan job-scan-watchdog job-scan-server; do
+KINDS="job-scan job-scan-watchdog job-scan-server"
+if "$PYTHON" -c "import sys; sys.path.insert(0, '$SCAN_DIR'); import config; sys.exit(0 if getattr(config.S, 'SHARE_EMAIL', False) else 1)"; then
+  KINDS="$KINDS job-scan-share-email"
+fi
+
+for kind in $KINDS; do
   label="com.$USER_ID.$kind"
   sed -e "s|__LABEL__|$label|g" -e "s|__REPO__|$REPO|g" -e "s|__STATE__|$STATE|g" \
       -e "s|__PYTHON__|$PYTHON|g" -e "s|__HOME__|$HOME|g" \

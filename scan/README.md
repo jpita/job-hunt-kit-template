@@ -64,6 +64,25 @@ To include application history, connect your Gmail account to Claude Code and se
 
 The dashboard sorts each list when you click a column heading. High salary ads shows eligible roles whose advertised annual range exceeds `SALARY_THRESHOLD_USD` in `me/search.py` (default US$90,000). Open **Salary-disclosing company boards** to see which boards published pay and when they were checked.
 
+## Optional features
+
+Each one is off until you turn it on in `me/search.py`.
+
+| Key | What it does |
+|---|---|
+| `LINKEDIN_SCAN = True` | Reads the LinkedIn searches in `LINKEDIN_SEARCHES` and recent hiring posts, through your signed-in Chrome. |
+| `REPORTED_CHECK = True` | Rechecks the jobs you reported as being in the wrong list, once a day. |
+| `SHARE_EMAIL = True` | After a clean run, queues a short email about new jobs to `SHARE_EMAIL_TO`. `install-launchd.sh` adds the sender agent. |
+| `GMAIL_CHECK = True` | Checks your Gmail for applications you already sent. |
+| `GOOGLE_ROLES` | Adds one Google search per extra job site, plus salary searches. |
+
+## Private sources
+
+- Put your own job source scripts in `me/sources/`. Git ignores them.
+- The daily run runs every `me/sources/*.py` first, with `scan/` on the Python path.
+- Each script writes `me/scan/sources/<name>.json`: a dict of job URL to a row with `company`, `title`, `url`, `loc`, `posted`, `first_seen`, `bucket`, `hard`, `soft`.
+- The report shows those rows in the list named by `bucket`. Give that bucket a title in `EXTRA_SECTIONS`.
+
 ## Where output lands
 
 - Everything is in `me/scan/`: seen jobs, your marks, logs, `report.html`.
