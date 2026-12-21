@@ -12,17 +12,16 @@ this recomputes every verdict in seconds.
 A row with no cached text keeps its verdict and is reported as skipped. The
 next sweep fills it, or --fetch does it now.
 """
-import argparse, collections, datetime, json, pathlib, re, sys
-
-import config
+import argparse, collections, datetime, json, sys
 
 import bodies
+import config
 import judge
 import report
 import runlog
 import storage
 
-HOME = config.HOME_OR_ANYWHERE
+HOME = judge.rules.HOME_FLAG
 
 HERE = config.STATE
 BOARD = HERE / "board-seen.json"
@@ -31,10 +30,14 @@ GOOGLE = HERE / "google-seen.json"
 
 def rejudge_board(store, moves, dropped):
     if not BOARD.exists():
-        return 0, 0
+        return None, 0, 0
     seen = json.loads(BOARD.read_text())
     done = skipped = 0
     for url, v in list(seen.items()):
+        # Cached text cannot prove a closed posting has reopened. The board
+        # scanner will judge it again if it reappears on the board.
+        if v.get("closed"):
+            continue
         row = store.get(url)
         # Whether a posting is your kind of job at all is decided by its title, and
         # the title is stored. So a row is droppable even with no cached body.
@@ -72,6 +75,10 @@ def rejudge_google(store, moves, dropped):
     done = skipped = 0
     keep_rows = []
     for r in rows:
+        # A cached description is not evidence that a closed URL is live.
+        if r.get("closed") or r.get("bucket") == "closed":
+            keep_rows.append(r)
+            continue
         row = store.get(r["url"])
         title = (row or {}).get("title") or r.get("title") or ""
         keep_rows.append(r)

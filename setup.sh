@@ -31,3 +31,4 @@ fi
 me/.venv/bin/python -c "import reportlab" 2>/dev/null && echo "ok reportlab" || echo "MISSING reportlab in me/.venv"
 command -v pdftotext >/dev/null && echo "ok pdftotext" || echo "MISSING pdftotext: brew install poppler"
 command -v "$provider" >/dev/null && echo "ok $provider" || echo "MISSING $provider CLI"
+command -v claude >/dev/null && echo "ok claude (pages load through Claude in Chrome)" || echo "MISSING claude CLI: the daily scan loads pages through Claude in Chrome"

@@ -5,13 +5,14 @@ import fcntl
 import html
 import json
 import re
-import subprocess
 import os
+import subprocess
+import time
 from urllib.parse import parse_qs, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
-import runlog
 import config
+import runlog
 import storage
 from posting_url import posting_url
 
@@ -67,6 +68,10 @@ def posting_id(url):
         return parse_qs(parts.query)['gh_jid'][0]
     if host.endswith('.myworkdayjobs.com'):
         return re.sub(r'(?<=\d)-\d+$', '', token.rsplit('_', 1)[-1])
+    if host.endswith('.applytojob.com'):
+        match = re.match(r'/apply/([A-Za-z0-9]+)(?:/|$)', parts.path)
+        if match:
+            return match[1]
     if host.endswith(('.teamtailor.com', '.breezy.hr')) or host == 'jobs.smartrecruiters.com':
         match = re.match(r'(\d+|[a-f0-9]{8,})(?:-|$)', token, re.I)
         if match:
@@ -82,6 +87,7 @@ def contains_id(identifier, text):
 def apply(rows, identity):
     checks = {identity(url): item for url, item in load().items()}
     today = datetime.now(ZoneInfo(config.TIMEZONE) if config.TIMEZONE else None).date().isoformat()
+    require_fresh = getattr(config.S, 'GMAIL_REQUIRE_FRESH', True)
     for row in rows:
         if row['bucket'] not in ('clean', 'check', 'level') or row.get('state') in ('applied', 'wont'):
             continue
@@ -96,7 +102,7 @@ def apply(rows, identity):
             if row['bucket'] == 'clean':
                 row['bucket'] = 'check'
             row['soft'].append('Gmail: prior application found; check before applying again')
-        elif match != 'none' or item.get('checked_at', '')[:10] != today:
+        elif require_fresh and (match != 'none' or item.get('checked_at', '')[:10] != today):
             row['gmail_pending'] = True
             if row['bucket'] == 'clean':
                 row['bucket'] = 'check'
@@ -171,38 +177,63 @@ def check_batch(jobs, audit):
                 else job['posting_id'])
         job['posting_query'] = 'in:anywhere "' + term + '"'
     prompt = PROMPT + json.dumps(jobs, ensure_ascii=False)
-    command = [os.environ.get('CLAUDE_BIN') or 'claude', '--print', '--no-session-persistence', '--tools', '',
-               '--permission-mode', 'dontAsk', '--allowedTools', *TOOLS,
-               '--output-format', 'stream-json', '--verbose', '--json-schema',
-               json.dumps(SCHEMA), '--']
-    events, outputs, stderr, seen_frontiers = [], [], [], set()
-    while True:
-        result = subprocess.run(command + [prompt], text=True, capture_output=True, timeout=300, cwd=HERE)
-        outputs.append(result.stdout)
-        stderr.append(result.stderr)
-        storage.write_text(audit / 'runner.jsonl', '\n'.join(outputs))
-        storage.write_text(audit / 'runner.stderr', '\n'.join(stderr))
-        current = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
-        events.extend(current)
-        final = next((e for e in reversed(current) if e.get('type') == 'result'), {})
-        if result.returncode or final.get('is_error') or final.get('permission_denials'):
-            raise ValueError('Gmail runner failed or access was denied; see audit')
-        checks = (final.get('structured_output') or {}).get('checks', [])
+    handoff = HERE / 'work' / 'desktop-gmail-handoff'
+    if (handoff / 'active').exists():
+        handoff.mkdir(parents=True, exist_ok=True)
+        request = handoff / 'request.json'
+        response = handoff / 'response.json'
+        response.unlink(missing_ok=True)
+        storage.write_json(request, {'jobs': jobs, 'audit': str(audit)}, indent=2)
+        deadline = time.monotonic() + 3600
+        while not response.exists() and time.monotonic() < deadline:
+            time.sleep(2)
+        if not response.exists():
+            raise ValueError('Desktop Gmail check timed out')
+        result = json.loads(response.read_text())
+        request.unlink(missing_ok=True)
+        response.unlink(missing_ok=True)
+        checks = result['checks']
+        searches = result['searches']
+        messages = result['messages']
+        incomplete = result.get('incomplete', True)
         if sorted(c['url'] for c in checks) != sorted(j['url'] for j in jobs):
-            raise ValueError('Gmail runner did not return exactly one check per job')
-        searches, messages, incomplete, continuations = transcript(events, with_pages=True)
-        frontier = tuple((page['query'], page['pageToken']) for page in continuations)
-        if not frontier or frontier in seen_frontiers:
-            break
-        seen_frontiers.add(frontier)
-        prompt = (PROMPT + json.dumps(jobs, ensure_ascii=False)
-            + '\nContinue the unfinished searches below using the EXACT query and pageToken. '
-              'Do not restart completed searches or substitute another query. Keep following '
-              'nextPageToken until exhausted, and read relevant application messages. '
-              'Retain earlier confirmed matches; previous checks are candidates whose evidence '
-              'will be validated against all read messages. Return one final check per job.\n'
-            + json.dumps({'continue_searches': continuations, 'completed_queries': searches,
-                          'previous_checks': checks}, ensure_ascii=False))
+            raise ValueError('Desktop Gmail did not return exactly one check per job')
+        storage.write_json(audit / 'desktop-evidence.json', result, indent=2)
+    else:
+        from scan_agent import CLAUDE_MODELS, CLAUDE_SHORT
+        command = [os.environ.get('CLAUDE_BIN') or 'claude', '--print', '--no-session-persistence', '--tools', '',
+                   '--model', CLAUDE_MODELS[CLAUDE_SHORT],
+                   '--permission-mode', 'dontAsk', '--allowedTools', *TOOLS,
+                   '--output-format', 'stream-json', '--verbose', '--json-schema',
+                   json.dumps(SCHEMA), '--']
+        events, outputs, stderr, seen_frontiers = [], [], [], set()
+        while True:
+            result = subprocess.run(command + [prompt], text=True, capture_output=True, timeout=300, cwd=HERE)
+            outputs.append(result.stdout)
+            stderr.append(result.stderr)
+            storage.write_text(audit / 'runner.jsonl', '\n'.join(outputs))
+            storage.write_text(audit / 'runner.stderr', '\n'.join(stderr))
+            current = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
+            events.extend(current)
+            final = next((e for e in reversed(current) if e.get('type') == 'result'), {})
+            if result.returncode or final.get('is_error') or final.get('permission_denials'):
+                raise ValueError('Gmail runner failed or access was denied; see audit')
+            checks = (final.get('structured_output') or {}).get('checks', [])
+            if sorted(c['url'] for c in checks) != sorted(j['url'] for j in jobs):
+                raise ValueError('Gmail runner did not return exactly one check per job')
+            searches, messages, incomplete, continuations = transcript(events, with_pages=True)
+            frontier = tuple((page['query'], page['pageToken']) for page in continuations)
+            if not frontier or frontier in seen_frontiers:
+                break
+            seen_frontiers.add(frontier)
+            prompt = (PROMPT + json.dumps(jobs, ensure_ascii=False)
+                + '\nContinue the unfinished searches below using the EXACT query and pageToken. '
+                  'Do not restart completed searches or substitute another query. Keep following '
+                  'nextPageToken until exhausted, and read relevant application messages. '
+                  'Retain earlier confirmed matches; previous checks are candidates whose evidence '
+                  'will be validated against all read messages. Return one final check per job.\n'
+                + json.dumps({'continue_searches': continuations, 'completed_queries': searches,
+                              'previous_checks': checks}, ensure_ascii=False))
     norm = lambda s: ' '.join(html.unescape(s).split())
     by_url = {job['url']: job for job in jobs}
     for item in checks:
@@ -238,9 +269,14 @@ def run(urls=None):
     import report
     rows = report.load()
     jobs = [{k: row[k] for k in ('url', 'company', 'title')}
-            for row in rows if (row['url'] in urls if urls else
+            for row in rows if not getattr(report, 'is_jobgether', lambda _row: False)(row)
+            and (row['url'] in urls if urls else
                  row['bucket'] in ('clean', 'check', 'level')
                  and row.get('state') not in ('applied', 'wont'))]
+    for job in jobs:
+        host = urlsplit(job['url']).hostname or ''
+        if job['company'] in ('', '?') and host.endswith(('.gupy.io', '.applytojob.com')):
+            job['company'] = host.split('.')[0]
     saved, failures = load(), 0
     stamp = runlog.now()
     audit = HERE / 'work' / 'gmail-check' / datetime.now().strftime('%Y%m%d-%H%M%S-%f')

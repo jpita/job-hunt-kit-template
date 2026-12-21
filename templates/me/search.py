@@ -50,12 +50,112 @@ HOME_PLACES = r""
 # ISO country codes the boards may return, that you can work in.
 HOME_COUNTRY_CODES = []
 
-# Google queries the daily agent runs. Each one is combined with the
-# site: filter for Lever, Greenhouse and Ashby (see scan/harvest-google.js).
+# Google queries the daily scan runs. Each one is combined with the
+# site: filter for Lever, Greenhouse and Ashby (see scan/harvest.py).
+# One result page per query. Keep each query short, or Google drops terms.
 GOOGLE_QUERIES = []
+
+# Chrome profile the scan reads pages with, through the Claude in Chrome
+# extension. The first session of each run stops unless google.com shows this
+# signed-in email. Leave empty to skip the check.
+CHROME_PROFILE_EMAIL = ""
+
+# The extension's device id for that Chrome, when more than one Chrome is
+# connected. Ask Claude to list connected browsers to find it. Display names
+# like "Browser 2" change order between sessions; the id does not.
+CHROME_DEVICE = ""
 
 # Highlight annual pay ranges whose upper end exceeds this amount in US dollars.
 SALARY_THRESHOLD_USD = 90_000
 
 # Enable after connecting Gmail to Claude Code.
 GMAIL_CHECK = False
+
+# ---- Optional. Every key below can stay as it is. ----
+
+# Extra Google searches: one per extra job site, plus salary searches.
+# Example: '("QA engineer" OR SDET)'. Empty turns them off.
+GOOGLE_ROLES = ""
+# Terms the salary searches exclude. Example: '-onsite -hybrid -"US only"'.
+GOOGLE_SALARY_EXCLUSIONS = ""
+
+# Job listing pages to read through Chrome, as
+# (page url, host of its job links, regex of a job link path, short name).
+LISTING_CARDS = []
+
+# LinkedIn Jobs and hiring posts, read through your signed-in Chrome.
+LINKEDIN_SCAN = False
+LINKEDIN_SEARCHES = []        # LinkedIn job search URLs
+LINKEDIN_FEED_MATCH = ""      # what counts as a hiring post, in plain words
+LINKEDIN_LANGUAGE = "English"
+
+# Recheck the jobs you reported as being in the wrong list.
+REPORTED_CHECK = False
+# Note words that mean "wrong kind of role". Empty uses ROLE_NOUN.
+REPORTED_ROLE_NOTES = r""
+
+# Email yourself a short post about new jobs after a clean daily run.
+SHARE_EMAIL = False
+SHARE_EMAIL_TO = ""
+SHARE_EMAIL_HASHTAGS = "#RemoteJobs"
+
+# Report server. Use "0.0.0.0" to open the report from other devices on your
+# network, and list the host names they use in SERVE_EXTRA_HOSTS.
+SERVE_HOST = "127.0.0.1"
+SERVE_EXTRA_HOSTS = ()
+
+# Lists that trigger a notification.
+NOTIFY_BUCKETS = ("clean", "check")
+
+# Extra report sections at the top, in order: {bucket: (title, note)}.
+# Private sources in me/sources/ write rows with their own bucket name.
+EXTRA_SECTIONS = {}
+# Bucket for jobs in your home country that are remote. Empty: none.
+HOME_REMOTE_BUCKET = ""
+# Name shown for the posting reviewer.
+AGENT_NAME = "Agent"
+SOURCE_PENDING_REASON = "Waiting for a review of the full posting"
+SOURCE_NOT_CHECKED = "Not checked yet"
+ONSITE_WORDS = r"hybrid|on[- ]?site"
+# Aggregator names to hide from the lists.
+HIDE_AGGREGATORS = ()
+# Extra link rows above the Clean list: (title, note, url).
+SIDE_LINKS = ()
+HOME_CHIP_TITLE = ""
+
+# Job titles in another language that are still your kind of job.
+ALT_LANGUAGE_ROLE = r""
+ALT_LANGUAGE_REASON = "title in another language; review scope and seniority"
+
+# Titles that may be physical-product quality work, the body words that
+# prove it, and the body words that prove it is software after all.
+PHYSICAL_TITLE = r""
+PHYSICAL_BODY = r""
+PHYSICAL_SOFTWARE_BODY = r""
+
+# Places and regions beyond HOME_PLACES.
+NEW_SCOPE_PLACES = r""          # places you added later; also scored in rank
+NEW_SCOPE_COUNTRY_CODES = []
+REMOTE_REGIONS = r""            # regions you can work remotely from, e.g. "Europe|EU|EEA"
+REGION_TARGET = ""
+REGION_LABEL = ""
+ELIGIBILITY_TARGET = ""         # label in "confirm <X> eligibility"; empty uses HOME_LABEL
+REGIONAL_TEAM = r""             # words that show a team hires in your region
+HOME_NAMED = r""                # what "names home" means in rank; empty uses HOME_PLACES
+HOME_FLAG = r""                 # what sets a job's home flag; empty uses HOME_PLACES + anywhere
+# Change this when you change your places: it expires saved reviews.
+GEOGRAPHY_POLICY = "generic-v1"
+
+# Mark unchecked clean jobs "check" until the Gmail check has run today.
+GMAIL_REQUIRE_FRESH = True
+
+# Posting review prompt. Empty values use generic text built from the keys above.
+CLASSIFY_SKILL = ""             # folder of the job-classify skill
+REVIEW_ROLE = ""
+REVIEW_CONTEXT = ""             # who you are and where you can legally work
+REVIEW_ROLE_NOTES = ""
+REVIEW_EXCLUSIONS = ""
+REVIEW_ACCEPTED_LOC = r""
+REVIEW_EXCLUDED_TITLES = r""
+REVIEW_CONTRADICTION = r""
+LEGACY_REVIEW_SIGNATURES = ()

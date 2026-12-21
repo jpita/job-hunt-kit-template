@@ -23,7 +23,9 @@ def show(items, show_all):
     for it in open_items:
         # A report with no reason at all is its own group: the row landed
         # somewhere with nothing said against it.
-        for r in it.get("reasons") or ["(no reason recorded)"]:
+        check = it.get("last_check") or {}
+        reasons = check.get("issues") or it.get("reasons") or ["(no reason recorded)"]
+        for r in reasons:
             by_reason[r].append(it)
 
     print(f"  {len(open_items)} report(s), {len(by_reason)} distinct reason(s)\n")
@@ -46,6 +48,8 @@ def show(items, show_all):
                     print(f'        > {line}')
             if not i.get("note") and not i.get("expected"):
                 print('        > no words given, so there is nothing to act on')
+            if (i.get("last_check") or {}).get("note"):
+                print(f'        checked: {i["last_check"]["note"]}')
         print()
 
 

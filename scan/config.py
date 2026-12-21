@@ -38,6 +38,9 @@ ROLE_NOUN = S.ROLE_NOUN
 TARGET_LABEL = S.TARGET_LABEL
 HOME_LABEL = S.HOME_LABEL
 GOOGLE_QUERIES = S.GOOGLE_QUERIES
+# Added later; an older me/search.py may not have them.
+CHROME_PROFILE_EMAIL = getattr(S, "CHROME_PROFILE_EMAIL", "")
+CHROME_DEVICE = getattr(S, "CHROME_DEVICE", "")
 
 TARGET_TITLE = re.compile(S.TARGET_TITLE, re.I)
 ROLE_GATE = re.compile(S.ROLE_GATE, re.I)

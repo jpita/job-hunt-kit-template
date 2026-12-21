@@ -11,9 +11,12 @@ No state, no report. rules.py owns the rules; this owns applying them.
 import json, re, urllib.request
 
 import rules
+import review_decisions
+import compensation
 
 UA = {"User-Agent": "Mozilla/5.0"}
-GEO_PREFIX = ("location:", "board says country", "body says based in")
+GEO_PREFIX = ("location:", "board says country", "body says based in",
+              "title scopes remote to")
 
 JOB_URL = re.compile(
     r"https://(?:jobs\.lever\.co|(?:job-)?boards(?:\.eu)?\.greenhouse\.io"
@@ -29,6 +32,11 @@ def bucket_for(hard, soft):
     role and also in the wrong country showed as one thing here and
     another on the page.
     """
+    for reason in soft:
+        if reason.startswith(review_decisions.PREFIX):
+            bucket = rules.canonical_bucket(reason[len(review_decisions.PREFIX):])
+            if bucket in review_decisions.BUCKETS:
+                return bucket
     if rules.NOT_QA_REASON in soft:
         return "notqa"
     if hard and all(h.startswith(GEO_PREFIX) for h in hard):
@@ -40,23 +48,25 @@ def bucket_for(hard, soft):
     return rules.title_bucket(soft) or "check"
 
 
-def judge(job):
+def judge(job, use_reviews=True):
     """(bucket, hard, soft) for one job dict.
 
     Expects: title, loc, body, country, remote. remote may be None when the
     board does not say.
     """
+    reviewed = review_decisions.match(job) if use_reviews else None
+    if reviewed:
+        return reviewed["bucket"], reviewed.get("hard", []), reviewed["soft"]
     t = job.get("title") or ""
     loc = job.get("loc") or ""
     body = job.get("body") or ""
     hay = f"{t} {loc} {body}"
 
     hard = [n for n, rx in rules.HARD if rx.search(hay)]
-    remote_here = bool(job.get("remote")) or bool(
-        rules.REMOTE.search(f"{t} {loc}")) or bool(
-        rules.REMOTE_LOC.search(loc)) or bool(
-        rules.REMOTE_BODY.search(body[:1500]))
+    remote_here = rules.remote_signal(job)
     soft = [n for n, rx in rules.SOFT if rx.search(hay) and not remote_here]
+    if rules.GOV_EQUIPMENT.search(t):
+        soft.append("US agency equipment requirement needs checking")
 
     ghard, gsoft = rules.geo_verdict(loc, job.get("country"), body, t,
                                      remote=remote_here)
@@ -70,7 +80,11 @@ def judge(job):
         soft.append(rules.NOT_QA_REASON)
     if rules.TITLE_WEAK.search(t):
         soft.append(rules.WRONG_ROLE_REASON)
-    if not rules.TITLE_OK.search(t):
+    if rules.physical_quality_role(t, body):
+        soft.append(rules.PHYSICAL_QUALITY_REASON)
+    if rules.ALT_LANGUAGE_ROLE.search(t):
+        soft.append(rules.ALT_LANGUAGE_REASON)
+    elif not rules.TITLE_OK.search(t):
         soft.append(rules.LEVEL_REASON)
 
     return bucket_for(hard, soft), hard, soft
@@ -86,7 +100,7 @@ def keep(title):
     title = (title or "").strip()
     if not title:
         return True
-    return bool(rules.TITLE_RELEVANT.search(title)) and not \
+    return bool(rules.TITLE_RELEVANT.search(title) or rules.ALT_LANGUAGE_ROLE.search(title)) and not \
         rules.TITLE_JUNK.search(title)
 
 
@@ -101,6 +115,16 @@ def _get(url, timeout=20):
 
 
 _ashby_boards = {}
+
+
+def lever_body(posting):
+    """Lever stores responsibilities and requirements separately from prose."""
+    parts = [posting.get("descriptionPlain") or rules.strip(posting.get("description")),
+             posting.get("additionalPlain") or rules.strip(posting.get("additional"))]
+    for section in posting.get("lists") or []:
+        if section.get("content"):
+            parts.append((section.get("text") or "") + " " + rules.strip(section["content"]))
+    return "\n".join(part for part in parts if part)
 
 
 def fetch(url):
@@ -120,10 +144,10 @@ def fetch(url):
             title=d.get("text", ""), url=url, company=slug,
             loc=" / ".join(cats.get("allLocations") or [cats.get("location", "")]),
             country=d.get("country") or "",
-            body=(d.get("descriptionPlain", "") + " "
-                  + d.get("additionalPlain", "")),
+            body=lever_body(d),
             remote=(d.get("workplaceType") == "remote"),
-            pay=(d.get("salaryRange") or {}).get("text", ""))
+            pay=(d.get("salaryRange") or {}).get("text", ""),
+            pay_ranges=compensation.lever(d.get('salaryRange')))
 
     if "greenhouse" in host:
         d = _get(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs/{jid}")
@@ -148,5 +172,6 @@ def fetch(url):
                 body=rules.strip(j.get("descriptionHtml")),
                 remote=j.get("isRemote"),
                 pay=(j.get("compensation") or {}).get(
-                    "compensationTierSummary") or "")
+                    "compensationTierSummary") or "",
+                pay_ranges=compensation.ashby(j.get('compensation')))
     return None

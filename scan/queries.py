@@ -10,3 +10,6 @@ import json
 import config
 
 print("window._GROUPS = " + json.dumps(config.GOOGLE_QUERIES) + ";")
+print("window._ROLES = " + json.dumps(getattr(config.S, "GOOGLE_ROLES", "")) + ";")
+print("window._SALARY_EXCLUSIONS = "
+      + json.dumps(getattr(config.S, "GOOGLE_SALARY_EXCLUSIONS", "")) + ";")

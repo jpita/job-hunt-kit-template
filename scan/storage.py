@@ -1,4 +1,5 @@
-"""Atomic writes for scanner state and generated reports."""
+"""Atomic writes for files read by the report while scans are running."""
+
 import json
 import os
 import pathlib

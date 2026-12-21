@@ -8,14 +8,22 @@ because they name the rule that misfired.
 One entry per report, append-only, so a repeat report is visible rather than
 overwriting the first.
 """
-import json, pathlib, datetime, os, tempfile
+import json, pathlib, datetime, os, tempfile, fcntl
+from contextlib import contextmanager
 
 import config
 
 F = config.STATE / "rule-reports.json"
 BUCKETS = ("clean", "check", "country", "blocked", "failed", "closed",
-           "handled", "")
+           "onsite", "handled", "")
 KEEP = 2000
+
+
+@contextmanager
+def locked():
+    with F.with_name(".rule-reports.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def load():
@@ -48,21 +56,23 @@ def add(url, bucket_now, expected="", reasons=(), company="", title="",
                 bucket_now=bucket_now[:20], expected=expected,
                 reasons=[str(r)[:200] for r in reasons][:12],
                 note=note[:1000], date=str(datetime.date.today()), open=True)
-    items = load()
-    items.append(item)
-    save(items)
+    with locked():
+        items = load()
+        items.append(item)
+        save(items)
     return item
 
 
 def resolve(reason):
     """Close every open report whose reasons include this string."""
-    items = load()
-    n = 0
-    for it in items:
-        if it.get("open") and reason in it.get("reasons", []):
-            it["open"] = False
-            it["resolved"] = str(datetime.date.today())
-            n += 1
-    if n:
-        save(items)
+    with locked():
+        items = load()
+        n = 0
+        for it in items:
+            if it.get("open") and reason in it.get("reasons", []):
+                it["open"] = False
+                it["resolved"] = str(datetime.date.today())
+                n += 1
+        if n:
+            save(items)
     return n

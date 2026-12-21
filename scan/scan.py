@@ -6,12 +6,10 @@ then screens the real text for the blockers Google cannot see (US-persons clause
 US-only remote, on-site). Prints only postings not seen before.
 """
 import argparse, json, os, re, sys, time, urllib.request, urllib.error
-
-import compensation
-import salary_boards
-import salary_rates
-import config
 import pathlib, datetime, html, zlib
+
+import config
+import rules
 
 HERE = config.STATE
 SEEN = HERE / "board-seen.json"
@@ -25,8 +23,8 @@ UA = {"User-Agent": "Mozilla/5.0"}
 DELAY = float(os.environ.get("SCAN_DELAY", "0.3"))
 
 # A full sweep of 751 boards takes about 17 minutes, which is why it was not
-# in the daily run. So Google was the only scheduled source, and on
-# Once, Google served /sorry/ and the day produced nothing.
+# in the daily run. So Google was the only scheduled source, and when
+# Google served /sorry/ the day produced nothing.
 #
 # Splitting the boards across seven days gives every board a weekly refresh
 # for about a seventh of the time. The slice comes from a hash of the board
@@ -38,10 +36,13 @@ import bodies
 import judge as judging
 import runlog
 import storage
+import compensation
+import salary_boards
+import salary_rates
 
 from rules import strip, salary
 
-HOME = config.HOME_OR_ANYWHERE
+HOME = rules.HOME_FLAG
 
 def posted_date(value):
     """Normalise board publication timestamps to YYYY-MM-DD."""
@@ -73,7 +74,7 @@ def ashby(slug):
                    loc=" / ".join(x for x in locs if x), country="",
                    remote=j.get("isRemote"), body=strip(j.get("descriptionHtml")),
                    pay=j.get("compensation", {}).get("compensationTierSummary") or "",
-                   pay_ranges=compensation.ashby(j.get("compensation")),
+                   pay_ranges=compensation.ashby(j.get('compensation')),
                    posted=posted_date(j.get("publishedAt"))))
     return out
 
@@ -96,8 +97,9 @@ def lever(slug):
                                   or [(j.get("categories") or {}).get("location", "")]),
                    country=j.get("country") or "",
                  remote=(j.get("workplaceType") == "remote"),
-                 body=(j.get("descriptionPlain", "") + " " + j.get("additionalPlain", "")), pay="",
-                 pay_ranges=compensation.lever(j.get("salaryRange")),
+                 body=judging.lever_body(j),
+                 pay=(j.get('salaryRange') or {}).get('text') or '',
+                 pay_ranges=compensation.lever(j.get('salaryRange')),
                  posted=posted_date(j.get("createdAt")))
             for j in d]
 
@@ -156,6 +158,7 @@ def close_missing(seen, answered, today):
             continue
         if v.get("last_seen") == today:
             if v.pop("closed", None):
+                v.pop("closure_evidence", None)
                 reopened.append(url)
             continue
         # The same role listed again under a new URL is a move, not a closure.
@@ -163,6 +166,7 @@ def close_missing(seen, answered, today):
             continue
         if not v.get("closed"):
             v["closed"] = today
+            v["closure_evidence"] = {"current_board_read": True, "target_absent": True}
             closed.append(url)
     return closed, reopened
 
@@ -176,8 +180,8 @@ def main():
     ap.add_argument("--board", action="append",
                     help="scan only this tracked source:slug; repeat for multiple boards")
     args = ap.parse_args()
-
     salary_rates.refresh()
+
     started = time.time()
     asked = boards_read()
 
@@ -188,10 +192,10 @@ def main():
         discovered boards takes long enough that one exception used to throw
         away every board already read.
         """
-        salary_boards.save()
         storage.write_json(SEEN, seen, indent=1)
         storage.write_json(BOARD_LOG, asked, indent=1, sort_keys=True)
         bodies.save(store)
+        salary_boards.save()
 
     seen = json.loads(SEEN.read_text()) if SEEN.exists() else {}
     # The text the rules read, kept so a rules change needs no new sweep.
@@ -234,11 +238,12 @@ def main():
             jobs = None
         # None means the board did not answer. Its postings keep their old
         # verdict and are never called closed on the strength of a failure.
-        salary_boards.observe(line, jobs)
         if jobs is None:
+            salary_boards.observe(line, None)
             failed.append(f"{src}:{slug}")
             continue
         answered.add((src, slug))
+        salary_boards.observe(line, jobs)
         asked[f"{src}:{slug}"] = today
         for job in jobs:
             t = job["title"]
@@ -266,7 +271,7 @@ def main():
                 blocked += 1
                 continue
             job["company"] = slug
-            job["home"] = seen[job["url"]]["home"]
+            job["home"] = seen[job["url"]].get("home", seen[job["url"]].get("latam", False))
             job["check"] = soft
             fresh.append(job)
 

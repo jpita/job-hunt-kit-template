@@ -1,0 +1,163 @@
+"""A single posting review routes and persists decisions safely."""
+import atexit
+import os
+import pathlib
+import sys
+import tempfile
+
+_root = tempfile.TemporaryDirectory(prefix="jobkit-tests-")
+atexit.register(_root.cleanup)
+_me = pathlib.Path(_root.name) / "me"
+_me.mkdir()
+(_me / "search.py").write_text(
+    'NAME = ""\n'
+    'TIMEZONE = "UTC"\n'
+    'PORT = 8777\n'
+    'ROLE_NOUN = "software QA"\n'
+    'TARGET_LABEL = "senior"\n'
+    'HOME_LABEL = "Brazil"\n'
+    'ROLE_GATE = r"\\bqa\\b|quality|test"\n'
+    'TARGET_TITLE = r"senior|lead|staff|principal|sênior"\n'
+    'EXCLUDE_TITLES = r"manager"\n'
+    'LOWER_LEVEL = r"\\bjunior\\b|mid[- ]level"\n'
+    'HOME_PLACES = r"Brazil|LATAM|Latin America|Portugal|Spain|Europe"\n'
+    'HOME_COUNTRY_CODES = ["BR", "PT", "ES"]\n'
+    'GOOGLE_QUERIES = []\n'
+    'REVIEW_ACCEPTED_LOC = r"Portugal|Spain|Madrid|Barcelona|Lisbon|Porto"\n',
+    encoding="utf-8")
+os.environ.setdefault("JOBKIT_ME", str(_me))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+import json
+import pathlib
+import tempfile
+import unittest
+from unittest import mock
+
+import bodies
+import scan_review as luna
+import marks
+import report
+import review_decisions
+import rule_reports
+
+
+class OneShotTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        self.url = 'https://jobs.lever.co/example/00000000-0000-0000-0000-000000000001'
+        self.job = dict(url=self.url, title='QA Engineer', loc='Remote Europe', country='',
+                        remote=True, company='example', body='Build automated software tests.')
+        self.row = dict(url=self.url, title='QA Engineer', company='example')
+        self.audit = self.root/'audit'; self.audit.mkdir()
+        self.board = self.root/'board.json'; self.google = self.root/'google.json'
+        self.board.write_text(json.dumps({self.url:dict(company='example', title='QA Engineer',
+            blocked=[], check=['title is not a staff-level quality role'], date='2026-10-07')}))
+        self.google.write_text('[]')
+        for obj, attr, value in ((report,'BOARD',self.board), (report,'GOOGLE',self.google),
+            (marks,'F',self.root/'marks.json'), (bodies,'F',self.root/'bodies.gz'),
+            (review_decisions,'F',self.root/'reviews.json'), (rule_reports,'F',self.root/'reports.json')):
+            patch = mock.patch.object(obj,attr,value); patch.start(); self.addCleanup(patch.stop)
+        patch = mock.patch.object(report,'main'); patch.start(); self.addCleanup(patch.stop)
+        patch = mock.patch.object(report.gmail_check, 'load', return_value={
+            self.url: {'match': 'none', 'checked_at': report.runlog.now()}})
+        patch.start(); self.addCleanup(patch.stop)
+        patch = mock.patch.object(report.scan_agent_state, 'load', return_value={})
+        patch.start(); self.addCleanup(patch.stop)
+
+    def decision(self,bucket='level'):
+        return dict(bucket=bucket, location_eligible='yes', software_qa='yes', arrangement='remote',
+            legal_restriction=False, reason='Remote Europe software testing role below senior level.',
+            evidence_ids=['e001'], evidence=['QA Engineer'], model=luna.MODEL, reasoning_effort='low')
+
+    def test_promotion_reopens_only_automatic_archive_and_survives_judging(self):
+        marks.set_fields(self.url,state='luna_filtered',note='Human note\nLuna review (old): old finding')
+        result=luna.persist(self.url,self.row,self.job,self.decision(),self.audit)
+        self.assertEqual(result['destination'],'One level down')
+        self.assertEqual(marks.load()[self.url]['state'],'')
+        self.assertTrue(marks.load()[self.url]['note'].startswith('Human note\n'))
+        self.assertEqual(report.load()[0]['bucket'],'level')
+        self.assertEqual(review_decisions.match(self.job)['bucket'],'level')
+
+    def test_uncertain_fit_is_kept_in_check_instead_of_archived(self):
+        decision={**self.decision('check'),'location_eligible':'unclear','reason':'Confirm Portugal hiring.'}
+        luna.persist(self.url,self.row,self.job,decision,self.audit)
+        self.assertEqual(report.load()[0]['bucket'],'check')
+        self.assertFalse(marks.is_handled(marks.load()[self.url]))
+
+    def test_exclusion_is_archived_without_manual_rejection(self):
+        decision={**self.decision('country'),'location_eligible':'no','reason':'US-only hiring.'}
+        luna.persist(self.url,self.row,self.job,decision,self.audit)
+        self.assertEqual(report.load()[0]['bucket'],'luna_filtered')
+        self.assertEqual(marks.load()[self.url]['state'],'luna_filtered')
+
+    def test_applied_mark_is_preserved_before_fetching(self):
+        marks.set_fields(self.url,state='applied',note='Submitted directly')
+        original=marks.load()
+        with mock.patch.object(luna.reported_check,'read') as read:
+            result=luna.review(self.url)
+        self.assertEqual(result['status'],'manual_mark_preserved')
+        self.assertEqual(marks.load(),original)
+        read.assert_not_called()
+
+    def test_access_failure_does_not_mutate_or_classify(self):
+        before=self.board.read_text()
+        with mock.patch.object(luna.reported_check,'read',return_value=('unknown',None)), \
+             mock.patch.object(luna,'classify') as classify:
+            result=luna.review(self.url)
+        self.assertEqual(result['status'],'needs_browser')
+        self.assertFalse(result['changed'])
+        self.assertEqual(self.board.read_text(),before)
+        self.assertEqual(marks.load(),{})
+        classify.assert_not_called()
+
+    def test_excerpts_are_exact_and_unknown_references_fail(self):
+        source=luna.excerpts({**self.job,'body':'<p>'+('Exact words. '*60)+'</p>'})
+        hay=' '.join(luna.normal(self.job.get(field)) for field in ('title','loc','country'))+' '+luna.normal('Exact words. '*60)
+        self.assertTrue(all(s['text'] in hay and len(s['text'])<=180 for s in source.values()))
+        with self.assertRaises(ValueError):
+            luna.validate({**self.decision(),'evidence_ids':['invented']},source,'live')
+
+    def test_clean_cannot_hide_unresolved_eligibility(self):
+        with self.assertRaises(ValueError):
+            luna.validate({**self.decision('clean'),'location_eligible':'unclear'},luna.excerpts(self.job),'live')
+
+    def test_madrid_is_not_wrong_country_because_remote_scope_is_unclear(self):
+        job={**self.job,'loc':'Berlin, Germany; Madrid, Spain','remote':None,
+             'body':'Flexible work location. Work from home or from the office.'}
+        patch=mock.patch.object(luna,'ACCEPTED_LOC',luna.re.compile('Madrid|Lisbon',luna.re.I)); patch.start(); self.addCleanup(patch.stop)
+        with self.assertRaises(ValueError):
+            luna.validate({**self.decision('country'),'location_eligible':'no'},luna.excerpts(job),'live')
+
+    def test_explicit_residency_restriction_can_still_exclude_a_spain_office(self):
+        job={**self.job,'loc':'Madrid, Spain','body':'Applicants must be based in the United States.'}
+        decision={**self.decision('country'),'location_eligible':'no'}
+        self.assertEqual(luna.validate(decision,luna.excerpts(job),'live')['bucket'],'country')
+
+    def test_resolved_report_no_longer_overrides_a_positive_review(self):
+        self.root.joinpath('reports.json').write_text(json.dumps([dict(url=self.url,open=True,note='Wrong country')]))
+        luna.persist(self.url,self.row,self.job,self.decision('clean'),self.audit)
+        self.assertEqual(report.load()[0]['bucket'],'clean')
+        self.assertFalse(rule_reports.load()[0]['open'])
+
+    def test_running_scanner_cannot_restore_old_derived_classification(self):
+        luna.persist(self.url,self.row,self.job,self.decision('check'),self.audit)
+        board=json.loads(self.board.read_text())
+        board[self.url]['check']=['title is not a staff-level quality role']
+        self.board.write_text(json.dumps(board))
+        self.assertEqual(report.load()[0]['bucket'],'check')
+
+    def test_changed_content_downgrades_positive_review_to_check(self):
+        luna.persist(self.url,self.row,self.job,self.decision('clean'),self.audit)
+        cache=bodies.load()
+        bodies.put(cache,self.url,{**self.job,'body':'Now requires office attendance in another country.'})
+        bodies.save(cache)
+        row=report.load()[0]
+        self.assertEqual(row['bucket'],'check')
+        self.assertIn('refresh Agent review',' '.join(row['soft']))
+
+
+if __name__=='__main__':
+    unittest.main()

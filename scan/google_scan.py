@@ -2,8 +2,8 @@
 """Judge the job pages Google returned. No company list, no board sweep.
 
 Input is the JSON from harvest-google.js: a list of job page URLs. Each one is
-fetched from its board API for the country and the full body, then judged with
-the same rules as rules.py.
+read through its board API or public JobPosting metadata for the location and
+full description, then judged with the same rules as rules.py.
 
 Nothing is dropped. Every job Google returned appears in the report, sorted
 into a bucket, so a wrong rule is visible rather than silent.
@@ -14,7 +14,8 @@ bucket, and everything older stays listed underneath.
 
   python3 google_scan.py harvest.json
 """
-import json, re, sys, pathlib, datetime, html, urllib.request, urllib.error
+import json, pathlib, re, sys, datetime, html, urllib.request, urllib.error
+from urllib.parse import urlsplit
 
 import config
 
@@ -23,6 +24,9 @@ import judge as judging  # one place both scanners judge from
 import rules  # the title and geography rules live there
 import runlog
 import storage
+import compensation
+import chrome_bridge
+from posting_url import posting_url
 
 HERE = config.STATE
 OUT = HERE / "google-report.html"
@@ -48,8 +52,35 @@ def posted_date(value):
 
 def parse(url):
     """(source, slug, job id) from a job page URL."""
+    url = posting_url(url)
     m = JOB_URL.match(url)
     if not m:
+        parts = urlsplit(url)
+        host = (parts.hostname or '').lower()
+        if parts.scheme not in ('http', 'https'):
+            return None
+        if host.endswith('.myworkdayjobs.com') and '/job/' in parts.path:
+            path = parts.path.split('/job/', 1)[1].rstrip('/').removesuffix('/apply')
+            if path:
+                return 'page', host.split('.')[0], path.split('/')[-1]
+        patterns = [
+            ('apply.workable.com', r'^/([^/]+)/j/([^/]+)(?:/|$)', True),
+            ('jobs.workable.com', r'^/view/([A-Za-z0-9_-]+)(?:/|$)', False),
+            ('careers.airbnb.com', r'^/positions/(\d+)(?:/|$)', False),
+            ('.zohorecruit.com', r'^/jobs/Careers/(\d+)(?:/|$)', False),
+            ('jobs.smartrecruiters.com', r'^/([^/]+)/(\d+[^/]*)(?:/|$)', True),
+            ('.teamtailor.com', r'^/jobs/(\d+[^/]*)(?:/|$)', False),
+            ('.recruitee.com', r'^/(?:l/[^/]+/)?o/([^/]+)(?:/|$)', False),
+            ('.breezy.hr', r'^/p/([^/]+)(?:/|$)', False),
+            ('ats.rippling.com', r'^/(?:[a-z]{2}(?:-[a-z0-9]{2,4})?/)?([^/]+)/jobs/([0-9a-f-]{16,40})(?:/|$)', True),
+        ]
+        for domain, pattern, company_in_path in patterns:
+            if not (host.endswith(domain) if domain.startswith('.') else host == domain):
+                continue
+            match = re.match(pattern, parts.path, re.I)
+            if match:
+                return ('page', match[1], match[2]) if company_in_path else (
+                    'page', 'airbnb' if host == 'careers.airbnb.com' else host.split('.')[0], match[1])
         return None
     host = url.split("/")[2]
     src = ("lever" if "lever" in host
@@ -58,6 +89,14 @@ def parse(url):
 
 
 def get(url):
+    if chrome_bridge.enabled():
+        page = chrome_bridge.read(url)
+        if chrome_bridge.status(page) not in (0, 200):
+            return None
+        try:
+            return json.loads(page.get('body', ''))
+        except ValueError:
+            return None
     try:
         with urllib.request.urlopen(
                 urllib.request.Request(url, headers=UA), timeout=25) as r:
@@ -75,9 +114,10 @@ def fetch_lever(slug, jid, url):
         title=d.get("text", ""), url=url, company=slug,
         loc=" / ".join(cats.get("allLocations") or [cats.get("location", "")]),
         country=d.get("country") or "",
-        remote=d.get("workplaceType") == "remote",
-        body=(d.get("descriptionPlain", "") + " " + d.get("additionalPlain", "")),
+        remote=(d.get("workplaceType") == "remote"),
+        body=judging.lever_body(d),
         pay=(d.get("salaryRange") or {}).get("text", ""),
+        pay_ranges=compensation.lever(d.get('salaryRange')),
         posted=posted_date(d.get("createdAt")))
 
 
@@ -110,11 +150,73 @@ def fetch_ashby(slug, jid, url):
                 remote=j.get("isRemote"),
                 body=rules.strip(j.get("descriptionHtml")),
                 pay=(j.get("compensation") or {}).get("compensationTierSummary") or "",
+                pay_ranges=compensation.ashby(j.get('compensation')),
                 posted=posted_date(j.get("publishedAt")))
     return None
 
 
 FETCH = {"lever": fetch_lever, "greenhouse": fetch_greenhouse, "ashby": fetch_ashby}
+
+
+def fetch_public(slug, jid, url):
+    """Public posting endpoints for boards whose HTML can be an empty shell."""
+    parts = urlsplit(posting_url(url))
+    host = parts.hostname or ''
+    title, body, loc, country, remote, posted = '', '', '', '', None, ''
+    if host == 'apply.workable.com':
+        data = get(f'https://apply.workable.com/api/v2/accounts/{slug}/jobs/{jid}') or {}
+        title = data.get('title') or ''
+        body = '\n'.join(rules.strip(data.get(field) or '')
+                         for field in ('description', 'requirements', 'benefits'))
+        places = data.get('locations') or [data.get('location') or {}]
+        loc = ' / '.join(', '.join(str(p.get(k)) for k in ('city', 'region', 'country') if p.get(k))
+                         for p in places if isinstance(p, dict))
+        country = (data.get('location') or {}).get('country') or ''
+        remote = data.get('remote')
+        workplace = data.get('workplace')
+        if isinstance(workplace, str) and workplace.lower() in ('hybrid', 'on-site', 'on_site', 'onsite'):
+            loc = workplace.replace('_', '-') + ' / ' + loc
+        published = data.get('published')
+        posted = posted_date(published) if not isinstance(published, bool) else ''
+    elif host == 'jobs.smartrecruiters.com':
+        posting_id = jid.split('-', 1)[0]
+        data = get(f'https://api.smartrecruiters.com/v1/companies/{slug}/postings/{posting_id}') or {}
+        title = data.get('name') or ''
+        sections = (data.get('jobAd') or {}).get('sections') or {}
+        body = '\n'.join(rules.strip(section.get('text') or '')
+                         for section in sections.values() if isinstance(section, dict))
+        place = data.get('location') or {}
+        loc = place.get('fullLocation') or ', '.join(str(place.get(k))
+                for k in ('city', 'region', 'country') if place.get(k))
+        country, remote = place.get('country') or '', place.get('remote')
+        if place.get('hybrid'):
+            loc = 'Hybrid / ' + loc
+        posted = posted_date(data.get('releasedDate'))
+    elif host.endswith('.myworkdayjobs.com') and '/job/' in parts.path:
+        prefix, path = parts.path.split('/job/', 1)
+        board = prefix.rstrip('/').split('/')[-1]
+        endpoint = f'https://{host}/wday/cxs/{slug}/{board}/job/{path.rstrip("/").removesuffix("/apply")}'
+        data = (get(endpoint) or {}).get('jobPostingInfo') or {}
+        title, body = data.get('title') or '', rules.strip(data.get('jobDescription') or '')
+        loc = ' / '.join(p for p in [data.get('location'), *(data.get('additionalLocations') or [])]
+                         if isinstance(p, str) and p)
+    elif host.endswith('.teamtailor.com'):
+        feed = get(f'https://{host}/jobs.json') or {}
+        for item in feed.get('items') or []:
+            match = re.search(r'/jobs/(\d+)', item.get('url') or '')
+            if not match or match[1] != jid.split('-', 1)[0]:
+                continue
+            node = item.get('_jobposting') or {}
+            node = {**node, '@type': 'JobPosting', 'title': item.get('title') or node.get('title'),
+                    'description': node.get('description') or item.get('content_html') or item.get('content_text')}
+            return from_jsonld('<script type="application/ld+json">' + json.dumps(node) + '</script>', url, slug)
+    if not title or not body.strip():
+        return None
+    if remote:
+        loc = 'Remote / ' + loc
+    return dict(url=url, company=slug, title=title, body=body, loc=loc,
+                country=country, remote=remote, pay='', posted=posted)
+
 
 TITLE_TAG = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 OG_TITLE = re.compile(r'<meta[^>]+property="og:title"[^>]+content="([^"]*)"', re.I)
@@ -125,6 +227,11 @@ ASHBY_APPDATA = re.compile(r"window\.__appData\s*=\s*(\{)")
 
 def fetch_page(url):
     """(status, final url, text) for the public job page, redirects followed."""
+    url = posting_url(url)
+    if chrome_bridge.enabled():
+        page = chrome_bridge.read(url)
+        status = chrome_bridge.status(page)
+        return status, page.get('resolved_url', url), page.get('html', '')
     try:
         with urllib.request.urlopen(
                 urllib.request.Request(url, headers=UA), timeout=25) as r:
@@ -156,9 +263,16 @@ def _place(node):
         if not isinstance(n, dict):
             continue
         a = n.get("address") or {}
-        bits = [a.get("addressLocality"), a.get("addressRegion"),
-                a.get("addressCountry")]
+        if not isinstance(a, dict):
+            if isinstance(a, str):
+                out.append(a)
+            continue
+        country = a.get('addressCountry')
+        if isinstance(country, dict):
+            country = country.get('name') or country.get('identifier')
+        bits = [a.get("addressLocality"), a.get("addressRegion"), country]
         text = ", ".join(str(b) for b in bits if b)
+        text = text or str(n.get('name') or '')
         if text:
             out.append(text)
     return out
@@ -172,32 +286,70 @@ def from_jsonld(page, url, slug):
     """
     for block in LD_JSON.findall(page):
         try:
-            d = json.loads(block.strip())
+            d = json.loads(block.strip(), strict=False)
         except json.JSONDecodeError:
             continue
-        for d in (d if isinstance(d, list) else [d]):
-            if not isinstance(d, dict) or d.get("@type") != "JobPosting":
+        nodes = d if isinstance(d, list) else [d]
+        while nodes:
+            d = nodes.pop(0)
+            if not isinstance(d, dict):
+                continue
+            graph = d.get('@graph')
+            if isinstance(graph, list):
+                nodes.extend(graph)
+            kind = d.get('@type') or []
+            if 'JobPosting' not in (kind if isinstance(kind, list) else [kind]):
                 continue
             locs = _place(d.get("jobLocation"))
-            if d.get("jobLocationType") == "TELECOMMUTE":
+            locs.extend(_place(d.get('applicantLocationRequirements')))
+            remote = d.get('jobLocationType') == 'TELECOMMUTE'
+            if remote:
                 locs.insert(0, "Remote")
             pay = d.get("baseSalary") or {}
+            pay = pay[0] if isinstance(pay, list) and pay else pay
             val = pay.get("value") if isinstance(pay, dict) else {}
             money = ""
+            ranges = []
             if isinstance(val, dict) and (val.get("minValue") or val.get("value")):
-                money = " ".join(str(x) for x in [
-                    pay.get("currency", ""), val.get("minValue") or val.get("value"),
-                    val.get("maxValue"), val.get("unitText", "")] if x)
+                low = val.get('minValue') or val.get('value')
+                high = val.get('maxValue') or low
+                code = pay.get('currency') or d.get('salaryCurrency') or 'unknown'
+                unit = str(val.get('unitText') or '').lower()
+                money = f'{code} {low}–{high} {unit}'.strip()
+                try:
+                    value = compensation.entry(low, high, code, unit, money)
+                    if value:
+                        ranges.append(value)
+                except (ValueError, TypeError):
+                    pass
             return dict(
                 title=str(d.get("title") or "")[:200], url=url, company=slug,
-                loc=" / ".join(locs), country="",
+                loc=" / ".join(dict.fromkeys(locs)), country="", remote=True if remote else None,
                 body=rules.strip(d.get("description") or ""),
-                pay=money, posted=posted_date(d.get("datePosted")))
+                pay=money, pay_ranges=ranges, posted=posted_date(d.get("datePosted")))
     return None
 
 
 def _path(u):
     return u.split("?")[0].split("#")[0].split("/", 3)[-1].rstrip("/").lower()
+
+
+def desktop_removed(url, final):
+    requested, resolved = urlsplit(url), urlsplit(final)
+    host = requested.hostname or ''
+    if host != resolved.hostname or _path(url) != _path(final):
+        return False
+    page = chrome_bridge.read(posting_url(url))
+    body = page.get('body', '')
+    if host.endswith('.myworkdayjobs.com') and '/job/' in requested.path:
+        return any(line.strip() in (
+            "The page you are looking for doesn't exist.", "La página que busca no existe."
+        ) for line in body.splitlines())
+    if host == 'jobs.lever.co':
+        return "The job posting you're looking for might have closed, or it has been removed. (404 error)." in body
+    if host.endswith('.breezy.hr'):
+        return 'Position Closed' in body and 'Sorry, this position is no longer accepting candidates.' in body
+    return False
 
 
 def read_page(url, slug):
@@ -211,21 +363,27 @@ def read_page(url, slug):
     posting is gone, which is worth more than leaving the row unread.
     """
     status, final, page = fetch_page(url)
-    if status == 0:
+    if status == 0 and not page:
         return "unknown", ""
     title = page_title(page)
-    if status == 404:
+    api_board = parse(url)
+    api_board = api_board and api_board[0] in FETCH
+    if status == 404 and api_board:
         return "closed", title
-    if status == 200:
+    if status == 200 or (status == 0 and chrome_bridge.enabled()):
         job = from_jsonld(page, url, slug)
-        if job and job.get("title"):
+        if job and job.get("title") and job.get('body'):
             return "live", job
+        if chrome_bridge.enabled() and desktop_removed(url, final):
+            return "closed", title
         m = ASHBY_APPDATA.search(page)
-        if m and re.search(r'"posting"\s*:\s*null', page):
+        if api_board and m and re.search(r'"posting"\s*:\s*null', page):
             return "closed", title
         # Redirected off the posting's own path: the board sent the visitor to
         # a board root or a careers page because the posting is not there.
-        if _path(final) != _path(url):
+        redirected = _path(final) != _path(url)
+        if api_board and ((not chrome_bridge.enabled() and redirected)
+                          or (redirected and 'error=true' in final)):
             return "closed", title
     return "unknown", title
 
@@ -257,7 +415,7 @@ SECTIONS = [
     ("clean", "Clean", "nothing against them"),
     ("check", "Worth a glance", "right role, only the arrangement is unclear"),
     ("level", "One level down", f"a real {config.ROLE_NOUN}, below the level you want"),
-    ("role", "Wrong kind of role", f"not a {config.ROLE_NOUN}"),
+    ("notqa", "Wrong kind of role", f"not a {config.ROLE_NOUN}"),
     ("country", "Wrong country", "tied to a place you cannot work from"),
     ("blocked", "Legally impossible", "US persons, clearance, US-only"),
     ("closed", "Closed", "the board itself says the posting is gone"),
@@ -289,7 +447,7 @@ def render(rows, queried, today):
 
     parts = []
     for key, name, note in SECTIONS:
-        items = [r for r in rows if r["bucket"] == key]
+        items = [r for r in rows if rules.canonical_bucket(r["bucket"]) == key]
         n_new = len([r for r in items if r["first_seen"] == today])
         extra = f", {n_new} new" if n_new else ""
         parts.append(f'<h2>{name} <span class="count">({len(items)}{extra})</span> '
@@ -329,6 +487,7 @@ def main():
 
     store = bodies.load()
     rows = []
+    unverified_closed = set()
     for i, url in enumerate(urls, 1):
         previous = history.get(url, {})
         first = previous.get("first_seen", today)
@@ -341,15 +500,30 @@ def main():
                              closed=""))
             continue
         src, slug, jid = p
-        job = FETCH[src](slug, jid, url)
-        if not job:
+        fetcher = FETCH.get(src, fetch_public)
+        try:
+            job = fetcher(slug, jid, url)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            print(f'  ! Posting endpoint failed; trying the page: {url}: {error}', file=sys.stderr)
+            job = None
+        if not job or not job.get('title') or not job.get('body'):
             # The API said nothing. Read the page a visitor would see before
             # calling the posting unreadable: a live Lever posting whose API
             # answers 404 is still fully readable from the page itself.
-            state, found = read_page(url, slug)
+            try:
+                state, found = read_page(url, slug)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+                print(f'  ! Posting page unreadable; retaining for review: {url}: {error}', file=sys.stderr)
+                state, found = 'unknown', previous.get('title', '')
             if state == "live":
                 job = found
             else:
+                # A challenge page cannot reopen a posting whose closure was
+                # already verified. Preserve it until fresh live evidence.
+                if state == "unknown" and previous.get("closed"):
+                    rows.append({**previous, "bucket": "closed"})
+                    unverified_closed.add(url)
+                    continue
                 rows.append(dict(
                     company=slug, title=found, url=url,
                     bucket="closed" if state == "closed" else "failed",
@@ -359,6 +533,8 @@ def main():
                           else ["the board API and the page both refused"]),
                     first_seen=first, posted=posted, pay="",
                     closed=today if state == "closed" else ""))
+                if state == "closed" and chrome_bridge.enabled():
+                    rows[-1]["closure_evidence"] = {"posting_removed": True, "verified_navigation": True}
                 continue
         bodies.put(store, url, job)
         bucket, hard, soft = judging.judge(job)
@@ -373,12 +549,30 @@ def main():
         if i % 25 == 0:
             print(f"  {i}/{len(urls)}", file=sys.stderr)
 
-    # Do not replace the last useful snapshot after a substantial read failure.
-    read_ok = sum(r["bucket"] != "failed" for r in rows)
+    # A partial outage must not replace the previous history with hundreds of
+    # unreadable rows or claim a successful Google scan.
+    read_ok = sum(r["bucket"] != "failed" and r["url"] not in unverified_closed
+                  for r in rows)
     minimum = max(1, (len(urls) + 1) // 2)
+    # Retain new discoveries even when an outage prevents publishing this
+    # batch. The review queue also retries unchanged URLs that failed to read.
+    import scan_agent_state
+    pending = scan_agent_state.load(strict=True)
+    for row in rows:
+        clean = posting_url(row['url'])
+        if clean != row['url']:
+            row['alt_url'] = clean
+        if read_ok < minimum or row['bucket'] == 'failed' or row['url'] in unverified_closed:
+            key = scan_agent_state.identity(row['url'])
+            pending[key] = {**pending.get(key, {}), 'url': row['url'], 'status': 'pending',
+                            'reason': 'Google source check incomplete; full posting review required.',
+                            'fresh_required': True,
+                            'row': {**history.get(row['url'], {}), **row}}
+    scan_agent_state.save(pending)
     if read_ok < minimum:
-        runlog.record("google", ok=False,
-                      why=f"only {read_ok} of {len(urls)} current pages could be read",
+        if store:
+            bodies.save(store)
+        runlog.record("google", ok=False, why=f"only {read_ok} of {len(urls)} current pages could be read",
                       urls_in=len(urls), read_ok=read_ok)
         print(f"  ! Google processing incomplete: {read_ok} of {len(urls)} pages read",
               file=sys.stderr)

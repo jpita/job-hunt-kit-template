@@ -11,18 +11,18 @@ an open tab refreshes itself.
   python3 serve.py            http://127.0.0.1:<PORT from me/search.py>
   python3 serve.py --port N
 
-Nothing is exposed off this machine: it binds 127.0.0.1 and refuses a request
-whose Host header is not local, so another site cannot reach it.
+By default it binds 127.0.0.1 and refuses a request whose Host header is not
+local, so another site cannot reach it. Set SERVE_HOST = "0.0.0.0" and
+SERVE_EXTRA_HOSTS in me/search.py to reach it from a phone on your Wi-Fi.
 
 A launchd agent keeps it running, so editing this file changes nothing until:
 
   launchctl kickstart -k gui/$(id -u)/com.$(whoami).job-scan-server
 """
-import argparse, datetime, json, pathlib, threading, webbrowser
-
-import config
+import argparse, datetime, json, pathlib, threading, time, traceback, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import config
 import marks
 import report
 import rule_reports
@@ -31,34 +31,143 @@ HERE = config.STATE
 CODE = pathlib.Path(__file__).parent
 PAGE = HERE / "report.html"
 ASIDE = HERE / "report-rejected.html"
+SALARY = HERE / "salary-boards.html"
 # Any of these changing means the page is out of date.
-WATCH = [HERE / n for n in ("board-seen.json", "google-seen.json",
-         "feedback.json", "rule-reports.json", "runs.json", "gmail-applications.json", "link-checks.json", "posting-reviews.json", "salary-boards.json", "salary-rates.json")] + [
-         CODE / n for n in ("report.py", "rules.py", "judge.py", "rank.py",
-         "marks.py")] + [config.FILE]
-ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+WATCH = [HERE / n for n in (
+    "work/linkedin/results.json", "board-seen.json", "google-seen.json", "feedback.json",
+    "rule-reports.json", "runs.json", "agent-check-pending.json",
+    "gmail-applications.json", "link-checks.json", "posting-reviews.json",
+    "salary-boards.json", "salary-rates.json")] + [
+    CODE / n for n in (
+        "report.py", "rules.py", "judge.py", "rank.py", "marks.py",
+        "scan_agent_state.py", "gmail_check.py", "salary_boards.py",
+        "compensation.py", "salary_rates.py")] + [config.FILE]
+SERVE_HOST = getattr(config.S, "SERVE_HOST", "127.0.0.1")
+ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]",
+                 *getattr(config.S, "SERVE_EXTRA_HOSTS", ()))
+
+
+def watched():
+    """Every file whose change makes the page stale, private sources included."""
+    return WATCH + sorted((HERE / "sources").glob("*.json"))
+
 
 _build_lock = threading.Lock()
+_last_build = 0.0
+REBUILD_INTERVAL = 30
+_mark_lock = threading.Lock()
+_refresh_lock = threading.Lock()
+_refresh_timer = None
+
+
+def set_mark(url, *, context=None, **fields):
+    """Apply/reopen the grouped application while retaining individual notes."""
+    with _mark_lock:
+        state = fields.get('state')
+        if state not in ('applied', ''):
+            return marks.set_fields(url, **fields)
+        saved = marks.load()
+        row = context if isinstance(context, dict) else None
+        variants = []
+        if row is None:
+            # Compatibility for older pages: raw metadata only, no report processing.
+            catalog = json.loads(report.BOARD.read_text()) if report.BOARD.exists() else {}
+            for item in json.loads(report.GOOGLE.read_text()) if report.GOOGLE.exists() else []:
+                catalog.setdefault(item['url'], item)
+            row = next((item for u, item in catalog.items()
+                        if report.job_identity(u) == report.job_identity(url)), None)
+            if row:
+                variants = [u for u, item in catalog.items()
+                            if report.role_identity(item) == report.role_identity(row)]
+        if not row or not all(isinstance(row.get(k), str) and row[k].strip()
+                              for k in ('company', 'title')):
+            if state == 'applied':
+                raise ValueError('Refresh the page and try marking Applied again')
+            return marks.set_fields(url, **fields)
+        variants = row.get('urls', variants)
+        if not isinstance(variants, list) or any(not isinstance(u, str) or len(u) > 500
+                or not u.startswith(('https://', 'http://')) for u in variants):
+            raise ValueError('Invalid grouped job links')
+        role = report.role_identity(row)
+        identities = {report.job_identity(u) for u in [url, *variants]}
+        applied = {u for u, item in saved.items() if item['state'] == 'applied'
+                   and (report.job_identity(u) in identities
+                        or (item.get('application') and report.role_identity(item['application']) == role))}
+        targets = {url}
+        if state == 'applied':
+            protected = {report.job_identity(u) for u, item in saved.items()
+                         if item['state'] in ('applied', 'wont')}
+            targets.update(u for u in variants if report.job_identity(u) not in protected)
+        elif saved.get(url, {}).get('state') != 'wont' and row.get('state') != 'wont':
+            targets.update(applied)
+        entry = marks.set_fields(url, row=row, **fields)
+        for other in sorted(targets - {url}):
+            marks.set_fields(other, row=row, state=state)
+        return entry
+
+
+def schedule_rebuild():
+    """Coalesce quick clicks and rebuild after the save has been acknowledged."""
+    global _refresh_timer
+    with _refresh_lock:
+        if _refresh_timer:
+            _refresh_timer.cancel()
+        _refresh_timer = threading.Timer(0.5, lambda: build_if_stale(force=True))
+        _refresh_timer.daemon = True
+        _refresh_timer.start()
 
 
 def version():
-    """A token that changes when any source of the page changes."""
-    stamps = []
-    for f in WATCH:
-        stamps.append(f.stat().st_mtime_ns if f.exists() else 0)
-    return "-".join(str(s) for s in stamps)
+    """Refresh clients only when a completed page is available."""
+    build_if_stale()
+    return page_version()
 
 
-def build_if_stale(which=None):
-    """Rebuild both pages when their sources are newer. Returns one page."""
+def page_version():
+    return "-".join(str(f.stat().st_mtime_ns if f.exists() else 0)
+                    for f in (PAGE, ASIDE, SALARY))
+
+
+def build_if_stale(which=None, *, force=False):
+    """Serve completed pages while refreshing stale data in the background."""
+    global _last_build
     which = which or PAGE
-    with _build_lock:
-        newest = max(f.stat().st_mtime_ns for f in WATCH if f.exists())
-        stale = [f for f in (PAGE, ASIDE, HERE / "salary-boards.html")
-                 if not f.exists() or f.stat().st_mtime_ns < newest]
-        if stale:
-            report.main()
+    if not which.exists():
+        with _build_lock:
+            if not which.exists():
+                report.main()
+                _last_build = time.monotonic()
         return which.read_bytes()
+    if not _build_lock.acquire(blocking=False):
+        return which.read_bytes()
+    try:
+        newest = max(f.stat().st_mtime_ns for f in watched() if f.exists())
+        stale = [f for f in (PAGE, ASIDE, SALARY)
+                 if not f.exists() or f.stat().st_mtime_ns < newest]
+        refresh = force or (stale and time.monotonic() - _last_build >= REBUILD_INTERVAL)
+    except BaseException:
+        _build_lock.release()
+        raise
+    if not refresh:
+        _build_lock.release()
+        return which.read_bytes()
+
+    def rebuild():
+        global _last_build
+        inputs = (marks.F, rule_reports.F)
+        saved_versions = [f.stat().st_mtime_ns if f.exists() else 0 for f in inputs]
+        try:
+            report.main()
+        except Exception:
+            traceback.print_exc()
+        finally:
+            _last_build = time.monotonic()
+            _build_lock.release()
+            if [f.stat().st_mtime_ns if f.exists() else 0 for f in inputs] != saved_versions:
+                schedule_rebuild()
+
+    threading.Thread(target=rebuild, daemon=True).start()
+    return which.read_bytes()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -71,10 +180,10 @@ class Handler(BaseHTTPRequestHandler):
             print(f"{datetime.datetime.now():%H:%M:%S} {fmt % a}", flush=True)
 
     def _local_only(self):
-        host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].lower()
         if host in ALLOWED_HOSTS:
             return True
-        self.send_error(403, "this server only answers on 127.0.0.1")
+        self.send_error(403, "this server only answers on local names")
         return False
 
     def _send(self, code, body, ctype="application/json"):
@@ -98,7 +207,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/report.html", "/report-rejected.html", "/salary-boards.html"):
             try:
                 html = build_if_stale(
-                    HERE / path.lstrip("/") if path != "/" else PAGE)
+                    SALARY if path == "/salary-boards.html" else ASIDE if path == "/report-rejected.html" else PAGE)
             except Exception as e:
                 return self._send(500, f"could not build the report: {e}",
                                   "text/plain; charset=utf-8")
@@ -127,32 +236,48 @@ class Handler(BaseHTTPRequestHandler):
             if not fields:
                 return self._send(400, {"error": "nothing to change"})
             try:
-                entry = marks.set_fields(url, **fields)
+                set_mark(url, context=data.get('context'), **fields)
             except (ValueError, OSError) as e:
                 return self._send(400, {"error": str(e)})
-            return self._send(200, {"url": url, "entry": entry,
-                                    "version": version()})
+            try:
+                self._send(200, {'saved': True})
+            finally:
+                schedule_rebuild()
+            return
 
         if path == "/rule-report":
             if not (data.get("note") or "").strip() and not data.get("expected"):
                 return self._send(400, {"error": "say what is wrong"})
             try:
-                row = report.row_for(url)
-                if not row:
-                    return self._send(404, {"error": "no such job in the report"})
+                context = data.get("context")
+                if context is None:
+                    # Tabs opened before report context was added still work.
+                    row = report.row_for(url)
+                    if not row:
+                        return self._send(404, {"error": "no such job in the report"})
+                    context = dict(company=row["company"], title=row["title"], bucket=row["bucket"],
+                                   reasons=row["hard"] + row["soft"])
+                if (not isinstance(context, dict)
+                        or not all(isinstance(context.get(key), str) for key in ("company", "title", "bucket"))
+                        or not isinstance(context.get("reasons"), list)
+                        or not all(isinstance(reason, str) for reason in context["reasons"])):
+                    raise ValueError("Invalid job details. Reload the page and try again.")
+                previous_version = page_version()
                 item = rule_reports.add(
                     url,
-                    bucket_now=row.get("bucket", ""),
+                    bucket_now=context["bucket"],
                     expected=str(data.get("expected", "")),
-                    reasons=(row.get("hard") or []) + (row.get("soft") or []),
-                    company=row.get("company", ""),
-                    title=row.get("title", ""),
+                    reasons=context["reasons"],
+                    company=context["company"],
+                    title=context["title"],
                     note=str(data.get("note", "")))
             except (ValueError, TypeError, OSError) as e:
                 return self._send(400, {"error": str(e)})
-            # rule-reports.json is watched, so the page rebuilds and the badge
-            # appears without a manual refresh.
-            return self._send(200, {"item": item, "version": version()})
+            try:
+                self._send(200, {"item": item, "version": previous_version})
+            finally:
+                schedule_rebuild()
+            return
         self.send_error(404)
 
 
@@ -163,7 +288,7 @@ def main():
                     help="do not open a browser tab")
     a = ap.parse_args()
     where = f"http://127.0.0.1:{a.port}"
-    httpd = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    httpd = ThreadingHTTPServer((SERVE_HOST, a.port), Handler)
     print(f"job scan report on {where}", flush=True)
     print("  marks go to feedback.json, wrong-bucket reports to "
           "rule-reports.json", flush=True)

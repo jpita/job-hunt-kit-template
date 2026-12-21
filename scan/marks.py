@@ -5,7 +5,7 @@ feedback.json started as url -> "good" | "bad". It now holds three separate
 things per job, because they answer different questions:
 
   verdict  good | bad | ""        was this worth showing me
-  state    applied | wont | ""    have I dealt with it
+  state    applied | wont | luna_filtered | ""    have I dealt with it
   note     free text              why
 
 The old one-word shape is still read, so nothing marked before this file
@@ -21,17 +21,21 @@ import config
 F = config.STATE / "feedback.json"
 
 VERDICTS = ("good", "bad", "")
-# "wont" is short for "will not apply". Both hide the job from the live lists.
-STATES = ("applied", "wont", "")
-HANDLED = ("applied", "wont")
+# "wont" is short for "will not apply". "luna_filtered" archives a reviewed
+# job without claiming a manual rejection. All three hide the job from the live lists.
+STATES = ("applied", "wont", "luna_filtered", "")
+HANDLED = ("applied", "wont", "luna_filtered")
 
 
 def _entry(v):
     """One stored value, in the new shape, whichever shape it was saved in."""
     if isinstance(v, str):
         return {"verdict": v, "state": "", "note": "", "date": ""}
-    return {"verdict": v.get("verdict", ""), "state": v.get("state", ""),
-            "note": v.get("note", ""), "date": v.get("date", "")}
+    entry = {"verdict": v.get("verdict", ""), "state": v.get("state", ""),
+             "note": v.get("note", ""), "date": v.get("date", "")}
+    if isinstance(v.get("application"), dict):
+        entry["application"] = v["application"].copy()
+    return entry
 
 
 def load():
@@ -56,7 +60,7 @@ def save(marks):
         raise
 
 
-def set_fields(url, **fields):
+def set_fields(url, *, row=None, **fields):
     """Change only the named fields of one job. Returns the stored entry.
 
     Reads the live file first, so a click in the browser cannot overwrite a
@@ -69,6 +73,19 @@ def set_fields(url, **fields):
             raise ValueError(f"state must be one of {STATES}")
     marks = load()
     entry = marks.get(url) or _entry({})
+    if fields.get("state") == "applied" and (
+            entry["state"] != "applied" or not entry.get("application")):
+        import report
+        import bodies
+        row = row or report.row_for(url)
+        if row:
+            title = row["title"]
+            if not title or title.strip().casefold() == row["company"].strip().casefold():
+                title = (bodies.load().get(url) or {}).get("title") or title
+            entry["application"] = {
+                "company": row["company"], "title": title,
+                "date": (entry["date"] if entry["state"] == "applied" else "")
+                        or str(datetime.date.today())}
     entry.update({k: v for k, v in fields.items()
                   if k in ("verdict", "state", "note")})
     entry["date"] = str(datetime.date.today())

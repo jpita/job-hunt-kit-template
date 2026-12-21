@@ -1,18 +1,31 @@
-# Daily job scan: instructions for the agent
+# Daily job scan: how it runs
 
-Run this once a day. Paths are relative to the repo root.
+`scan/daily-agent.sh` runs every step. No agent follows this file; it explains the run.
 All state and output is in `me/scan/`.
 
-1. Use the connected Chrome session provided by the scanner agent selected during setup. Do not use a generic web search or background HTTP requests for Google.
-2. Run `python3 scan/queries.py`. Inject its output into the Google tab, then inject `scan/harvest-google.js`.
-3. For each URL in `window._queries()`: navigate to it, run `window._page()`, follow the real **Next** link. Wait about 10 seconds between navigations. Read at most five result pages per query.
-4. If Google shows `/sorry/` or "unusual traffic", stop the browser part at once. Do not retry. Run `python3 scan/runlog.py google --blocked`, then `python3 scan/report.py`, and report the block.
-5. Save `window._all().jobs` as `me/scan/harvest-YYYY-MM-DD.json`, with today's date in the `TIMEZONE` from `me/search.py`. Shape: `{"jobs":["https://..."]}`.
-6. Run `python3 scan/runlog.py google --ok --found N`. N is the number of URLs.
-7. Run `python3 scan/google_scan.py me/scan/harvest-YYYY-MM-DD.json`.
-8. Run `python3 scan/report.py`.
-9. Check that `me/scan/report.html` shows today's date and the health strip reads "Both scans are current". If not, say which source is stale.
-10. Summarize only new jobs in **Clean** or **Worth a glance**. If there are none, say so. Report any block or failed step.
-11. Do not open the report. The wrapper opens it after you exit.
+## Steps
 
-The wrapper already ran `discover.py` and `scan.py --slice`. Do not run them.
+1. `discover.py` and `scan.py --slice`. No browser.
+2. Start `chrome_bridge.py` and `chrome_pump.sh`. If Chrome does not connect, the run records a failure and stops.
+3. `harvest.py`: each query in `GOOGLE_QUERIES` × Lever, Greenhouse and Ashby. One result page per query, never pagination.
+4. `google_scan.py`, `verify.py`, `gmail_check.py` (if `GMAIL_CHECK`), `scan_agent.py review`.
+5. `report.py`, `notify.py`, the daily record.
+
+A few hours later `watchdog.py` shows a Mac notification if today's run is missing or failed. Rerun with `scan/daily-agent.sh`.
+
+## Chrome
+
+- Pages load in your real Chrome profile through the Claude in Chrome extension. The claude CLI is needed whichever provider reviews postings.
+- `chrome_pump.sh` runs short `claude -p --chrome` sessions on Haiku. The model only opens pages; it never reads them.
+- The bridge redirects the tab to each page. The page posts its own text back to the bridge as a form. Chrome blocks `fetch()` to 127.0.0.1 behind a local network prompt; a form post is not blocked.
+- Pacing lives in the bridge: 6 to 10 s between any two loads, 15 to 22 s on the same site, 20 to 30 s between Google queries.
+- A site that shows a challenge page is skipped for the rest of the run.
+- Google `/sorry/` stops the harvest and records `google served /sorry/`.
+- `CHROME_DEVICE` and `CHROME_PROFILE_EMAIL` in `me/search.py` pin the Chrome and check its account.
+- Log: `me/scan/chrome-pump.log`.
+
+## Harvest checkpoints
+
+- `me/scan/google-harvest/<start-seconds>/<n>.json`, one per query.
+- A rerun on the same day resumes at the first missing page.
+- `me/scan/harvest-YYYY-MM-DD.json` is written only when every page is saved.

@@ -8,7 +8,7 @@ answers.
 
 Two sources, because no free engine allows unattended site: querying:
 
-  GitHub code search   runs in cron, no browser, no CAPTCHA. The default.
+  GitHub code search   runs from the daily wrapper, no browser. The default.
   --slugs FILE         JSON from harvest-google.js, the real Google site:
                        harvest. It needs the Claude Chrome extension and a live
                        session, so it is run by hand, not by cron.
@@ -66,6 +66,7 @@ def gh_search(host, page):
            "-f", f'q="{host}"',
            "-f", f"per_page={PER_PAGE}", "-f", f"page={page}"]
     try:
+        # Share the interval across pages and platforms, including failed calls.
         if _last_github_call is not None:
             delay = GITHUB_CALL_INTERVAL - (time.monotonic() - _last_github_call)
             if delay > 0:
