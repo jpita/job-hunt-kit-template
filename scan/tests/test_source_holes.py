@@ -271,5 +271,29 @@ class LinkedInSearchTests(unittest.TestCase):
         self.assertEqual(result["status"], "timed out")
 
 
+def run_linkedin(jobs, feed_status="ok", runs=()):
+    """Run linkedin_scan.main on a scan result. Return (exit code, record mock)."""
+    data = {"linkedin_jobs": {"status": "ok", "items": jobs},
+            "linkedin_feed": {"status": feed_status, "items": []}}
+    with tempfile.TemporaryDirectory() as directory:
+        with mock.patch.object(linkedin_scan, "ENABLED", True), \
+             mock.patch.object(linkedin_scan, "SEARCHES", ["search"]), \
+             mock.patch.object(linkedin_scan, "CACHE", pathlib.Path(directory) / "results.json"), \
+             mock.patch.object(linkedin_scan, "scan", return_value=(data, {})), \
+             mock.patch.object(linkedin_scan.runlog, "load", return_value=list(runs)), \
+             mock.patch.object(linkedin_scan.runlog, "record") as record, \
+             contextlib.redirect_stdout(io.StringIO()):
+            code = linkedin_scan.main()
+    return code, record
+
+
+class LinkedInResultTests(unittest.TestCase):
+    def test_a_failed_feed_fails_the_run(self):
+        code, record = run_linkedin([linkedin_job(1)], feed_status="LinkedIn login required")
+        self.assertEqual(code, 1)
+        self.assertFalse(record.call_args.kwargs["ok"])
+        self.assertIn("linkedin_feed: LinkedIn login required", record.call_args.kwargs["why"])
+
+
 if __name__ == "__main__":
     unittest.main()

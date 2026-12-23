@@ -137,10 +137,11 @@ def main():
                 pay='', closed='', alt_url='')
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     storage.write_json(CACHE, dict(date=str(today), status=status, rows=rows, counts=counts))
-    ok = status.get('linkedin_jobs') == 'ok'
+    problems = [f'{source}: {value}' for source, value in status.items() if value != 'ok']
+    ok = not problems
     totals = {s:sum(r['bucket']==s and r['last_seen']==str(today) for r in rows.values()) for s in SOURCES}
-    why = '' if all(v == 'ok' for v in status.values()) else status.get('linkedin_feed') or TEXT['incomplete']
-    runlog.record('linkedin', ok=ok, **totals, **counts, why='' if ok and not why else why)
+    why = '' if ok else TEXT['incomplete'] + '. ' + '; '.join(problems)
+    runlog.record('linkedin', ok=ok, **totals, **counts, why=why)
     print(status, totals, counts)
     return int(not ok)
 
