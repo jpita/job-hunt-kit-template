@@ -44,11 +44,35 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - The session stops for a Claude limit only when Claude itself reports the error.
 - The pump starts Chrome when it is not open.
 - Verify checks the rows with the oldest check first. It starts no new row after 3000 s. The rest come first in the next run.
-- A page that Chrome did not read is saved as unknown with the reason. It is never saved as a broken link.
+- A page that Chrome did not read keeps its earlier link result. The entry records the attempt in `tried`.
+- With no earlier result, the page is saved as unknown with the reason. It is never saved as a broken link.
+- Verify records a failed run when more than half of its rows were unread.
+- The posting review starts no new review after 3000 s. One review has 330 s.
 - Session log: `me/scan/chrome-pump.log`. One trace per session: `me/scan/chrome-pump-*.jsonl`, kept 7 days.
 
 ## Harvest checkpoints
 
-- `me/scan/google-harvest/<start-seconds>/<n>.json`, one per query.
-- A rerun on the same day resumes at the first missing page.
-- `me/scan/harvest-YYYY-MM-DD.json` is written only when every page is saved.
+- `me/scan/google-harvest/<start-seconds>/<n>.json`, one per query. A page with no job link is not saved.
+- A rerun on the same day reads only the missing pages.
+- `me/scan/harvest-YYYY-MM-DD.json` holds the links of every saved page. `failed_searches` lists the queries that failed.
+- One failed query does not stop the others. Three failed queries in a row stop the reading.
+- Exit 4: saved but incomplete. `google_scan.py` judges the links and the Google run is recorded as failed.
+- Exit 3: Google blocked. `google_scan.py --all-known` judges the saved links, then the open known jobs, oldest check first.
+- That refresh saves every 10 rows, stops at 3000 s and is recorded as a failed Google run.
+
+## Saved results
+
+- A Google row whose page cannot be read keeps its saved content and gets `read_failed` and `read_error`.
+- A Google job closed with proof is checked again through the board API only.
+- A board link missing from its board is closed, also when the same title is live under another link. `moved_to` names that link.
+- A closed link check stays until a later check reads the job as live. A live check expires after 7 days.
+- `scan.py --slice` also reads boards not read for over 7 days. It starts no new board after 2100 s.
+- The posting review also queues every open, unmarked job with no saved review.
+- Every fourth review goes to the job that waited longest. A conflicting review is saved as Worth a glance.
+
+## Failed steps
+
+- LinkedIn fails when a search or the feed fails, or when it finds under half of the best run of the last 7 days.
+- The posting review fails on an error, a paused provider, or 3 failures with no review done. A backlog alone does not fail the daily run.
+- The health banner and the failure notification list every source that recorded a run. More than 50 jobs waiting for review is a warning.
+- The run lock holds the process id and when that process started.

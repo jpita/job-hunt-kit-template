@@ -60,9 +60,9 @@ The selected agent reviews open postings against `me/preferences.md`, after link
 
 ## Verify links
 
-The daily scan rechecks links in Clean, Worth a glance, and One level down. It checks public posting pages and supported board APIs. A working replacement opens from the job title. Inconclusive checks leave the job available for review. To preview the results without saving them, run `python3 scan/verify.py --bucket clean --dry-run`. Use `--all` to check every open row. Rows with the oldest check go first. With `--budget SECONDS` no new row starts after that time, and the next run starts with the rest.
+The daily scan rechecks links in Clean, Worth a glance, and One level down. It checks public posting pages and supported board APIs. A working replacement opens from the job title. Inconclusive checks leave the job available for review and keep the earlier result. To preview the results without saving them, run `python3 scan/verify.py --bucket clean --dry-run`. Use `--all` to check every open row. Rows with the oldest check go first. With `--budget SECONDS` no new row starts after that time, and the next run starts with the rest.
 
-The dashboard sorts each list when you click a column heading. High salary ads shows eligible roles whose advertised annual range exceeds `SALARY_THRESHOLD_USD` in `me/search.py` (default US$90,000). Open **Salary-disclosing company boards** to see which boards published pay and when they were checked.
+The dashboard sorts each list when you click a column heading. Applied, Won't apply and reopen cover every link of a grouped role. A posting whose link is spelled in several ways shows once. High salary ads shows eligible roles whose advertised annual range exceeds `SALARY_THRESHOLD_USD` in `me/search.py` (default US$90,000). Those roles show only there. Open **Salary-disclosing company boards** to see which boards published pay and when they were checked.
 
 ## Optional features
 
