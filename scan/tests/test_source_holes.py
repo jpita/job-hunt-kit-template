@@ -36,6 +36,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 os.environ.setdefault("JOB_SCAN_AGENT", "claude")
 
 import google_scan
+import harvest
 import review_decisions
 import scan_agent_state
 
@@ -171,6 +172,76 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(record.call_args.args, ("google",))
         self.assertFalse(record.call_args.kwargs["ok"])
         self.assertIn("blocked", record.call_args.kwargs["why"])
+
+
+def run_harvest(found):
+    """Run harvest.main over three searches. found(n) gives the links of search n."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        folder = root / "1700000000"
+        folder.mkdir()
+        read = []
+
+        def links_of(number):
+            read.append(number)
+            return found(number)
+
+        with mock.patch.object(harvest, "queries", return_value=[1, 2, 3]), \
+             mock.patch.object(harvest, "folder_for_today", return_value=folder), \
+             mock.patch.object(harvest.config, "STATE", root), \
+             mock.patch.object(harvest, "LISTINGS", []), \
+             mock.patch.object(harvest.chrome_bridge, "enabled", return_value=True), \
+             mock.patch.object(harvest, "read", side_effect=lambda number: number), \
+             mock.patch.object(harvest, "google_jobs", side_effect=links_of), \
+             mock.patch.object(harvest.runlog, "record") as record, \
+             contextlib.redirect_stdout(io.StringIO()):
+            code = harvest.main()
+        files = [json.loads(p.read_text()) for p in root.glob("harvest-*.json")]
+        checkpoints = sorted(p.name for p in folder.glob("*.json"))
+    return code, files, checkpoints, record
+
+
+class HarvestFailureTests(unittest.TestCase):
+    def test_one_failed_search_keeps_the_others(self):
+        def found(number):
+            if number == 2:
+                raise ValueError("no page")
+            return [lever(number)]
+
+        code, files, checkpoints, record = run_harvest(found)
+        self.assertEqual(code, 4)
+        self.assertEqual(files, [{"jobs": [lever(1), lever(3)], "failed_searches": [2]}])
+        self.assertEqual(checkpoints, ["1.json", "3.json"])
+        self.assertFalse(record.call_args.args[1])
+        self.assertIn("2", record.call_args.kwargs["why"])
+
+    def test_a_block_still_saves_the_links_found_before_it(self):
+        def found(number):
+            if number == 2:
+                raise harvest.Blocked("sorry")
+            return [lever(number)]
+
+        code, files, _checkpoints, _record = run_harvest(found)
+        self.assertEqual(code, 3)
+        self.assertEqual(files, [{"jobs": [lever(1)]}])
+
+    def test_an_incomplete_search_is_not_a_google_success(self):
+        _code, _rows, record, _pending = scan_google(
+            [], {"jobs": [lever(1)], "failed_searches": [7]},
+            lambda request: ("live", dict(JOB)))
+        self.assertFalse(record.call_args.kwargs["ok"])
+        self.assertIn("7", record.call_args.kwargs["why"])
+
+    def test_the_refresh_after_a_block_reads_the_saved_links_first(self):
+        read = []
+        scan_google([saved(lever(1))], [lever(2)],
+                    lambda request: read.append(request[0]) or ("live", dict(JOB)))
+        self.assertEqual(read, [lever(2), lever(1)])
+
+    def test_the_daily_run_judges_a_partial_or_blocked_harvest(self):
+        text = (pathlib.Path(harvest.__file__).parent / "daily-agent.sh").read_text()
+        self.assertIn("0|4)", text)
+        self.assertIn('--all-known "$STATE/harvest-$TODAY.json"', text)
 
 
 if __name__ == "__main__":

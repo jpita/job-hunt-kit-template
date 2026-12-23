@@ -126,18 +126,22 @@ if on LINKEDIN_SCAN; then
 fi
 TODAY=$(TZ="$TIMEZONE" /bin/date +%F)
 step 2700 harvest.py >>"$STATE/harvest.log" 2>&1
-case $? in
-  0)
+HARVEST=$?
+case $HARVEST in
+  0|4)
+    (( HARVEST == 0 )) || fail
     if ! step 3600 google_scan.py "$STATE/harvest-$TODAY.json" >>"$STATE/google-scan.log" 2>>"$STATE/google-scan.err.log"; then
       fail
       runlog google --failure-since "$STARTED" || runlog google --failed >>"$STATE/google-scan.err.log" 2>&1
     fi ;;
   3)
     fail
-    if ! step 3600 google_scan.py --all-known >>"$STATE/google-scan.log" 2>>"$STATE/google-scan.err.log"; then
+    if ! step 3600 google_scan.py --all-known "$STATE/harvest-$TODAY.json" >>"$STATE/google-scan.log" 2>>"$STATE/google-scan.err.log"; then
       runlog google --failure-since "$STARTED" || runlog google --failed >>"$STATE/google-scan.err.log" 2>&1
     fi ;;
-  *) fail; runlog google --failed >>"$STATE/google-scan.err.log" 2>&1 ;;
+  *)
+    fail
+    runlog google --failure-since "$STARTED" || runlog google --failed >>"$STATE/google-scan.err.log" 2>&1 ;;
 esac
 
 if ! step 3600 verify.py --budget 3000 --bucket clean --bucket check --bucket level >>"$STATE/verify.log" 2>>"$STATE/verify.err.log"; then

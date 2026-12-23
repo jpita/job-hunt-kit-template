@@ -5,10 +5,11 @@ Each query in GOOGLE_QUERIES (me/search.py) runs once per host below.
 One result page per query, never pagination: repeated pagination got the
 Chrome session blocked. The signed-in Chrome session paces every page
 load. Each Google page is saved as a numbered checkpoint, so a rerun on the same
-day resumes at the first missing page. The dated harvest file is written only
-when every Google page is saved.
+day reads only the missing pages. The dated harvest file holds the links of
+every saved page.
 
-Exit 0: harvest saved. Exit 3: Google blocked. Exit 1: incomplete.
+Exit 0: harvest saved. Exit 4: saved, but some searches failed.
+Exit 3: Google blocked. Exit 1: searches failed and no link was found.
 """
 from contextlib import ExitStack
 from datetime import datetime
@@ -207,35 +208,49 @@ def main():
     folder = folder_for_today()
     today = datetime.fromtimestamp(int(folder.name), ZONE).date().isoformat()
     jobs = []
-    number = 0
     blocked = False
-    try:
-        with ExitStack() as connection:
-            for number, url in enumerate(urls, 1):
-                checkpoint = folder / f'{number}.json'
+    failed = []
+    with ExitStack() as connection:
+        for number, url in enumerate(urls, 1):
+            checkpoint = folder / f'{number}.json'
+            if blocked and not checkpoint.exists():
+                continue
+            try:
                 if not checkpoint.exists():
                     if not chrome_bridge.enabled():
                         connection.enter_context(chrome_bridge.connected())
                     storage.write_json(checkpoint, google_jobs(read(url)))
                 jobs += json.loads(checkpoint.read_text())
-                print(f'google {number}/{len(urls)}: {len(jobs)} links so far', flush=True)
-    except Blocked as error:
-        print(f'google blocked at query {number}: {error}', flush=True)
-        runlog.record('google', False, why='google served /sorry/, unusual traffic')
-        blocked = True
-    except (ValueError, OSError, chrome_bridge.Unavailable, page_read.Unavailable) as error:
-        print(f'google incomplete at query {number}: {error}', flush=True)
-        return 1
+            except Blocked as error:
+                print(f'google blocked at query {number}: {error}', flush=True)
+                runlog.record('google', False, why='google served /sorry/, unusual traffic')
+                blocked = True
+                continue
+            except (ValueError, OSError, chrome_bridge.Unavailable, page_read.Unavailable) as error:
+                print(f'google incomplete at query {number}: {error}', flush=True)
+                failed.append(number)
+                continue
+            print(f'google {number}/{len(urls)}: {len(jobs)} links so far', flush=True)
     for listing, host, pattern, name in LISTINGS:
         try:
             jobs += cards(listing, host, pattern, folder, name)
         except (ValueError, Blocked, page_read.Unavailable) as error:
             print(f'{name} unavailable: {error}', flush=True)
+    unique = list(dict.fromkeys(posting_url(u) for u in jobs))
+    why = f'Google search incomplete: searches {", ".join(map(str, failed))} failed' if failed else ''
+    if failed and not blocked and not unique:
+        runlog.record('google', False, why=why)
+        return 1
+    harvest = {'jobs': unique}
+    if failed:
+        harvest['failed_searches'] = failed
+    storage.write_json(config.STATE / f'harvest-{today}.json', harvest)
+    print(f'harvest-{today}.json: {len(unique)} unique URLs', flush=True)
     if blocked:
         return 3
-    unique = list(dict.fromkeys(posting_url(u) for u in jobs))
-    storage.write_json(config.STATE / f'harvest-{today}.json', {'jobs': unique})
-    print(f'harvest-{today}.json: {len(unique)} unique URLs', flush=True)
+    if failed:
+        runlog.record('google', False, why=why)
+        return 4
     return 0
 
 
