@@ -110,6 +110,20 @@ class LinkSpellingTests(HolesCase):
         serve.set_mark(self.CLEAN, state="")
         self.assertFalse(marks.is_handled(marks.load()[dirty]))
 
+class LinkCheckAgeTests(HolesCase):
+    def test_old_closed_check_holds_and_old_live_check_expires(self):
+        gone, moved, untried = ("https://a.example/" + n for n in ("gone", "moved", "untried"))
+        old = "2026-10-20"
+        self.write_board({u: listing(title=u) for u in (gone, moved, untried)})
+        (self.root / "link-checks.json").write_text(json.dumps({
+            gone: {"status": "closed", "link": "", "date": old},
+            moved: {"status": "live", "link": "https://a.example/new", "date": old},
+            untried: {"status": "unknown", "tried": old}}))
+        rows = {r["url"]: r for r in report.load()}
+        self.assertEqual((rows[gone]["bucket"], rows[gone]["closed"]), ("closed", old))
+        self.assertEqual(rows[moved]["alt_url"], "")
+        self.assertEqual(rows[untried]["closed"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

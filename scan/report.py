@@ -342,8 +342,10 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
     if include_verification and checks.exists():
         for url, check in json.loads(checks.read_text()).items():
             row = rows.get(url)
-            if (not row or row["closed"] or check["date"] < row["first_seen"]
-                    or (datetime.date.today() - datetime.date.fromisoformat(check["date"])).days > 7):
+            if (not row or row["closed"] or not check.get("date")
+                    or check["date"] < row["first_seen"]
+                    or (check["status"] != "closed"
+                        and (datetime.date.today() - datetime.date.fromisoformat(check["date"])).days > 7)):
                 continue
             if check["status"] == "closed":
                 review = reviews.get(review_decisions.identity(url), {})
