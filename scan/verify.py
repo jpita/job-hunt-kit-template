@@ -12,8 +12,11 @@ A replacement link is saved alongside the original so marks and history survive.
   python3 verify.py --bucket level
   python3 verify.py --all
 """
-import argparse, datetime, fcntl, json, re, sys
+import argparse, datetime, fcntl, json, re, sys, time
 import concurrent.futures as cf
+from contextlib import ExitStack
+from pathlib import Path
+from queue import SimpleQueue
 import urllib.request
 from urllib.parse import urlsplit
 
@@ -22,6 +25,7 @@ import chrome_bridge
 import config
 import report
 import runlog
+from run_limited import LinkWorker, serve_links
 from posting_url import posting_url
 import storage
 
@@ -52,9 +56,15 @@ def board_of(row):
     return None
 
 
+class Unread(Exception):
+    """Chrome did not read the page. That says nothing about the link."""
+
+
 def link_works(url, jid):
     """True when the URL serves that posting's own page, redirects included."""
-    status, final, page = g.fetch_page(url)
+    status, final, page, unread = g.page_state(url)
+    if unread:
+        raise Unread(f'link not checked: {unread}')
     if status != 200:
         return False
     # Landing on a board root, with or without an error flag, is not the
@@ -92,18 +102,17 @@ def closure_evidence(row, page=None):
         if board and board[0] == 'greenhouse':
             _, slug, jid = board
             endpoint = f'https://boards-api.greenhouse.io/v1/boards/{slug}/jobs'
-            data = g.get(endpoint)
+            # Corroborate Chrome against the board API independently of the browser session.
+            data = g.public_json(endpoint)
             jobs = data.get('jobs') if isinstance(data, dict) else None
             if (not isinstance(jobs, list) or data.get('meta', {}).get('total', len(jobs)) != len(jobs)
                     or any(str(job['id']) == str(jid) for job in jobs)):
                 return None
-            status, _, _ = g.fetch_page(endpoint + '/' + jid)
+            status, _, _ = g.public_page(endpoint + '/' + jid)
             if status in (404, 410):
                 return dict(current_board_url=endpoint, current_board_read=True,
                             target_absent=True, posting_removed=True, posting_status=status)
         elif (parts.hostname or '').endswith('.myworkdayjobs.com'):
-            if chrome_bridge.enabled():
-                return None
             path = parts.path.split('/')
             board_name = path[path.index('job') - 1]
             slug = path[-1]
@@ -117,7 +126,7 @@ def closure_evidence(row, page=None):
                         and parts.hostname == observed.hostname
                         and parts.path.rstrip('/') == observed.path.rstrip('/')
                         and "The page you are looking for doesn't exist." in page.get('body', ''))
-            if not explicit and g.fetch_page(endpoint + '/job/' + slug)[0] not in (404, 410):
+            if not explicit and g.public_page(endpoint + '/job/' + slug)[0] not in (404, 410):
                 return None
 
             def search(text):
@@ -159,7 +168,7 @@ def closure_evidence(row, page=None):
 
 
 def check(row):
-    """("live"|"closed"|"unknown", working link) for one row.
+    """Return the status, working link and closure evidence for one row.
 
     The board API and the public page are asked separately, and the link is
     resolved once: a posting can be live with a dead link, and a link that
@@ -169,47 +178,81 @@ def check(row):
     b = board_of(row)
     if not b:
         state, _ = g.read_page(row["url"], row.get("company", ""))
-        if state != "live" and closure_evidence(row):
-            return "closed", ""
-        return ("live", row["url"]) if state == "live" else ("unknown", "")
+        if state == "live":
+            return "live", row["url"], None
+        evidence = closure_evidence(row)
+        return ("closed" if evidence else "unknown"), "", evidence
     src, slug, jid = b
-    if chrome_bridge.enabled():
-        original = row['url']
-        states = []
-        for url in dict.fromkeys((original, row.get('alt_url') or original)):
-            state, _ = g.read_page(url, slug)
-            if state == 'live':
-                return 'live', url
-            page = chrome_bridge.read(posting_url(url))
-            title = ' '.join((row.get('title') or '').casefold().split())
-            lines = {' '.join(line.casefold().split()) for line in page.get('body', '').splitlines()}
-            if (state == 'unknown' and title and title in lines
-                    and jid.casefold() in page.get('resolved_url', '').casefold()
-                    and chrome_bridge.status(page) in (0, 200)):
-                return 'live', url
-            states.append(state)
-        if all(state == 'closed' for state in states):
-            return 'closed', ''
-        return 'unknown', ''
     if src not in g.FETCH:
         job = g.fetch_public(slug, jid, row['url'])
         if job and job.get('title') and job.get('body'):
-            return 'live', ''
+            return 'live', row['url'], None
         state, _ = g.read_page(row['url'], slug)
-        if state != 'live' and closure_evidence(row):
-            return 'closed', ''
-        return state, ''
+        evidence = closure_evidence(row) if state != 'live' else None
+        return ('closed' if evidence else state), '', evidence
     try:
         on_api = bool(g.FETCH[src](slug, jid, row["url"]))
         link = working_link(src, slug, jid, row["url"])
+    except Unread:
+        raise
     except Exception:
-        return "unknown", ""
+        return "unknown", "", None
     if on_api or link:
-        return "live", link
+        return "live", link, None
     state, _ = g.read_page(row["url"], slug)
-    if state != 'closed' and closure_evidence(row):
-        return 'closed', ''
-    return ("closed" if state == "closed" else "unknown"), ""
+    evidence = closure_evidence(row)
+    if evidence:
+        return 'closed', '', evidence
+    if state == "closed" and g.fetch_page(row["url"])[0] in (404, 410):
+        return "closed", "", {"page_read_closed": True}
+    return "unknown", "", None
+
+
+def oldest_first(rows, saved):
+    """Rows never checked come first, then the oldest check.
+
+    A run that stops at its time budget then starts the next run where it stopped.
+    A row that timed out waits its turn like any other, so it cannot use every budget.
+    """
+    return sorted(rows, key=lambda row: saved.get(row["url"], {}).get("date", ""))
+
+
+def check_rows(rows, stop_at=None):
+    # Reuse Chrome sessions and let an available worker take the next posting.
+    available = SimpleQueue()
+
+    def read(row):
+        worker = available.get()
+        try:
+            request = {key: row[key] for key in ('url', 'company', 'src', 'alt_url') if key in row}
+            status, link, evidence = worker.request(request)
+            return status, link, evidence, "", False
+        except TimeoutError as error:
+            return "unknown", "", None, str(error), True
+        except (OSError, ValueError) as error:
+            return "unknown", "", None, str(error), False
+        finally:
+            available.put(worker)
+
+    if not rows:
+        return
+    chrome_bridge.ensure_pages()
+    with ExitStack() as stack:
+        workers = min(4, len(rows))
+        for _ in range(workers):
+            available.put(stack.enter_context(LinkWorker(Path(__file__).resolve(),
+                                                         prepare=chrome_bridge.keep_pages)))
+        executor = stack.enter_context(cf.ThreadPoolExecutor(workers))
+        pending = {executor.submit(read, row): row for row in rows[:workers]}
+        remaining = iter(rows[workers:])
+        while pending:
+            done, _ = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
+            for future in done:
+                row = pending.pop(future)
+                next_row = None if stop_at and time.monotonic() >= stop_at else next(remaining, None)
+                if next_row is not None:
+                    pending[executor.submit(read, next_row)] = next_row
+                yield row, future.result()
 
 
 def main():
@@ -218,6 +261,8 @@ def main():
                     help="only rows in this bucket, repeatable")
     ap.add_argument("--all", action="store_true", help="every row still open")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--budget", type=int, metavar="SECONDS",
+                    help="start no new row after this time; the rest come first in the next run")
     args = ap.parse_args()
     if not args.bucket and not args.all:
         sys.exit("Name a --bucket, or pass --all.")
@@ -228,46 +273,61 @@ def main():
         rows = [r for r in rows if r["bucket"] in set(args.bucket)]
     print(f"{len(rows)} rows to check", file=sys.stderr)
 
-    with cf.ThreadPoolExecutor(8) as ex:
-        results = list(zip(rows, ex.map(check, rows)))
-
     counts = {"live": 0, "closed": 0, "unknown": 0}
     relinked = 0
-    updates = {}
-    for row, (status, link) in results:
+    no_link = 0
+    timed_out = 0
+    saved = json.loads(RESULTS.read_text()) if RESULTS.exists() else {}
+    rows = oldest_first(rows, saved)
+    stop_at = time.monotonic() + args.budget if args.budget else None
+    done = 0
+    for number, (row, result) in enumerate(check_rows(rows, stop_at), 1):
+        done = number
+        status, link, evidence, reason, expired = result
         url = row["url"]
         counts[status] += 1
+        timed_out += expired
         entry = {"status": status, "link": link, "date": today}
         label = f"{row['company']}: {row['title'][:50]}"
+        if reason:
+            entry["reason"] = reason
+            print(f"  unknown  {label}: {reason}", file=sys.stderr, flush=True)
         if status == "closed":
-            evidence = closure_evidence(row)
-            if chrome_bridge.enabled() and not evidence:
-                evidence = {"posting_removed": True, "verified_navigation": True}
-            if evidence:
-                entry["closure_evidence"] = evidence
+            entry["closure_evidence"] = evidence or {"page_read_closed": True}
             print(f"  closed   {label}\n           {url}")
         elif status == "live":
             if link and link != url:
                 relinked += 1
                 print(f"  relink   {label}\n           {url}\n           -> {link}")
             elif not link:
-                relinked += 1
+                no_link += 1
                 print(f"  no link  {label}\n           {url}")
-        updates[url] = entry
+        saved[url] = entry
+        if number % 25 == 0:
+            if not args.dry_run:
+                storage.write_json(RESULTS, saved, indent=1)
+            print(f"  {number}/{len(rows)} checked ({timed_out} timed out)", file=sys.stderr, flush=True)
 
     if args.dry_run:
         print("\ndry run, nothing written")
     else:
-        saved = json.loads(RESULTS.read_text()) if RESULTS.exists() else {}
-        saved.update(updates)
         storage.write_json(RESULTS, saved, indent=1)
-        runlog.record("verification", ok=True, checked=len(rows), relinked=relinked, **counts)
+        runlog.record("verification", ok=True, checked=done, left=len(rows) - done, relinked=relinked,
+                      no_link=no_link, timed_out=timed_out, **counts)
     print(json.dumps(counts))
-    print(f"\n  {counts['closed']} closed, {relinked} link fixes, {counts['unknown']} still unknown, "
-          f"{len(rows) - counts['closed'] - relinked - counts['unknown']} unchanged")
+    print(f"\n  {counts['closed']} closed, {relinked} link fixes, {no_link} with no link, "
+          f"{counts['unknown']} still unknown ({timed_out} timed out), "
+          f"{done - counts['closed'] - relinked - no_link - counts['unknown']} unchanged, "
+          f"{len(rows) - done} left for the next run")
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--link-worker"]:
+        serve_links(check)
+        sys.exit(0)
     with (HERE / ".verification.lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Posting verification is already running.")
         main()

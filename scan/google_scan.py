@@ -23,10 +23,12 @@ import bodies
 import judge as judging  # one place both scanners judge from
 import rules  # the title and geography rules live there
 import runlog
+from run_limited import LinkWorker, serve_links
 import storage
 import compensation
-import chrome_bridge
+import page_read
 from posting_url import posting_url
+import review_decisions
 
 HERE = config.STATE
 OUT = HERE / "google-report.html"
@@ -89,14 +91,10 @@ def parse(url):
 
 
 def get(url):
-    if chrome_bridge.enabled():
-        page = chrome_bridge.read(url)
-        if chrome_bridge.status(page) not in (0, 200):
-            return None
-        try:
-            return json.loads(page.get('body', ''))
-        except ValueError:
-            return None
+    return public_json(url)
+
+
+def public_json(url):
     try:
         with urllib.request.urlopen(
                 urllib.request.Request(url, headers=UA), timeout=25) as r:
@@ -225,13 +223,42 @@ LD_JSON = re.compile(
 ASHBY_APPDATA = re.compile(r"window\.__appData\s*=\s*(\{)")
 
 
-def fetch_page(url):
-    """(status, final url, text) for the public job page, redirects followed."""
+def chrome_markup(value):
+    """Rebuild HTML parsers can read from Chrome evidence. Body stays text."""
+    parts = []
+    title = value.get('page_title') or ''
+    if title:
+        parts.append('<title>' + html.escape(title) + '</title>')
+    for block in value.get('json_ld') or []:
+        parts.append('<script type="application/ld+json">' + block + '</script>')
+    if value.get('ashby_null'):
+        parts.append('window.__appData = {"posting": null}')
+    if value.get('html'):
+        parts.append(value['html'])
+    parts.append(value.get('body') or '')
+    return '\n'.join(parts)
+
+
+def page_state(url):
+    """(status, final url, text, why Chrome did not read it) for a posting page."""
     url = posting_url(url)
-    if chrome_bridge.enabled():
-        page = chrome_bridge.read(url)
-        status = chrome_bridge.status(page)
-        return status, page.get('resolved_url', url), page.get('html', '')
+    try:
+        value = page_read.read(url)
+    except page_read.Unavailable as error:
+        return 0, url, '', str(error) or 'Chrome is not available'
+    markup = chrome_markup(value)
+    read = (value.get('resolved_url') and (value.get('http_status') or markup.strip())
+            and not value.get('error'))
+    unread = '' if read else value.get('error') or 'Chrome returned no page'
+    return value.get('http_status') or 0, value.get('resolved_url') or url, markup, unread
+
+
+def fetch_page(url):
+    """(status, final url, text) for a posting page, read in signed-in Chrome."""
+    return page_state(url)[:3]
+
+
+def public_page(url):
     try:
         with urllib.request.urlopen(
                 urllib.request.Request(url, headers=UA), timeout=25) as r:
@@ -339,7 +366,10 @@ def desktop_removed(url, final):
     host = requested.hostname or ''
     if host != resolved.hostname or _path(url) != _path(final):
         return False
-    page = chrome_bridge.read(posting_url(url))
+    try:
+        page = page_read.read(posting_url(url))
+    except page_read.Unavailable:
+        return False
     body = page.get('body', '')
     if host.endswith('.myworkdayjobs.com') and '/job/' in requested.path:
         return any(line.strip() in (
@@ -370,11 +400,11 @@ def read_page(url, slug):
     api_board = api_board and api_board[0] in FETCH
     if status == 404 and api_board:
         return "closed", title
-    if status == 200 or (status == 0 and chrome_bridge.enabled()):
+    if status == 200 or (status == 0 and page):
         job = from_jsonld(page, url, slug)
         if job and job.get("title") and job.get('body'):
             return "live", job
-        if chrome_bridge.enabled() and desktop_removed(url, final):
+        if desktop_removed(url, final):
             return "closed", title
         m = ASHBY_APPDATA.search(page)
         if api_board and m and re.search(r'"posting"\s*:\s*null', page):
@@ -382,9 +412,12 @@ def read_page(url, slug):
         # Redirected off the posting's own path: the board sent the visitor to
         # a board root or a careers page because the posting is not there.
         redirected = _path(final) != _path(url)
-        if api_board and ((not chrome_bridge.enabled() and redirected)
-                          or (redirected and 'error=true' in final)):
+        if api_board and (redirected or 'error=true' in final):
             return "closed", title
+        body = rules.strip(page)
+        if status == 200 and title and len(body) > 600 and not redirected:
+            return "live", dict(url=url, company=slug, title=title, body=body,
+                                loc="", country="", remote=None, pay="", posted="")
     return "unknown", title
 
 
@@ -464,10 +497,24 @@ def render(rows, queried, today):
             + "".join(parts))
 
 
-def main():
+def read_posting(request):
+    url, (src, slug, jid) = request
+    fetcher = FETCH.get(src, fetch_public)
+    try:
+        job = fetcher(slug, jid, url)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        print(f'  ! Posting endpoint failed; trying the page: {url}: {error}', file=sys.stderr)
+        job = None
+    if job and job.get('title') and job.get('body'):
+        return 'live', job
+    return read_page(url, slug)
+
+
+def main(read_link=read_posting):
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    if sys.argv[1] == "--all-known":
+    fallback = sys.argv[1] == "--all-known"
+    if fallback:
         if not SEEN.exists():
             sys.exit("No Google history to refresh.")
         urls = [r["url"] for r in json.loads(SEEN.read_text())]
@@ -488,6 +535,7 @@ def main():
     store = bodies.load()
     rows = []
     unverified_closed = set()
+    timed_out = 0
     for i, url in enumerate(urls, 1):
         previous = history.get(url, {})
         first = previous.get("first_seen", today)
@@ -499,43 +547,35 @@ def main():
                              first_seen=first, posted=posted, pay="",
                              closed=""))
             continue
-        src, slug, jid = p
-        fetcher = FETCH.get(src, fetch_public)
+        _, slug, _ = p
+        reason = "the board API and the page both refused"
         try:
-            job = fetcher(slug, jid, url)
+            state, found = read_link((url, p))
+        except TimeoutError as error:
+            timed_out += 1
+            reason = str(error)
+            print(f'  ! {url}: {reason}', file=sys.stderr, flush=True)
+            state, found = 'unknown', previous.get('title', '')
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-            print(f'  ! Posting endpoint failed; trying the page: {url}: {error}', file=sys.stderr)
-            job = None
-        if not job or not job.get('title') or not job.get('body'):
-            # The API said nothing. Read the page a visitor would see before
-            # calling the posting unreadable: a live Lever posting whose API
-            # answers 404 is still fully readable from the page itself.
-            try:
-                state, found = read_page(url, slug)
-            except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-                print(f'  ! Posting page unreadable; retaining for review: {url}: {error}', file=sys.stderr)
-                state, found = 'unknown', previous.get('title', '')
-            if state == "live":
-                job = found
-            else:
-                # A challenge page cannot reopen a posting whose closure was
-                # already verified. Preserve it until fresh live evidence.
-                if state == "unknown" and previous.get("closed"):
-                    rows.append({**previous, "bucket": "closed"})
-                    unverified_closed.add(url)
-                    continue
-                rows.append(dict(
-                    company=slug, title=found, url=url,
-                    bucket="closed" if state == "closed" else "failed",
-                    hard=[],
-                    soft=(["the board no longer serves this posting"]
-                          if state == "closed"
-                          else ["the board API and the page both refused"]),
-                    first_seen=first, posted=posted, pay="",
-                    closed=today if state == "closed" else ""))
-                if state == "closed" and chrome_bridge.enabled():
-                    rows[-1]["closure_evidence"] = {"posting_removed": True, "verified_navigation": True}
+            print(f'  ! Posting page unreadable; retaining for review: {url}: {error}', file=sys.stderr)
+            state, found = 'unknown', previous.get('title', '')
+        if i % 25 == 0:
+            print(f"  {i}/{len(urls)} checked ({timed_out} timed out)", file=sys.stderr, flush=True)
+        if state != "live":
+            # Keep verified closures until there is fresh live evidence.
+            if state == "unknown" and previous.get("closed"):
+                rows.append({**previous, "bucket": "closed"})
+                unverified_closed.add(url)
                 continue
+            rows.append(dict(
+                company=slug, title=found, url=url,
+                bucket="closed" if state == "closed" else "failed",
+                hard=[], soft=["the board no longer serves this posting" if state == "closed" else reason],
+                first_seen=first, posted=posted, pay="", closed=today if state == "closed" else ""))
+            if state == "closed":
+                rows[-1]["closure_evidence"] = {"posting_removed": True, "verified_navigation": True}
+            continue
+        job = found
         bodies.put(store, url, job)
         bucket, hard, soft = judging.judge(job)
         rows.append(dict(company=slug, title=job["title"], url=url,
@@ -546,8 +586,6 @@ def main():
                          posted=job.get("posted") or posted,
                          pay=rules.salary(job.get("pay", ""), job["body"]),
                          closed=""))
-        if i % 25 == 0:
-            print(f"  {i}/{len(urls)}", file=sys.stderr)
 
     # A partial outage must not replace the previous history with hundreds of
     # unreadable rows or claim a successful Google scan.
@@ -558,22 +596,24 @@ def main():
     # batch. The review queue also retries unchanged URLs that failed to read.
     import scan_agent_state
     pending = scan_agent_state.load(strict=True)
-    for row in rows:
+    reviews = review_decisions.load() if fallback else {}
+    incomplete_reason = 'Google source check incomplete; full posting review required.'
+    for index, row in enumerate(rows):
         clean = posting_url(row['url'])
         if clean != row['url']:
             row['alt_url'] = clean
         if read_ok < minimum or row['bucket'] == 'failed' or row['url'] in unverified_closed:
             key = scan_agent_state.identity(row['url'])
             pending[key] = {**pending.get(key, {}), 'url': row['url'], 'status': 'pending',
-                            'reason': 'Google source check incomplete; full posting review required.',
+                            'reason': incomplete_reason,
                             'fresh_required': True,
-                            'row': {**history.get(row['url'], {}), **row}}
+                            'row': {**previous, **row}}
     scan_agent_state.save(pending)
     if read_ok < minimum:
         if store:
             bodies.save(store)
         runlog.record("google", ok=False, why=f"only {read_ok} of {len(urls)} current pages could be read",
-                      urls_in=len(urls), read_ok=read_ok)
+                      urls_in=len(urls), read_ok=read_ok, timed_out=timed_out)
         print(f"  ! Google processing incomplete: {read_ok} of {len(urls)} pages read",
               file=sys.stderr)
         return 1
@@ -594,11 +634,15 @@ def main():
     print(f"  {n_new} new today, {len(carried)} carried from earlier runs")
 
     runlog.record("google", ok=True,
-                  urls_in=len(urls), judged=len(rows), read_ok=read_ok,
+                  urls_in=len(urls), judged=len(rows), read_ok=read_ok, timed_out=timed_out,
                   new=n_new, carried=len(carried))
     print(OUT)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:] == ['--link-worker']:
+        serve_links(read_posting)
+    else:
+        with LinkWorker(pathlib.Path(__file__).resolve(), prepare=page_read.keep) as worker:
+            sys.exit(main(worker.request))
