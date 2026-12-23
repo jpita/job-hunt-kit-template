@@ -34,6 +34,7 @@ import review_decisions
 import rule_reports
 import runlog
 import scan_review as agent_review
+import verify
 
 
 def patch(case, obj, name, value):
@@ -118,6 +119,47 @@ class ReviewQueueTests(unittest.TestCase):
         result, call = self.run_check()
         call.assert_not_called()
         self.assertEqual(result['pending'], 0)
+
+
+class VerificationResultTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        patch(self, verify, 'RESULTS', root / 'link-checks.json')
+        patch(self, runlog, 'F', root / 'runs.json')
+        patch(self, runlog, 'LOCK', root / '.runs.lock')
+        patch(self, sys, 'argv', ['verify.py', '--all'])
+
+    def rows(self, count):
+        return [dict(url=f'https://jobs.example/{n}', company='example', title='Role', bucket='clean')
+                for n in range(count)]
+
+    def verify(self, results):
+        """Run main() where each row gets (status, link, evidence, reason, timed out)."""
+        rows = self.rows(len(results))
+        with mock.patch.object(verify.report, 'load', return_value=rows), \
+                mock.patch.object(verify, 'check_rows', side_effect=lambda ordered, _stop: iter(
+                    [(row, results[rows.index(row)]) for row in ordered])), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            verify.main()
+        return json.loads(verify.RESULTS.read_text())
+
+    TIMEOUT = ('unknown', '', None, 'link check timed out after 120 seconds', True)
+
+    def test_an_unread_row_keeps_its_earlier_result(self):
+        closed = dict(status='closed', link='', date='2026-10-01', closure_evidence={'posting_removed': True})
+        moved = dict(status='live', link='https://jobs.example/moved', date='2026-10-02')
+        verify.RESULTS.write_text(json.dumps({'https://jobs.example/0': closed, 'https://jobs.example/1': moved}))
+        saved = self.verify([self.TIMEOUT, ('unknown', '', None, '', False), self.TIMEOUT])
+        today = str(verify.datetime.date.today())
+        first, second, new = (saved[row['url']] for row in self.rows(3))
+        self.assertEqual(first, dict(closed, tried=today, reason=self.TIMEOUT[3]))
+        self.assertEqual(second, dict(moved, tried=today))
+        self.assertEqual((new['status'], new['date']), ('unknown', today))
+        a, b = self.rows(2)
+        order = {a['url']: dict(date='2026-10-01', tried='2026-10-09'), b['url']: dict(date='2026-10-05')}
+        self.assertEqual(verify.oldest_first([a, b], order), [b, a])
 
 
 if __name__ == '__main__':

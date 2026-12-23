@@ -209,12 +209,16 @@ def check(row):
 
 
 def oldest_first(rows, saved):
-    """Rows never checked come first, then the oldest check.
+    """Rows never checked come first, then the oldest attempt.
 
     A run that stops at its time budget then starts the next run where it stopped.
     A row that timed out waits its turn like any other, so it cannot use every budget.
     """
-    return sorted(rows, key=lambda row: saved.get(row["url"], {}).get("date", ""))
+    def last_attempt(row):
+        entry = saved.get(row["url"], {})
+        return entry.get("tried") or entry.get("date", "")
+
+    return sorted(rows, key=last_attempt)
 
 
 def check_rows(rows, stop_at=None):
@@ -302,6 +306,10 @@ def main():
             elif not link:
                 no_link += 1
                 print(f"  no link  {label}\n           {url}")
+        previous = saved.get(url, {})
+        if status == "unknown" and previous.get("status") in ("live", "closed"):
+            entry = {**{k: v for k, v in previous.items() if k != "reason"}, "tried": today,
+                     **({"reason": reason} if reason else {})}
         saved[url] = entry
         if number % 25 == 0:
             if not args.dry_run:
