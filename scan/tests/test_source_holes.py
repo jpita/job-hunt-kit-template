@@ -1,6 +1,7 @@
 """Cases where finding or reading jobs silently lost one."""
 import atexit
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -293,6 +294,21 @@ class LinkedInResultTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse(record.call_args.kwargs["ok"])
         self.assertIn("linkedin_feed: LinkedIn login required", record.call_args.kwargs["why"])
+
+    def test_a_large_drop_in_found_jobs_fails_the_run(self):
+        runs = [dict(kind="linkedin", ok=True, found=58, when=datetime.date.today().isoformat())]
+        code, record = run_linkedin([linkedin_job(n) for n in (1, 2, 3)], runs=runs)
+        self.assertEqual(code, 1)
+        self.assertEqual(record.call_args.kwargs["found"], 3)
+        self.assertIn("found 3, earlier runs found 58", record.call_args.kwargs["why"])
+
+    def test_old_and_uncounted_runs_do_not_raise_the_drop_warning(self):
+        old = (datetime.date.today() - datetime.timedelta(days=9)).isoformat()
+        runs = [dict(kind="linkedin", ok=True, found=58, when=old),
+                dict(kind="linkedin", ok=True, linkedin_jobs=60, when=datetime.date.today().isoformat())]
+        code, record = run_linkedin([linkedin_job(1)], runs=runs)
+        self.assertEqual(code, 0)
+        self.assertEqual(record.call_args.kwargs["found"], 1)
 
 
 if __name__ == "__main__":

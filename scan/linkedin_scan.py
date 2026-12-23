@@ -19,10 +19,12 @@ FEED_MATCH = getattr(config.S, 'LINKEDIN_FEED_MATCH', '') or (
 LANGUAGE = getattr(config.S, 'LINKEDIN_LANGUAGE', 'English')
 TEXT = ({'unknown': 'Não informada', 'partial_feed': 'Leitura parcial do feed',
          'failed': 'Falha na leitura', 'bad_link': 'Leitura parcial, link inválido',
-         'incomplete': 'LinkedIn incompleto'} if LANGUAGE == 'Portuguese' else
+         'incomplete': 'LinkedIn incompleto',
+         'drop': 'encontradas {}, execuções anteriores encontraram {}'} if LANGUAGE == 'Portuguese' else
         {'unknown': 'Not stated', 'partial_feed': 'Feed only partly read',
          'failed': 'Read failed', 'bad_link': 'Partly read, invalid link',
-         'incomplete': 'LinkedIn incomplete'})
+         'incomplete': 'LinkedIn incomplete',
+         'drop': 'found {}, earlier runs found {}'})
 SOURCES = ('linkedin_jobs', 'linkedin_feed')
 
 def load():
@@ -117,6 +119,7 @@ def main():
         counts = {}
         data = {s:dict(status=TEXT['failed'] + ' (' + type(exc).__name__ + ')', items=[]) for s in SOURCES}
     status = {}
+    found = set()
     for source in SOURCES:
         status[source] = data[source]['status'][:150]
         for item in data[source]['items']:
@@ -135,13 +138,19 @@ def main():
                 posted=posted if re.fullmatch(r'\d{4}-\d{2}-\d{2}',posted) else '',
                 first_seen=rows.get(url,{}).get('first_seen',str(today)), last_seen=str(today),
                 pay='', closed='', alt_url='')
+            if source == 'linkedin_jobs':
+                found.add(url)
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     storage.write_json(CACHE, dict(date=str(today), status=status, rows=rows, counts=counts))
     problems = [f'{source}: {value}' for source, value in status.items() if value != 'ok']
+    earlier = max((run.get('found', 0) for run in runlog.load() if run.get('kind') == 'linkedin'
+                   and runlog.age_days(run.get('when'), today) in range(8)), default=0)
+    if earlier >= 10 and len(found) * 2 < earlier:
+        problems.append(TEXT['drop'].format(len(found), earlier))
     ok = not problems
     totals = {s:sum(r['bucket']==s and r['last_seen']==str(today) for r in rows.values()) for s in SOURCES}
     why = '' if ok else TEXT['incomplete'] + '. ' + '; '.join(problems)
-    runlog.record('linkedin', ok=ok, **totals, **counts, why=why)
+    runlog.record('linkedin', ok=ok, **totals, **counts, found=len(found), why=why)
     print(status, totals, counts)
     return int(not ok)
 
