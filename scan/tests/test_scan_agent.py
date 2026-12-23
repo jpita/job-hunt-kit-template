@@ -161,12 +161,13 @@ class DailyConfirmationTests(unittest.TestCase):
 
     def test_unchanged_backlog_does_not_call_model(self):
         self.add()
+        self.run_check()
         agent.snapshot(self.before)
+        saved = marks.F.read_bytes(), review_decisions.F.read_bytes()
         result, call = self.run_check()
         call.assert_not_called()
         self.assertEqual(result['pending'], 0)
-        self.assertFalse(marks.F.exists())
-        self.assertFalse(review_decisions.F.exists())
+        self.assertEqual((marks.F.read_bytes(), review_decisions.F.read_bytes()), saved)
 
     def test_new_misclassified_job_is_promoted_and_same_content_reuses_review(self):
         job = self.add(title='Analista de Testes/Qualidade – Sênior', hard=['location: United States'])

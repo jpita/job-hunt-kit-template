@@ -464,8 +464,9 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 and not previous.get('location_page_checked') and not row.get('closed')):
             changed.add(key)
             forced.add(key)
-        if (row.get('source_section') and key not in pending
-                and not decisions.get(review_decisions.identity(row['url']))):
+        if (key not in pending and not decisions.get(review_decisions.identity(row['url']))
+                and (row.get('source_section') or (baseline.get('mode') != 'replay_today'
+                     and not row.get('state') and False in current[key]['closed']))):
             changed.add(key)
     for url, item in decisions.items():
         key = scan_agent_state.identity(url)

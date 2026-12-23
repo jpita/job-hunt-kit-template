@@ -1,0 +1,124 @@
+"""Jobs stay visible and get reviewed when a step dies, times out or cannot read a page."""
+import atexit
+import os
+import pathlib
+import sys
+import tempfile
+
+_root = tempfile.TemporaryDirectory(prefix="jobkit-tests-")
+atexit.register(_root.cleanup)
+_me = pathlib.Path(_root.name) / "me"
+_me.mkdir()
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import scan_fixture
+_values = {**scan_fixture.EXTRA, **scan_fixture.SEARCH,
+           "ROLE_NOUN": "software QA", "TARGET_LABEL": "senior", "HOME_LABEL": "Brazil"}
+(_me / "search.py").write_text("".join(f"{k} = {v!r}\n" for k, v in _values.items()), encoding="utf-8")
+scan_fixture.bind(_me)
+os.environ.setdefault("JOB_SCAN_AGENT", "claude")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import unittest
+from unittest import mock
+
+import scan_agent as agent
+import scan_agent_state as state
+import bodies
+import marks
+import report
+import review_decisions
+import rule_reports
+import runlog
+import scan_review as agent_review
+
+
+def patch(case, obj, name, value):
+    patcher = mock.patch.object(obj, name, value)
+    patched = patcher.start()
+    case.addCleanup(patcher.stop)
+    return patched
+
+
+@unittest.skipUnless(agent.LAUNCHER.exists(), 'job-classify skill is not installed')
+class ReviewQueueTests(unittest.TestCase):
+    def setUp(self):
+        scan_fixture.bind(_me)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.board, self.google = self.root / 'board.json', self.root / 'google.json'
+        self.board.write_text('{}')
+        self.google.write_text('[]')
+        for obj, name, path in (
+            (report, 'BOARD', self.board), (report, 'GOOGLE', self.google),
+            (bodies, 'F', self.root / 'bodies.gz'), (marks, 'F', self.root / 'marks.json'),
+            (review_decisions, 'F', self.root / 'reviews.json'),
+            (rule_reports, 'F', self.root / 'reports.json'),
+            (state, 'F', self.root / 'pending.json'), (runlog, 'F', self.root / 'runs.json'),
+            (runlog, 'LOCK', self.root / '.runs.lock'),
+            (getattr(report, 'linkedin_scan', None), 'CACHE', self.root / 'linkedin.json'),
+        ):
+            if obj is None or not hasattr(obj, name):
+                continue
+            patch(self, obj, name, path)
+        patch(self, report, 'main', mock.Mock())
+        self.shared = agent.shared_classifier()
+        self.before = self.root / 'run' / 'before.json'
+        agent.snapshot(self.before)
+        self.url = self.job_url(1)
+
+    def job_url(self, number):
+        return f'https://jobs.lever.co/example/00000000-0000-0000-0000-{number:012d}'
+
+    def add(self, url=None, *, loc='Remote LATAM', closed='', body=None):
+        url = url or self.url
+        job = dict(url=url, title='Senior QA Engineer', loc=loc, country='', remote=True,
+                   body=body or f'Build automated software tests. {loc} hiring.')
+        board = json.loads(self.board.read_text())
+        board[url] = dict(company='example', title=job['title'], loc=loc, blocked=[],
+                          check=[], date='2026-10-08', closed=closed)
+        self.board.write_text(json.dumps(board))
+        values = bodies.load()
+        bodies.put(values, url, job)
+        bodies.save(values)
+        return job
+
+    def output(self, source, bucket='clean'):
+        decision = dict(bucket=bucket, access_status=source['access_status'],
+                        location_eligible='no' if bucket == 'country' else 'yes',
+                        software_qa='yes', arrangement='remote', legal_restriction=False,
+                        reason='Software QA with explicitly advertised hiring scope.',
+                        evidence_ids=list(self.shared.evidence_registry(source['job']))[:3])
+        self.shared.validate(decision, source)
+        return {**decision, 'category': agent_review.LABELS[bucket],
+                'evidence': self.shared.resolve_evidence(decision, source), 'model': agent.MODEL,
+                'effort': 'high', 'seconds': 1.0, 'usage': {}}
+
+    def run_check(self, classifier=None, **options):
+        with mock.patch.object(agent, 'classify', side_effect=classifier or (lambda source, *_: self.output(source))) as call, \
+                contextlib.redirect_stdout(io.StringIO()):
+            result = agent.run(self.before, **options)
+        return result, call
+
+    def test_a_job_found_by_a_run_that_died_before_the_review_is_queued(self):
+        self.add()
+        agent.snapshot(self.before)
+        result, call = self.run_check()
+        self.assertEqual((call.call_count, result['reviewed'], result['pending']), (1, 1, 0))
+
+    def test_closed_and_dismissed_rows_without_a_review_are_not_queued(self):
+        self.add(closed='2026-10-09')
+        self.add(self.job_url(2))
+        marks.set_fields(self.job_url(2), state='luna_filtered')
+        agent.snapshot(self.before)
+        result, call = self.run_check()
+        call.assert_not_called()
+        self.assertEqual(result['pending'], 0)
+
+
+if __name__ == '__main__':
+    unittest.main()
