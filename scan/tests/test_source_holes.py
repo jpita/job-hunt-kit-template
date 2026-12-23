@@ -328,6 +328,25 @@ class LinkedInResultTests(unittest.TestCase):
         self.assertEqual(record.call_args.kwargs["found"], 1)
 
 
+class LinkedInEmptySearchTests(unittest.TestCase):
+    def test_an_empty_results_page_is_reported_as_a_failed_search(self):
+        self.assertIn("return snapshot({discovery_error: 'LinkedIn search returned no results'})",
+                      chrome_bridge.DISCOVERY_JS)
+
+    def test_a_search_with_no_results_fails_the_run_and_keeps_the_other_search(self):
+        def listing(url):
+            if url == "first":
+                raise ValueError("LinkedIn search returned no results")
+            return [linkedin_job(2)]
+
+        with mock.patch.object(linkedin_scan, "SEARCHES", ["first", "second"]), \
+             mock.patch.object(linkedin_scan.chrome_bridge, "connected", contextlib.nullcontext), \
+             mock.patch.object(linkedin_scan, "read_listing", side_effect=listing):
+            jobs = linkedin_scan.read_jobs()
+        self.assertEqual(jobs["status"], "LinkedIn search returned no results")
+        self.assertEqual(len(jobs["items"]), 1)
+
+
 class LinkedInFeedTests(unittest.TestCase):
     def test_the_feed_reader_returns_more_text_than_it_shows(self):
         self.assertIn("evidence: text.slice(0, 300), text: text.slice(0, 2500)", chrome_bridge.DISCOVERY_JS)

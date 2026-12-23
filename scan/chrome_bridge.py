@@ -585,6 +585,8 @@ if (['www.linkedin.com', 'linkedin.com'].includes(location.hostname) && (jobs ||
   if (jobs) {
     const links = 'a[href*="/jobs/view/"]';
     for (let attempt = 0; attempt < 8 && !document.querySelector(links); attempt++) await S(500);
+    if (/No results found|Nenhum resultado/i.test((document.querySelector('main') || document.body).innerText.slice(0, 400)))
+      return snapshot({discovery_error: 'LinkedIn search returned no results'});
     for (const link of document.querySelectorAll(links)) {
       const path = (link.getAttribute('href') || '').split(/[?#]/, 1)[0];
       const id = path.match(/(?:\/|-)(\d+)\/?$/)?.[1];
