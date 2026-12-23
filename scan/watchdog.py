@@ -5,9 +5,9 @@ launchd runs it (see install-launchd.sh). Rerun the scan by hand with: scan/dail
 """
 from datetime import datetime
 import json
-import os
 from zoneinfo import ZoneInfo
 
+import chrome_tabs
 import config
 import notify
 import runlog
@@ -17,12 +17,15 @@ ZONE = ZoneInfo(config.TIMEZONE or "UTC")
 
 def main():
     today = datetime.now(ZONE).date()
+    lock = config.STATE / ".daily.lock"
     try:
-        os.kill(int((config.STATE / ".daily.lock" / "pid").read_text()), 0)
+        pid = (lock / "pid").read_text().strip()
+        started = (lock / "started").read_text().strip() if (lock / "started").exists() else ""
+    except OSError:
+        pid = ""
+    if pid and chrome_tabs.alive(pid, started):
         notify.notify("Job scan still running", "Started today and not finished yet.")
         return
-    except (OSError, ValueError):
-        pass
     try:
         runs = json.loads(runlog.F.read_text()) if runlog.F.exists() else []
     except (OSError, ValueError) as error:

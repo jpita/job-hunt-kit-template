@@ -59,14 +59,23 @@ classifier() {
 PORT=$(setting PORT 8777) || exit 1
 TIMEZONE=$(setting TIMEZONE UTC) || exit 1
 
+# A process id is used again after a crash, so the lock also holds when its owner started.
+lock_owner_alive() {
+  local pid
+  pid=$(cat "$LOCK/pid" 2>/dev/null) || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  [[ -f "$LOCK/started" ]] || return 0
+  [[ "$(LC_ALL=C /bin/ps -o lstart= -p "$pid" 2>/dev/null)" == "$(cat "$LOCK/started")" ]]
+}
 if ! mkdir "$LOCK" 2>/dev/null; then
-  if kill -0 "$(cat "$LOCK/pid" 2>/dev/null)" 2>/dev/null; then
+  if lock_owner_alive; then
     echo "A scan is already running (pid $(cat "$LOCK/pid"))" >&2
     exit 2
   fi
   rm -rf "$LOCK" && mkdir "$LOCK" || exit 1
 fi
 echo $$ >"$LOCK/pid"
+LC_ALL=C /bin/ps -o lstart= -p $$ >"$LOCK/started"
 # Keep the Mac awake for the whole run. A closed lid on battery still sleeps.
 if [[ ${JOBKIT_DRY_RUN_FIXTURE:-} != 1 ]]; then
   /usr/bin/caffeinate -i -w $$ &
