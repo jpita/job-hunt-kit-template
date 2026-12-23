@@ -5,6 +5,9 @@ import pathlib
 import sys
 import tempfile
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import scan_fixture
+
 _root = tempfile.TemporaryDirectory(prefix="jobkit-tests-")
 atexit.register(_root.cleanup)
 _me = pathlib.Path(_root.name) / "me"
@@ -25,7 +28,7 @@ _me.mkdir()
     'GOOGLE_QUERIES = []\n'
     'REVIEW_ACCEPTED_LOC = r"Portugal|Spain|Madrid|Barcelona|Lisbon|Porto"\n',
     encoding="utf-8")
-os.environ.setdefault("JOBKIT_ME", str(_me))
+scan_fixture.bind(_me)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import json
@@ -44,6 +47,7 @@ import rule_reports
 
 class OneShotTests(unittest.TestCase):
     def setUp(self):
+        scan_fixture.bind(_me)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
@@ -148,6 +152,32 @@ class OneShotTests(unittest.TestCase):
         board[self.url]['check']=['title is not a staff-level quality role']
         self.board.write_text(json.dumps(board))
         self.assertEqual(report.load()[0]['bucket'],'check')
+
+    def scan_saves(self, **changes):
+        cache = bodies.load()
+        bodies.put(cache, self.url, {**self.job, **changes})
+        bodies.save(cache)
+
+    def test_a_review_of_the_page_text_keeps_its_result_when_the_scan_saves_its_own_text(self):
+        self.scan_saves()
+        page = {**self.job, 'body': 'Back to jobs QA Engineer Apply Build automated software tests. Submit application'}
+        luna.persist(self.url, self.row, page, self.decision('clean'), self.audit)
+        saved = review_decisions.load()[self.url]
+        self.assertEqual(saved['fingerprint'], review_decisions.fingerprint(page))
+        self.assertEqual(saved['scan_fingerprints'], [review_decisions.fingerprint(self.job)])
+        self.assertEqual(report.load()[0]['bucket'], 'clean')
+        self.scan_saves()
+        row = report.load()[0]
+        self.assertEqual(row['bucket'], 'clean')
+        self.assertNotIn('refresh', ' '.join(row['soft']))
+        self.scan_saves(body='Now requires office attendance in another country.')
+        row = report.load()[0]
+        self.assertEqual(row['bucket'], 'check')
+        self.assertIn('refresh Agent review', ' '.join(row['soft']))
+
+    def test_a_first_read_with_no_scan_text_records_no_scan_text(self):
+        luna.persist(self.url, self.row, self.job, self.decision('clean'), self.audit)
+        self.assertEqual(review_decisions.load()[self.url]['scan_fingerprints'], [])
 
     def test_changed_content_downgrades_positive_review_to_check(self):
         luna.persist(self.url,self.row,self.job,self.decision('clean'),self.audit)

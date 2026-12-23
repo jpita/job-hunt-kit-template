@@ -79,7 +79,7 @@ def read(row):
         gone = bool(board and board[0] in g.FETCH) and (status in (404, 410) or (status in (0, 200) and (
             bool(re.search(r'"posting"\s*:\s*null', page)) or
             ("greenhouse" in url and "error=true" in final))))
-        if not gone and page and chrome_bridge.enabled():
+        if not gone and status == 200 and page:
             gone = g.desktop_removed(url, final)
         states.append("closed" if gone else "unknown")
     return ("closed" if all(s == "closed" for s in states) else "unknown"), None

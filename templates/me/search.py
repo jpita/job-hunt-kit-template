@@ -55,14 +55,10 @@ HOME_COUNTRY_CODES = []
 # One result page per query. Keep each query short, or Google drops terms.
 GOOGLE_QUERIES = []
 
-# Chrome profile the scan reads pages with, through the Claude in Chrome
-# extension. The first session of each run stops unless google.com shows this
-# signed-in email. Leave empty to skip the check.
+# Signed-in Chrome profile email. The scan checks this account before reading pages.
 CHROME_PROFILE_EMAIL = ""
 
-# The extension's device id for that Chrome, when more than one Chrome is
-# connected. Ask Claude to list connected browsers to find it. Display names
-# like "Browser 2" change order between sessions; the id does not.
+# Chrome device id for the signed-in bridge. Leave empty to use the current Chrome.
 CHROME_DEVICE = ""
 
 # Highlight annual pay ranges whose upper end exceeds this amount in US dollars.
@@ -83,7 +79,7 @@ GOOGLE_SALARY_EXCLUSIONS = ""
 # (page url, host of its job links, regex of a job link path, short name).
 LISTING_CARDS = []
 
-# LinkedIn Jobs and hiring posts, read through your signed-in Chrome.
+# LinkedIn Jobs and hiring posts, read in the signed-in Chrome profile.
 LINKEDIN_SCAN = False
 LINKEDIN_SEARCHES = []        # LinkedIn job search URLs
 LINKEDIN_FEED_MATCH = ""      # what counts as a hiring post, in plain words

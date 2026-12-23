@@ -145,7 +145,7 @@ def validate(decision, source, access):
     if CONTRADICTION.search(decision['reason']):
         raise ValueError('The reason contradicts the confirmed candidate context in the review policy.')
     if bucket == 'notqa' and decision['software_qa'] != 'no':
-        raise ValueError('Non-QA exclusion must be explicit')
+        raise ValueError('Non-target exclusion must be explicit')
     if bucket == 'onsite' and decision['arrangement'] != 'onsite':
         raise ValueError('Office requirement must be explicit')
     if bucket == 'blocked' and not decision['legal_restriction']:
@@ -263,9 +263,13 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
     if bucket != 'closed':
         store = review_decisions.load()
         cache = bodies.load()
+        scanned = {review_decisions.fingerprint(bodies.as_job(key, cache[key])) for key in aliases
+                   if ((cache.get(key) or {}).get('body') or '').strip()}
         for key in aliases:
             reviewed_job = {**job, 'url':key}
-            store[review_decisions.identity(key)] = dict(fingerprint=review_decisions.fingerprint(reviewed_job),
+            reviewed = review_decisions.fingerprint(reviewed_job)
+            store[review_decisions.identity(key)] = dict(fingerprint=reviewed,
+                scan_fingerprints=sorted(scanned - {reviewed})[-review_decisions.KEPT:],
                 bucket=bucket, hard=[], soft=soft, geography_policy=GEOGRAPHY_POLICY,
                 luna_review_version=review_version, date=today, **{k:v for k,v in decision.items() if k != 'bucket'})
             bodies.put(cache, key, reviewed_job)
@@ -278,8 +282,8 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
             continue
         entry = marks.load().get(key, {})
         existing = entry.get('note','')
-        annotation = f'{NAME} review ({today}) - {LABELS[bucket]}: {decision["reason"]}'
-        note = '\n'.join([line for line in existing.splitlines() if not re.match(r'\w+ review \(', line)]+[annotation])
+        annotation = f'{report.REVIEW_NAME} ({today}) - {LABELS[bucket]}: {decision["reason"]}'
+        note = '\n'.join([line for line in existing.splitlines() if not re.match(r'\w+ review \(', line, re.I)]+[annotation])
         fields = dict(note=note)
         if bucket in ARCHIVE:
             fields['state'] = 'luna_filtered'
@@ -299,7 +303,7 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
         if rebuild:
             with contextlib.redirect_stdout(io.StringIO()):
                 report.main()
-    actual = next(r for r in report.load() if report.job_identity(r['url']) == identity)
+    actual = next(r for r in report.load(salary=False) if report.job_identity(r['url']) == identity)
     expected = 'luna_filtered' if bucket in ARCHIVE else bucket
     if bucket != 'closed':
         saved = review_decisions.load().get(review_decisions.identity(url), {})
@@ -346,7 +350,7 @@ def review(url, *, dry_run=False, force=False, evidence=None):
     cached = review_decisions.load().get(review_decisions.identity(url)) or {}
     cache_hit = not force and access == 'live' and cached.get('luna_review_version') == VERSION \
         and cached.get('geography_policy') == GEOGRAPHY_POLICY \
-        and cached.get('fingerprint') == review_decisions.fingerprint(job)
+        and review_decisions.covers(cached, job)
     if cache_hit:
         decision = {k:cached[k] for k in ('bucket','location_eligible','software_qa','arrangement',
                     'legal_restriction','reason','evidence_ids','evidence','model','reasoning_effort')}

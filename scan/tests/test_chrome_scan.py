@@ -41,6 +41,7 @@ import harvest
 import linkedin_scan
 import posting_url
 import scan_agent_state
+import verify
 
 
 class ChromeBridgeTests(unittest.TestCase):
@@ -81,6 +82,37 @@ class ChromeBridgeTests(unittest.TestCase):
         self.assertEqual(chrome_bridge.status({"body": json.dumps({"status": 404})}), 404)
         self.assertEqual(chrome_bridge.status({"http_status": 200, "body": ""}), 200)
 
+    def test_late_relay_save_is_kept(self):
+        url = "https://jobs.lever.co/example/1"
+        with tempfile.TemporaryDirectory() as directory:
+            path, queue = self.queue(directory, url)
+            kind, _wait = queue.take()
+            self.assertEqual(kind, "wait")
+            self.assertEqual(queue.current, "key")
+            self.assertFalse((path / "key.response").exists())
+            self.assertTrue(queue.receive(dict(resolved_url=url, page_title="Role", body="text",
+                                               http_status=200, links=[{"href": url, "text": "Apply"}])))
+            saved = json.loads((path / "key.response").read_text())
+            self.assertEqual(saved["body"], "text")
+            self.assertEqual(saved["links"][0]["text"], "Apply")
+            self.assertNotIn("error", saved)
+
+    def test_discovery_snapshot_joins_from_one_array(self):
+        payload = {"resolved_url": "https://www.google.com/search", "google_links": ["https://jobs.lever.co/a/1"],
+                   "blocked": False}
+        text = json.dumps(payload)
+        parts = [text[i:i + 20] for i in range(0, len(text), 20)]
+        self.assertEqual(chrome_bridge.page_parts(json.dumps(parts)), payload)
+
+    def test_discovery_script_unwraps_google_and_keeps_reading_the_feed(self):
+        self.assertIn("searchParams.get('q')", chrome_bridge.DISCOVERY_JS)
+        self.assertNotIn("JOBKIT_PART", chrome_bridge.DISCOVERY_JS)
+        self.assertNotIn("if (items.size) return finish();", chrome_bridge.DISCOVERY_JS)
+        self.assertIn("links", chrome_bridge.PUMP_JS)
+        self.assertIn("json_ld", chrome_bridge.PUMP_JS)
+        self.assertIn("scrubUrl", chrome_bridge.PUMP_JS)
+        self.assertIn("x.origin+x.pathname", chrome_bridge.PUMP_JS)
+
     def test_env_var_name(self):
         self.assertEqual(chrome_bridge.DIRECTORY, "JOBKIT_CHROME")
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -120,6 +152,19 @@ class HarvestTests(unittest.TestCase):
         found = harvest.google_jobs(page)
         self.assertIn("https://jobs.lever.co/example/00000000-0000-0000-0000-000000000000", found)
         self.assertIn("https://apply.workable.com/example/j/ABC123", [u.rstrip("/") for u in found])
+
+    def test_chrome_links_work_when_html_is_empty(self):
+        page = {"url": "https://www.google.com/search?q=x",
+                "resolved_url": "https://www.google.com/search?q=x",
+                "body": "", "html": "",
+                "google_links": ["https://jobs.lever.co/example/00000000-0000-0000-0000-000000000000"],
+                "links": [{"href": "https://apply.workable.com/example/j/ABC123/", "text": "Apply"}]}
+        found = harvest.google_jobs(page)
+        self.assertIn("https://jobs.lever.co/example/00000000-0000-0000-0000-000000000000", found)
+        self.assertIn("https://apply.workable.com/example/j/ABC123", [u.rstrip("/") for u in found])
+        listing = {"url": "https://jobs.example/list", "resolved_url": "https://jobs.example/list",
+                   "html": "", "links": [{"href": "/jobs/qa-1", "text": "QA"}]}
+        self.assertEqual(harvest.links(listing), [("https://jobs.example/jobs/qa-1", "QA")])
 
     def test_sorry_page_is_a_block(self):
         page = {"url": "u", "resolved_url": "https://www.google.com/sorry/index", "body": ""}
@@ -201,6 +246,23 @@ class GoogleProcessingTests(unittest.TestCase):
                 mock.patch.stopall()
         return code, record
 
+    def test_fetch_page_uses_chrome_fixture_before_unsigned_http(self):
+        url = "https://jobs.lever.co/example/00000000-0000-0000-0000-000000000000"
+        markup = ('<title>Role</title><script type="application/ld+json">'
+                  '{"@type":"JobPosting","title":"Role","description":"Build tools."}</script>')
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = pathlib.Path(directory) / "pages.json"
+            fixture.write_text(json.dumps({url: {"status": 200, "body": markup}}))
+            with mock.patch.dict(os.environ, {"JOBKIT_PAGE_FIXTURE": str(fixture)}), \
+                 mock.patch.object(google_scan, "public_page") as public:
+                status, final, page = google_scan.fetch_page(url)
+            public.assert_not_called()
+        self.assertEqual(status, 200)
+        self.assertEqual(final, url)
+        self.assertIn("JobPosting", page)
+        job = google_scan.from_jsonld(page, url, "example")
+        self.assertEqual(job["title"], "Role")
+
     def test_lever_keeps_remote_hiring_evidence(self):
         with mock.patch.object(google_scan, "get", return_value={
                 "text": "Engineer", "country": "CA", "workplaceType": "remote",
@@ -246,6 +308,103 @@ class GoogleProcessingTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(record.call_args.kwargs["read_ok"], 1)
             self.assertEqual(record.call_args.kwargs["carried"], 1)
+
+
+class VerificationOrderTests(unittest.TestCase):
+    class Worker:
+        def __init__(self, *_arguments, **_options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def request(self, value):
+            return "live", value["url"], None
+
+    def rows(self, count):
+        return [dict(url=f"https://jobs.example/{n}", company="example", title="Role") for n in range(count)]
+
+    def test_unchecked_rows_come_first_and_a_timed_out_row_waits_its_turn(self):
+        a, b, c, d = self.rows(4)
+        saved = {a["url"]: {"status": "live", "date": "2026-12-22"},
+                 b["url"]: {"status": "live", "date": "2026-12-17"},
+                 d["url"]: {"status": "unknown", "date": "2026-12-23",
+                            "reason": "link check timed out after 120 seconds"}}
+        self.assertEqual(verify.oldest_first([a, b, c, d], saved), [c, b, a, d])
+        self.assertEqual(verify.oldest_first([a, b, c, d], {}), [a, b, c, d])
+
+    ROW = dict(url="https://boards.greenhouse.io/example/jobs/1234567", company="example", title="Role")
+
+    def check(self, state):
+        with mock.patch.dict(verify.g.FETCH, {"greenhouse": lambda *_: {"title": "Role"}}), \
+             mock.patch.object(verify.g, "page_state", return_value=state):
+            return verify.check(dict(self.ROW))
+
+    def test_a_page_that_chrome_did_not_read_is_not_a_broken_link(self):
+        with self.assertRaises(verify.Unread) as raised:
+            self.check((0, self.ROW["url"], "", "Chrome returned no result for this page"))
+        self.assertEqual(str(raised.exception), "link not checked: Chrome returned no result for this page")
+
+    def test_a_page_that_chrome_read_and_that_is_gone_is_a_broken_link(self):
+        self.assertEqual(self.check((404, self.ROW["url"], "Not found", "")), ("live", "", None))
+        final = "https://job-boards.greenhouse.io/example/jobs/1234567"
+        self.assertEqual(self.check((200, final, "<title>Role</title>", "")), ("live", self.ROW["url"], None))
+
+    def page_state(self, page):
+        with mock.patch.object(google_scan.page_read, "read", side_effect=page if isinstance(page, Exception) else None,
+                               return_value=None if isinstance(page, Exception) else page):
+            return google_scan.page_state("https://jobs.example/p/1")
+
+    def test_page_state_says_why_chrome_did_not_read_a_page(self):
+        url = "https://jobs.example/p/1"
+        self.assertEqual(self.page_state(google_scan.page_read.Unavailable("WRONG-PROFILE")), (0, url, "", "WRONG-PROFILE"))
+        failed = {"id": "k", "url": url, "error": "Chrome blocked part of the page result"}
+        self.assertEqual(self.page_state(failed)[3], "Chrome blocked part of the page result")
+        blocked = {"url": url, "blocked": True, "http_status": 403, "resolved_url": url, "error": "The site blocked Chrome"}
+        self.assertEqual(self.page_state(blocked)[3], "The site blocked Chrome")
+        gone = {"url": url, "resolved_url": url, "http_status": 404, "body": ""}
+        self.assertEqual(self.page_state(gone), (404, url, "", ""))
+        good = {"url": url, "resolved_url": url, "http_status": 200, "page_title": "Role", "body": "text"}
+        self.assertEqual(self.page_state(good)[3], "")
+        self.assertEqual(google_scan.fetch_page.__doc__ and len(self.page_state(good)), 4)
+
+    def test_a_board_record_that_was_not_read_fails_only_its_own_page(self):
+        page = {"resolved_url": "https://boards.greenhouse.io/example/jobs/1", "page_title": "Role at Example"}
+        record = json.dumps({"id": 1, "title": "Role", "content": "x" * 700})
+        for api in ({"id": "k", "url": "u", "error": "Chrome returned no result for this page"},
+                    {"http_status": 200, "body": record[:40], "truncated": True},
+                    {"http_status": 200, "body": record[:40]},
+                    {"http_status": 200, "body": "[]"}, {"http_status": 200}):
+            with self.assertRaises(browser_reader.UnreadPage, msg=api):
+                browser_reader.greenhouse_description(page, api)
+        full = browser_reader.greenhouse_description(page, {"http_status": 200, "body": record, "resolved_url": "api"})
+        self.assertIn("x" * 700, full["body"])
+
+    def test_the_harvest_says_when_chrome_cut_the_links_of_a_page(self):
+        page = {"resolved_url": "https://careers.example/", "truncated": True, "links_total": 300,
+                "links": [{"href": "/job/1", "text": "Role"}]}
+        import contextlib, io
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(harvest.links(page), [("https://careers.example/job/1", "Role")])
+        self.assertIn("1 of 300 links kept: https://careers.example/", said.getvalue())
+
+    def checked(self, stop_at):
+        with mock.patch.object(verify, "LinkWorker", self.Worker), \
+             mock.patch.object(verify.chrome_bridge, "ensure_pages"):
+            return [row["url"] for row, _ in verify.check_rows(self.rows(10), stop_at)]
+
+    def test_no_new_row_starts_after_the_time_budget(self):
+        self.assertEqual(len(self.checked(None)), 10)
+        started = self.checked(verify.time.monotonic() - 1)
+        self.assertEqual(sorted(started), [f"https://jobs.example/{n}" for n in range(4)])
+
+    def test_the_daily_run_gives_verification_a_budget_inside_its_deadline(self):
+        text = (pathlib.Path(verify.__file__).parent / "daily-agent.sh").read_text()
+        self.assertIn("step 3600 verify.py --budget 3000 ", text)
 
 
 if __name__ == "__main__":

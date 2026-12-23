@@ -1,5 +1,4 @@
 # Example profile for the tests: a QA engineer in Brazil who also accepts Portugal, Spain and remote Europe.
-# It also holds the exact values that reproduce the old private scanner's lists.
 import atexit, os, pathlib, sys, tempfile
 
 SEARCH = dict(
@@ -34,6 +33,20 @@ SEARCH = dict(
 EXTRA = dict(NAME="", TIMEZONE="UTC", PORT=8777, HOME_COUNTRY_CODES=["BR", "PT", "ES"], GOOGLE_QUERIES=[])
 
 SCAN = pathlib.Path(__file__).resolve().parents[1]
+
+
+def bind(me):
+    """Point later imports at this profile, even if another test loaded config first."""
+    import importlib
+    os.environ["JOBKIT_ME"] = str(me)
+    loaded = sys.modules.get("config")
+    if loaded is None or pathlib.Path(loaded.ME) == pathlib.Path(me):
+        return
+    importlib.reload(loaded)
+    for name in ("rules", "scan_review"):
+        module = sys.modules.get(name)
+        if module is not None:
+            importlib.reload(module)
 
 
 def load(*names):

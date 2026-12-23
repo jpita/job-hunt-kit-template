@@ -71,7 +71,7 @@ class LunaFilteredTests(unittest.TestCase):
             main = report.render(rows, '2026-10-07', sections=report.MAIN)
             archive = report.render(rows, '2026-10-07', sections=report.ASIDE, aside=False)
             self.assertNotIn(urls[0], main)
-            self.assertIn('<span class="section-name">Agent filtered</span>', archive)
+            self.assertIn('<span class="section-name">Excluded by Agent</span>', archive)
             self.assertIn('AGENT FILTERED', archive)
             self.assertIn('Luna finding: wrong country', archive)
             self.assertIn(urls[0], archive)

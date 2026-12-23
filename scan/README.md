@@ -7,7 +7,7 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 - Reads the public job boards (Ashby, Greenhouse, Lever) of about 900 companies.
 - Reads a seventh of the boards each day, so each board refreshes weekly.
 - Finds new boards through GitHub code search (`discover.py`, needs `gh` logged in).
-- Searches Google for more job pages through your real Chrome, one result page per query, with paced page loads.
+- Searches Google for more job pages in the signed-in Chrome profile, one result page per query, with paced page loads.
 - Sorts every job into lists: Clean, Worth a glance, One level down, Wrong kind of role, Wrong country.
 - Never deletes a job. It only moves it between lists.
 - Sends a macOS notification only when there is a new job worth reading, or a scan failed.
@@ -16,8 +16,9 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 
 - macOS.
 - Python 3 (standard library only).
-- Claude Code with Claude in Chrome. The scan loads every page through it.
-- Claude Code or Codex CLI to review postings, chosen during setup. Optional application-history checks also require Gmail connected to Claude Code.
+- Google Chrome, signed in, with the Claude in Chrome extension.
+- Claude Code or Codex CLI to review postings, chosen during setup. If that model hits a limit, the scan tries the other CLI, then pauses and says so.
+- Optional application-history checks require Gmail connected to Claude Code.
 - Optional: `gh` CLI, logged in, for board discovery.
 
 ## Set up
@@ -49,16 +50,18 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 | `python3 scan/rejudge.py --dry` | Show what a change to `me/search.py` moves |
 | `python3 scan/rejudge.py` | Apply it |
 | `python3 scan/notify.py --dry` | Show what the notification would say |
+| `python3 scan/chrome_tabs.py --stop-all` | Stop every scan session in Chrome and close its tab |
+| `scan/daily-agent.sh --check tabs` | Confirm that the scan may list and close Chrome tabs |
 
 ## Choose the scanner agent
 
 Run `./setup.sh` from the kit root to choose Claude Code or Codex and enter a model ID. Press Enter at the model prompt to use that CLI’s default. Existing installations can run the same setup. After switching providers, rerun `scan/install-launchd.sh --load` if you use the daily schedule.
 
-The selected agent reviews open postings against `me/preferences.md`, after link verification and any Gmail checks. It uses saved posting text when available. Missing text is read through the Chrome bridge during the daily run; outside a run, those postings stay pending. The dashboard shows the resulting category, reason, and a quotation. Unreadable postings and failed reviews stay visible for retry. Run `python3 scan/scan_agent.py review` for a manual review. The first run can review the existing backlog. Later runs reuse completed reviews until the posting, preferences, provider, or model changes.
+The selected agent reviews open postings against `me/preferences.md`, after link verification and any Gmail checks. If `CLASSIFY_SKILL` points to a job-classify skill, the daily run uses that skill instead. It uses saved posting text when available. Missing text is read from the board API or the signed-in Chrome profile. The dashboard shows the resulting category, reason, and a quotation. Unreadable postings and failed reviews stay visible for retry. Run `python3 scan/scan_agent.py review` for a manual review. The first run can review the existing backlog. Later runs reuse completed reviews until the posting, preferences, provider, or model changes.
 
 ## Verify links and check application history
 
-The daily scan rechecks links in Clean, Worth a glance, and One level down. It checks public posting pages and supported board APIs. A working replacement opens from the job title. Inconclusive checks leave the job available for review. To preview the results without saving them, run `python3 scan/verify.py --bucket clean --dry-run`. Use `--all` to check every open row.
+The daily scan rechecks links in Clean, Worth a glance, and One level down. It checks public posting pages and supported board APIs. A working replacement opens from the job title. Inconclusive checks leave the job available for review. To preview the results without saving them, run `python3 scan/verify.py --bucket clean --dry-run`. Use `--all` to check every open row. Rows with the oldest check go first. With `--budget SECONDS` no new row starts after that time, and the next run starts with the rest.
 
 To include application history, connect your Gmail account to Claude Code and set `GMAIL_CHECK = True` in `me/search.py`. Run `python3 scan/gmail_check.py` for an immediate check. An exact posting match moves to Handled with a link to the confirmation. A previous application at the same company gets a warning. Incomplete searches stay pending. The checker uses read-only Gmail tools and saves message evidence and tool transcripts in your private `me/scan/` folder.
 
@@ -70,7 +73,7 @@ Each one is off until you turn it on in `me/search.py`.
 
 | Key | What it does |
 |---|---|
-| `LINKEDIN_SCAN = True` | Reads the LinkedIn searches in `LINKEDIN_SEARCHES` and recent hiring posts, through your signed-in Chrome. |
+| `LINKEDIN_SCAN = True` | Reads the LinkedIn searches in `LINKEDIN_SEARCHES` and hiring posts in the signed-in Chrome profile. |
 | `REPORTED_CHECK = True` | Rechecks the jobs you reported as being in the wrong list, once a day. |
 | `SHARE_EMAIL = True` | After a clean run, queues a short email about new jobs to `SHARE_EMAIL_TO`. `install-launchd.sh` adds the sender agent. |
 | `GMAIL_CHECK = True` | Checks your Gmail for applications you already sent. |

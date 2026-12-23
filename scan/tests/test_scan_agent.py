@@ -15,7 +15,7 @@ _values = {**scan_fixture.EXTRA, **scan_fixture.SEARCH,
            "ROLE_NOUN": "software QA", "TARGET_LABEL": "senior", "HOME_LABEL": "Brazil",
            "REVIEW_ACCEPTED_LOC": r"Portugal|Spain|Madrid|Barcelona|Lisbon|Porto"}
 (_me / "search.py").write_text("".join(f"{k} = {v!r}\n" for k, v in _values.items()), encoding="utf-8")
-os.environ.setdefault("JOBKIT_ME", str(_me))
+scan_fixture.bind(_me)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import contextlib
@@ -43,6 +43,7 @@ import scan_review as agent_review
 @unittest.skipUnless(agent.LAUNCHER.exists(), 'job-classify skill is not installed')
 class DailyConfirmationTests(unittest.TestCase):
     def setUp(self):
+        scan_fixture.bind(_me)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -112,6 +113,57 @@ class DailyConfirmationTests(unittest.TestCase):
             result = agent.run(self.before)
         return result, call
 
+    def test_remote_label_and_unsupported_quotes_stay_visible(self):
+        label = "Remote United States"
+        restriction = "You must reside in the United States."
+        for quote, body, expected in [(label, label, "check"), (restriction, label, "check"),
+                                      ("Must know Selenium", "Must know Selenium", "check"),
+                                      (restriction, restriction, "country")]:
+            decision = dict(bucket="country", location_eligible="no", arrangement="remote",
+                            software_qa="yes", legal_restriction=False, evidence=[body],
+                            reason=f'Location: "{quote}"')
+            guarded = agent.guard_exclusion({"body": body}, decision)
+            self.assertEqual(guarded["bucket"], expected)
+            if expected == "check":
+                self.assertEqual(guarded["location_eligible"], "unclear")
+
+    def test_no_exclusion_from_title_alone(self):
+        for bucket in ("notqa", "blocked", "onsite"):
+            decision = dict(bucket=bucket, location_eligible="yes", arrangement="unclear",
+                            software_qa="unclear", legal_restriction=False, evidence=["Manual QA Tester"],
+                            reason='"Manual QA Tester"')
+            guarded = agent.guard_exclusion({"body": "Testing web applications."}, decision)
+            self.assertEqual(guarded["bucket"], "check")
+
+    def test_hybrid_does_not_exclude_or_guess_on_restrictions(self):
+        import hybrid_review
+        job = dict(title="Senior QA Engineer", loc="Remote / Brazil",
+                   body="Automated tests with Selenium. " * 40)
+        source = dict(access_status="live", job=job)
+        shared = agent.shared_classifier()
+        self.assertEqual(hybrid_review.shortlist(source, shared)["bucket"], "clean")
+        for extra in ("Must reside in the United States.", "Visa sponsorship required.",
+                      "Hybrid in Sao Paulo", "Applications closed", "Security check"):
+            self.assertIsNone(hybrid_review.shortlist(dict(source, job=dict(job, body=job["body"]+extra)), shared))
+        self.assertIsNone(hybrid_review.shortlist(dict(source, job=dict(job, loc="Remote US")), shared))
+        self.assertIsNone(hybrid_review.shortlist(dict(source, access_status="partial"), shared))
+
+    def test_hybrid_retries_incomplete_or_conflicting_metadata_in_chrome(self):
+        import hybrid_review
+        url = "https://example.breezy.hr/p/000000000000-senior-automation-qa-engineer"
+        row = dict(url=url, title="Senior Automation QA Engineer")
+        metadata = {"@type":"JobPosting", "title":row["title"], "description":"Web automation. " * 80,
+                    "jobLocation":{"address":{"addressCountry":"MX"}}, "jobLocationType":"TELECOMMUTE"}
+        page = '<script type="application/ld+json">' + json.dumps(metadata) + "</script>"
+        with tempfile.TemporaryDirectory() as tmp:
+            for status, final, text in [(200,url,page+"Mexico / Argentina / Brazil"),
+                                        (200,url,page+"Applications closed"), (403,url,page),
+                                        (200,url+"/other",page), (200,url,"Please wait")]:
+                with mock.patch("google_scan.fetch_page", return_value=(status,final,text)):
+                    self.assertIsNone(hybrid_review.fetch(row, Path(tmp)))
+            with mock.patch("google_scan.fetch_page", return_value=(200,url,page+"Remote Mexico")):
+                self.assertEqual(hybrid_review.fetch(row, Path(tmp))["reader"], "Public posting")
+
     def test_unchanged_backlog_does_not_call_model(self):
         self.add()
         agent.snapshot(self.before)
@@ -134,6 +186,77 @@ class DailyConfirmationTests(unittest.TestCase):
         result, call = self.run_check()
         call.assert_not_called()
         self.assertEqual(result['cached'], 1)
+
+    PAGE = 'Back to jobs Senior QA Engineer Apply Build automated software tests. Remote LATAM hiring. Submit application'
+
+    def run_with_page(self, text, classifier=None):
+        """A review that reads the posting page, as the Chrome reader does, and not the scan text."""
+        def read(row, *_arguments, **_options):
+            return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
+                    'job': dict(url=row['url'], title=row['title'], company='example', loc=row.get('loc', ''),
+                                country='', remote=True, body=text)}
+        with mock.patch.object(agent, 'prepare_source', side_effect=read) as reader:
+            result, call = self.run_check(classifier)
+        return result, call, reader
+
+    def next_day(self, **scan):
+        agent.snapshot(self.before)
+        return self.add(**scan)
+
+    def test_a_job_reviewed_from_its_page_is_not_queued_when_the_scan_saves_its_own_text(self):
+        scan = self.add()
+        result, call, reader = self.run_with_page(self.PAGE)
+        self.assertEqual((call.call_count, reader.call_count, result['reviewed']), (1, 1, 1))
+        saved = review_decisions.load()[self.url]
+        self.assertEqual(saved['scan_fingerprints'], [review_decisions.fingerprint(scan)])
+        self.assertNotEqual(saved['fingerprint'], review_decisions.fingerprint(scan))
+        for _day in range(3):
+            self.next_day()
+            result, call, reader = self.run_with_page(self.PAGE)
+            self.assertEqual((call.call_count, reader.call_count), (0, 0))
+            self.assertEqual((result['reviewed'], result['cached'], result['pending']), (0, 0, 0))
+            row = report.load()[0]
+            self.assertEqual(row['bucket'], 'clean')
+            self.assertNotIn('refresh', ' '.join(row['soft']))
+        self.assertEqual(state.load(), {})
+
+    def test_an_edit_of_a_reviewed_job_is_still_reviewed_again(self):
+        self.add()
+        self.run_with_page(self.PAGE)
+        self.next_day(loc='Remote Germany', body='Changed: software QA for candidates in Germany only.')
+        result, call, reader = self.run_with_page(self.PAGE.replace('LATAM', 'Germany'),
+                                                  lambda source, *_: self.output(source, 'country'))
+        self.assertEqual((call.call_count, reader.call_count, result['archived']), (1, 1, 1))
+
+    def test_a_review_saved_before_this_change_is_settled_by_one_page_read(self):
+        scan = self.add()
+        self.run_with_page(self.PAGE)
+        store = review_decisions.load()
+        del store[self.url]['scan_fingerprints']
+        review_decisions.F.write_text(json.dumps(store))
+        self.next_day()
+        self.assertIn('refresh', ' '.join(report.load()[0]['soft']))
+        result, call, reader = self.run_with_page(self.PAGE)
+        self.assertEqual((call.call_count, reader.call_count, result['cached']), (0, 1, 1))
+        self.assertEqual(review_decisions.load()[self.url]['scan_fingerprints'],
+                         [review_decisions.fingerprint(scan)])
+        self.assertNotIn('refresh', ' '.join(report.load()[0]['soft']))
+        self.next_day()
+        result, call, reader = self.run_with_page(self.PAGE)
+        self.assertEqual((call.call_count, reader.call_count, result['cached']), (0, 0, 0))
+
+    def test_a_review_saved_before_this_change_is_reviewed_again_when_the_page_changed(self):
+        self.add()
+        self.run_with_page(self.PAGE)
+        store = review_decisions.load()
+        del store[self.url]['scan_fingerprints']
+        review_decisions.F.write_text(json.dumps(store))
+        self.next_day()
+        result, call, reader = self.run_with_page(self.PAGE + ' New: weekly on-call.')
+        self.assertEqual((call.call_count, reader.call_count, result['cached']), (1, 1, 0))
+        self.next_day()
+        result, call, reader = self.run_with_page(self.PAGE + ' New: weekly on-call.')
+        self.assertEqual((call.call_count, reader.call_count), (0, 0))
 
     def test_confirmed_exclusion_goes_to_luna_filtered_not_manual_wont(self):
         self.add(loc='Remote Germany')

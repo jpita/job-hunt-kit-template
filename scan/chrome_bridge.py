@@ -3,10 +3,13 @@
 The scripts call read(url). It writes a request file and waits.
 `chrome_bridge.py --next <bridge>/next` is a small MCP server with one tool,
 next. It polls the bridge locally and gives the Chrome session the URL when the
-page is due. The page posts its own text back to
-<bridge>/evidence as a form, so the text never passes through the model.
-Chrome blocks fetch() from a public page to 127.0.0.1, but not a form post.
+page is due. The page script returns the text in the Chrome tool result.
+The local relay saves that result on the bridge. The job page does not post
+to 127.0.0.1.
 """
+import atexit
+import shutil
+from contextlib import contextmanager
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,20 +19,40 @@ from pathlib import Path
 import random
 import re
 import secrets
+import select
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
+import chrome_tabs
 import storage
+from run_limited import stop
 
 
 DIRECTORY = 'JOBKIT_CHROME'
+MODE = 'JOBKIT_CHROME_MODE'
 # A dispatched page must answer within this many seconds.
 TIMEOUT = 120
+_OWNED = None
+_RESTARTED = 0
+_LOCK = threading.Lock()
 # The Claude session must ask for work at least this often.
 HEARTBEAT = 240
+# A page with no saved result is given up this long after the session asks for the next page.
+REPLY_GRACE = 20
+# At the end of a step the session has this long to close its tab and exit.
+STOP_GRACE = 40
+# A session that holds one page this long without a result is replaced. So is one that a reader gave up on.
+STALL = 90
+RESTART_GRACE = 5
+RESTARTS = 3
+NO_PAGE = 'The Chrome session did not return a page it was sent to.'
+NO_CALLS = 'The Chrome session stopped asking for pages.'
+NO_REPLY = 'The connected Chrome session did not return the page within 120 seconds.'
+GONE = 'The Chrome session was replaced.'
 # Pause before any page load, and before a load on a site read recently.
 GAP_ANY = (6, 10)
 GAP_SITE = (15, 22)
@@ -49,11 +72,164 @@ def enabled():
     return bool(os.environ.get(DIRECTORY))
 
 
+def _launch(discovery):
+    script = Path(__file__).resolve()
+    # Not a TemporaryDirectory: Python removes that at exit before stop_pages runs.
+    scratch = tempfile.mkdtemp(prefix='jobkit-chrome-session-')
+    env = dict(os.environ, TMPDIR=scratch)
+    command = [sys.executable, '-B', str(script)]
+    if discovery:
+        command.append('--discovery')
+    bridge = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env=env, start_new_session=True)
+    pump = None
+    directory = None
+    try:
+        if not select.select([bridge.stdout], [], [], 5)[0]:
+            raise Unavailable('Chrome bridge did not start')
+        try:
+            info = json.loads(bridge.stdout.readline())
+            directory = Path(info['directory'])
+        except (ValueError, KeyError) as error:
+            raise Unavailable('Chrome bridge did not start') from error
+        log = chrome_tabs.ledger().with_name('chrome-pump.log')
+        log.parent.mkdir(parents=True, exist_ok=True)
+        pump_command = ['/bin/bash', str(script.with_name('chrome_pump.sh')),
+                        str(directory), info['url'], str(log)]
+        if discovery:
+            pump_command.append('discovery')
+        pump = subprocess.Popen(pump_command, start_new_session=True)
+        chrome_tabs.add_session(pump.pid, directory, scratch)
+        os.environ[DIRECTORY] = str(directory)
+        os.environ[MODE] = 'discovery' if discovery else 'pages'
+        return dict(bridge=bridge, pump=pump, directory=directory, scratch=scratch)
+    except Exception:
+        if pump is not None:
+            stop(pump, grace=1, session_grace=0)
+            chrome_tabs.drop_session(pump.pid)
+        bridge.stdout.close()
+        stop(bridge, grace=0)
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+
+
+def _halt(session, grace=STOP_GRACE):
+    os.environ.pop(DIRECTORY, None)
+    os.environ.pop(MODE, None)
+    directory = session['directory']
+    try:
+        if directory.is_dir():
+            (directory / 'finished').touch()
+    except OSError:
+        pass
+    # 'finished' makes the next queue call answer DONE. The session then closes its tab.
+    try:
+        session['pump'].wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        stop(session['pump'], grace=1, session_grace=0)
+    chrome_tabs.drop_session(session['pump'].pid)
+    try:
+        session['bridge'].stdout.close()
+    except OSError:
+        pass
+    # This also closes any tab the session left open.
+    stop(session['bridge'], grace=0)
+    shutil.rmtree(session['scratch'], ignore_errors=True)
+
+
+def stop_pages():
+    global _OWNED
+    with _LOCK:
+        if _OWNED is None:
+            return
+        session = _OWNED
+        _OWNED = None
+        _halt(session)
+
+
+def ensure_pages():
+    """Keep one signed-in Chrome session for posting and listing reads."""
+    if os.environ.get('JOBKIT_PAGE_FIXTURE'):
+        return
+    global _OWNED
+    with _LOCK:
+        if enabled():
+            if os.environ.get(MODE) == 'discovery':
+                raise Unavailable('Chrome is busy with Google or LinkedIn discovery')
+            return
+        _OWNED = _launch(False)
+
+
+def stalled(directory):
+    """True when the session of this queue folder cannot read more pages, and a new one can."""
+    try:
+        return (directory / 'stopped').read_text().strip() in (NO_PAGE, NO_CALLS, NO_REPLY)
+    except OSError:
+        pass
+    return any((_age(sent) or 0) > STALL for sent in directory.glob('*.dispatched')
+               if not sent.with_suffix('.response').exists())
+
+
+def keep_pages():
+    """Hold the page session in this process, so a stopped worker does not end it.
+
+    A stalled session is replaced. Return the queue folder, which changes when that happens.
+    """
+    global _OWNED, _RESTARTED
+    try:
+        with _LOCK:
+            if (_OWNED is not None and os.environ.get(MODE) == 'pages' and _RESTARTED < RESTARTS
+                    and stalled(_OWNED['directory'])):
+                session, _OWNED = _OWNED, None
+                _RESTARTED += 1
+                print(f'Chrome session stalled. Starting a new one ({_RESTARTED} of {RESTARTS}).',
+                      file=sys.stderr, flush=True)
+                _halt(session, RESTART_GRACE)
+        ensure_pages()
+    except Unavailable:
+        pass
+    return os.environ.get(DIRECTORY)
+
+
+@contextmanager
+def connected():
+    if enabled():
+        if os.environ.get(MODE) == 'pages':
+            if _OWNED is None:
+                raise Unavailable('Chrome is already reading posting pages')
+            stop_pages()
+        else:
+            yield
+            return
+    session = _launch(True)
+    try:
+        yield
+    finally:
+        _halt(session)
+
+
 def _age(path):
     try:
         return time.time() - path.stat().st_mtime
     except FileNotFoundError:
         return None
+
+
+atexit.register(stop_pages)
+
+
+def _fixture_page(path, url):
+    pages = json.loads(Path(path).read_text())
+    page = pages.get(url) or {}
+    raw = page.get('body', '')
+    title = re.search(r'<title>(.*?)</title>', raw, re.I | re.S)
+    text = re.sub(r'<[^>]+>', ' ', raw)
+    links = [{'href': href, 'text': ' '.join(re.sub(r'<[^>]+>', ' ', label).split())}
+             for href, label in re.findall(r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', raw, re.I | re.S)]
+    json_ld = re.findall(r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', raw, re.I | re.S)
+    return dict(resolved_url=url, page_title=(title.group(1).strip() if title else ''),
+                body=' '.join(text.split()), html=raw, links=links, json_ld=json_ld,
+                ashby_null=bool(re.search(r'window\.__appData', raw) and re.search(r'"posting"\s*:\s*null', raw)),
+                http_status=page.get('status', 404) if page else 404)
 
 
 def read(url):
@@ -63,12 +239,20 @@ def read(url):
             return {}
     except ValueError:
         return {}
+    fixture = os.environ.get('JOBKIT_PAGE_FIXTURE')
+    if fixture:
+        return _fixture_page(fixture, url)
+    if not enabled():
+        ensure_pages()
     path = Path(os.environ[DIRECTORY])
     key = hashlib.sha256(url.encode()).hexdigest()
     request = path / f'{key}.request'
     response = path / f'{key}.response'
     dispatched = path / f'{key}.dispatched'
     stopped = path / 'stopped'
+    deadline = time.monotonic() + TIMEOUT
+    if not path.is_dir():
+        raise Unavailable(GONE)
     if not response.exists() and not stopped.exists():
         storage.write_json(request, {'id': key, 'url': url, 'queued': time.time()})
     while True:
@@ -76,14 +260,18 @@ def read(url):
             return json.loads(response.read_text())
         if stopped.exists():
             raise Unavailable(stopped.read_text())
+        if not path.is_dir():
+            raise Unavailable(GONE)
         sent = _age(dispatched)
         beat = _age(path / 'heartbeat')
         queued = _age(request) or 0
         reason = ''
         if sent is not None and sent > TIMEOUT:
-            reason = 'The Chrome session did not return a page it was sent to.'
+            reason = NO_PAGE
         elif sent is None and queued > HEARTBEAT and (beat is None or beat > HEARTBEAT):
-            reason = 'The Chrome session stopped asking for pages.'
+            reason = NO_CALLS
+        elif time.monotonic() >= deadline:
+            reason = NO_REPLY
         if reason:
             storage.write_text(stopped, reason)
             raise Unavailable(reason)
@@ -102,6 +290,16 @@ def status(page):
     return 0
 
 
+def same_page(first, second):
+    def shape(url):
+        parts = urlsplit(url.strip())
+        return parts.scheme, (parts.hostname or '').lower(), parts.path.rstrip('/'), parts.query
+    try:
+        return shape(first) == shape(second)
+    except ValueError:
+        return first == second
+
+
 def site(url):
     host = (urlsplit(url).hostname or '').lower()
     labels = host.split('.')
@@ -114,8 +312,9 @@ def gap(range_):
 
 
 class Queue:
-    def __init__(self, path):
+    def __init__(self, path, discovery=False):
         self.path = path
+        self.discovery = discovery
         self.lock = threading.Lock()
         self.last_any = 0.0
         self.next_any = 0.0
@@ -123,9 +322,14 @@ class Queue:
         self.wait_site = {}
         self.blocked = set()
         self.current = None
+        self.reply_due = None
 
     def answer(self, key, evidence):
         storage.write_json(self.path / f'{key}.response', evidence)
+
+    def fail(self, key, reason):
+        request = json.loads((self.path / f'{key}.request').read_text())
+        self.answer(key, {'id': key, 'url': request['url'], 'error': reason[:160]})
 
     def pending(self):
         items = []
@@ -148,12 +352,16 @@ class Queue:
         """Return ('go', item), ('wait', seconds) or ('idle', None)."""
         with self.lock:
             if self.current:
-                key = self.current
+                # The session asked for the next page. Give the relay a short time to
+                # save the result of this one, then answer it as unread and move on.
+                if not (self.path / f'{self.current}.response').exists():
+                    now = time.monotonic()
+                    self.reply_due = self.reply_due or now + REPLY_GRACE
+                    if now < self.reply_due:
+                        return 'wait', min(max(self.reply_due - now, 0.5), HOLD)
+                    self.fail(self.current, 'Chrome returned no result for this page')
                 self.current = None
-                if not (self.path / f'{key}.response').exists():
-                    request = json.loads((self.path / f'{key}.request').read_text())
-                    self.answer(key, {'id': key, 'url': request['url'],
-                                      'error': 'Chrome could not read the requested page'})
+                self.reply_due = None
             items = self.pending()
             now = time.time()
             ready = []
@@ -183,15 +391,37 @@ class Queue:
             if not key:
                 return False
             request = json.loads((self.path / f'{key}.request').read_text())
-            if evidence.get('linkedin_relay'):
+            # The relay says which page the session had open. A late result of an earlier page is not this one.
+            opened = evidence.pop('requested_url', None)
+            if opened and not same_page(opened, request['url']):
+                return False
+            failure = evidence.get('discovery_error') or evidence.get('relay_error')
+            if failure:
+                self.current = None
+                self.reply_due = None
+                self.fail(key, failure)
+                return True
+            if 'google_links' in evidence:
+                actual = urlsplit(evidence['resolved_url'])
+                if (urlsplit(request['url']).hostname != 'www.google.com' or actual.hostname != 'www.google.com'
+                        or not actual.path.startswith(('/search', '/sorry/'))):
+                    return False
+            if evidence.get('linkedin_relay') or 'linkedin_items' in evidence:
                 expected = urlsplit(request['url'])
                 actual = urlsplit(evidence['resolved_url'])
-                if (site(request['url']) != 'linkedin.com' or actual.hostname != expected.hostname
-                        or actual.path.rstrip('/') != expected.path.rstrip('/')):
+                login = evidence.get('linkedin_login') and re.search(r'/login|/checkpoint|/authwall', actual.path)
+                search = ('linkedin_items' in evidence and expected.path.startswith('/jobs/search')
+                          and actual.path.startswith('/jobs/search'))
+                feed = (expected.path.rstrip('/') == '/feed'
+                        and re.match(r'^/feed(?:/|$)', actual.path)
+                        and not actual.path.startswith('/feed/update/'))
+                if (site(request['url']) != 'linkedin.com' or actual.hostname not in ('www.linkedin.com', 'linkedin.com')
+                        or (actual.path.rstrip('/') != expected.path.rstrip('/') and not (login or search or feed))):
                     return False
             self.current = None
+            self.reply_due = None
             title, body = evidence.get('page_title', ''), evidence.get('body', '')
-            challenge = (evidence.get('http_status') in (403, 429)
+            challenge = (evidence.get('blocked') or evidence.get('http_status') in (403, 429)
                          or '/sorry/' in evidence.get('resolved_url', '')
                          or CHALLENGE_TITLE.search(title or '')
                          or CHALLENGE_BODY.search(body[:1500]))
@@ -206,7 +436,15 @@ class Queue:
                                   'resolved_url': evidence.get('resolved_url', ''),
                                   'page_title': title, 'body': body,
                                   'html': evidence.get('html', ''),
-                                  'http_status': evidence.get('http_status')})
+                                  'links': evidence.get('links', []),
+                                  'json_ld': evidence.get('json_ld', []),
+                                  'ashby_null': evidence.get('ashby_null', False),
+                                  'http_status': evidence.get('http_status'),
+                                  'truncated': evidence.get('truncated', False),
+                                  'links_total': evidence.get('links_total'),
+                                  'google_links': evidence.get('google_links', []),
+                                  'linkedin_items': evidence.get('linkedin_items', []),
+                                  'linkedin_login': evidence.get('linkedin_login', False)})
             return True
 
 
@@ -216,11 +454,11 @@ def page(state, detail='', wait=0):
     return html
 
 
-def serve():
+def serve(discovery=False):
     with tempfile.TemporaryDirectory(prefix='jobkit-chrome-') as directory:
         path = Path(directory)
         route = '/' + secrets.token_urlsafe(24)
-        queue = Queue(path)
+        queue = Queue(path, discovery=discovery)
 
         class Bridge(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -240,10 +478,14 @@ def serve():
                 if self.path != route + '/next':
                     self.reply(404)
                     return
-                (path / 'ready').touch()
                 deadline = time.time() + HOLD
                 while True:
-                    (path / 'heartbeat').touch()
+                    try:
+                        (path / 'ready').touch()
+                        (path / 'heartbeat').touch()
+                    except OSError:
+                        self.reply(200, page('DONE', 'the queue folder is gone'))
+                        return
                     if (path / 'stopped').exists():
                         self.reply(200, page('DONE', 'stopped'))
                         return
@@ -282,20 +524,317 @@ def serve():
 
         with ThreadingHTTPServer(('127.0.0.1', 0), Bridge) as server:
             url = f'http://127.0.0.1:{server.server_port}{route}'
-            storage.write_text(path / 'pump.js', PUMP_JS.replace('__BRIDGE__', url))
+            script = DISCOVERY_JS if discovery else PUMP_JS
+            storage.write_text(path / 'pump.js', script)
             print(json.dumps({'directory': directory, 'url': url + '/next',
                               'script': str(path / 'pump.js')}), flush=True)
             server.serve_forever()
 
 
-PUMP_JS = r"""await (async()=>{const S=t=>new Promise(r=>setTimeout(r,t)),m=document.querySelector('#jobscan-bridge');if(m){await S(Math.min(+m.dataset.wait||0,30)*1e3);return m.textContent}const t0=Date.now(),wd=location.hostname.endsWith('.myworkdayjobs.com');await S(1500);while(Date.now()-t0<12e3){const x=document.body?.innerText??'';if(x.trim().length>200&&!(wd&&/^\s*Loading\s*$/m.test(x)))break;await S(500)}const pre=document.body?.querySelector(':scope > pre')?.textContent,body=(pre??document.body?.innerText??'').slice(0,3e6),html=document.documentElement?.outerHTML??'';let st=null;try{st=performance.getEntriesByType('navigation')[0]?.responseStatus||null}catch{}const f=document.createElement('form'),a=document.createElement('textarea');f.method='POST';f.action='__BRIDGE__/evidence';f.style.display='none';a.name='evidence';a.value=JSON.stringify({resolved_url:location.href,page_title:document.title,body,html:html.length<=2e6?html:'',http_status:st});f.appendChild(a);document.body.appendChild(f);setTimeout(()=>f.submit(),50);return'SENT '+location.hostname+' '+body.length})();
+# Chrome blocks a result part that has "=" together with ";" or "&", and cuts the whole
+# result at 50 KB. Both scripts write "=" and "&" as JSON escapes. The page script also
+# trims the page until the rendered result is under 44 KB: the body down to 12000 characters,
+# then links and JSON-LD, then the rest of the body. A cut sets truncated and links_total.
+PUMP_JS = r"""await (async()=>{const S=t=>new Promise(r=>setTimeout(r,t)),m=document.querySelector('#jobscan-bridge');if(m){await S(Math.min(+m.dataset.wait||0,30)*1e3);return m.textContent}const t0=Date.now(),wd=location.hostname.endsWith('.myworkdayjobs.com');await S(1500);while(Date.now()-t0<12e3){const x=document.body?.innerText??'';if(x.trim().length>200&&!(wd&&/^\s*Loading\s*$/m.test(x)))break;await S(500)}const pre=document.body?.querySelector(':scope > pre')?.textContent;const scrubUrl=u=>{try{const x=new URL(u,location.href);return x.origin+x.pathname}catch{return String(u||'').split(/[?#]/,1)[0]}};const scrub=s=>String(s||'').replace(/https?:\/\/[^\s"'<>\\]+/g,scrubUrl);const body=scrub(pre??document.body?.innerText??'').slice(0,3e6);let st=null;try{st=performance.getEntriesByType('navigation')[0]?.responseStatus||null}catch{}const seen=new Set,links=[...document.querySelectorAll('a[href]')].map(a=>({href:scrubUrl(a.href),text:(a.innerText||'').replace(/\s+/g,' ').trim().slice(0,120)})).filter(a=>!seen.has(a.href+' '+a.text)&&seen.add(a.href+' '+a.text));const json_ld=[...document.querySelectorAll('script[type="application/ld+json"]')].map(s=>scrub(s.textContent||'')).filter(s=>s).slice(0,20);let ashby_null=false;try{const h=document.documentElement.innerHTML;ashby_null=/window\.__appData/.test(h)&&/"posting"\s*:\s*null/.test(h)}catch{}const B=String.fromCharCode(92),pack=o=>{const t=Array.from(JSON.stringify(o).replace(/[=&]/g,c=>B+'u00'+c.charCodeAt(0).toString(16))),p=[];for(let i=0;i<t.length;i+=900)p.push(t.slice(i,i+900).join(''));return p};let b=body.length,l=Math.min(links.length,400),j=1/0,parts;for(;;){let n=0;const ld=json_ld.filter(s=>(n+=s.length)<=j),o={resolved_url:scrubUrl(location.href),page_title:document.title.slice(0,300),body:body.slice(0,b),http_status:st,links:links.slice(0,l),json_ld:ld,ashby_null};if(b<body.length||l<links.length||ld.length<json_ld.length){o.truncated=true;o.links_total=links.length}parts=pack(o);const size=new TextEncoder().encode(JSON.stringify(parts,null,2)).length;if(size<=44e3||!(b+l+ld.length))break;const f=Math.min(.8,4e4/size);if(b>12e3)b=Math.max(12e3,Math.floor(b*f));else if(l+ld.length){l=Math.floor(l*f);j=Math.floor(Math.min(j,n)*f)}else b=Math.floor(b*f)}return parts})();
 """
 
 
+DISCOVERY_JS = r"""await (async () => {
+if (globalThis.jobKitContinueFeed) return globalThis.jobKitContinueFeed();
+const S = ms => new Promise(resolve => setTimeout(resolve, ms));
+await S(1200);
+const pathname = location.pathname;
+const page = {resolved_url: location.origin + pathname, page_title: document.title,
+  http_status: performance.getEntriesByType('navigation')[0]?.responseStatus || null};
+const snapshot = value => {
+  const escape = String.fromCharCode(92) + 'u00';
+  const text = Array.from(JSON.stringify({...page, ...value})
+    .replace(/[=&]/g, mark => escape + mark.charCodeAt(0).toString(16)));
+  const width = 900;
+  const parts = [];
+  for (let i = 0; i < text.length; i += width) parts.push(text.slice(i, i + width).join(''));
+  return parts;
+};
+if (location.hostname === 'www.google.com') {
+  const boards = /(^jobs\.lever\.co$|^(?:job-)?boards\.greenhouse\.io$|^jobs\.ashbyhq\.com$|^apply\.workable\.com$|^jobs\.smartrecruiters\.com$|\.myworkdayjobs\.com$|\.teamtailor\.com$|\.recruitee\.com$|\.breezy\.hr$|^ats\.rippling\.com$)/i;
+  const unwrap = raw => {
+    try {
+      let href = new URL(raw, location.origin);
+      if (href.hostname === 'www.google.com' && href.pathname === '/url') {
+        const target = href.searchParams.get('q') || href.searchParams.get('url');
+        if (!target) return null;
+        href = new URL(target);
+      }
+      return href;
+    } catch { return null; }
+  };
+  const google_links = [...new Set([...document.querySelectorAll('a[href]')].flatMap(link => {
+    const href = unwrap(link.getAttribute('href'));
+    if (!href || href.protocol !== 'https:' || !boards.test(href.hostname)) return [];
+    return [href.origin + href.pathname];
+  }))].slice(0, 25);
+  const blocked = /our systems have detected unusual traffic/i.test((document.body?.innerText || '').slice(0, 1500));
+  return snapshot({google_links, blocked});
+}
+const login = /\/login|\/checkpoint|\/authwall/i.test(pathname);
+const jobs = pathname.startsWith('/jobs/search');
+const feed = /^\/feed(?:\/|$)/.test(pathname) && !pathname.startsWith('/feed/update/');
+if (['www.linkedin.com', 'linkedin.com'].includes(location.hostname) && (jobs || feed || login)) {
+  const clean = text => (text || '').replace(/\s+/g, ' ').trim();
+  const items = new Map();
+  if (jobs) {
+    const links = 'a[href*="/jobs/view/"]';
+    for (let attempt = 0; attempt < 8 && !document.querySelector(links); attempt++) await S(500);
+    for (const link of document.querySelectorAll(links)) {
+      const path = (link.getAttribute('href') || '').split(/[?#]/, 1)[0];
+      const id = path.match(/(?:\/|-)(\d+)\/?$/)?.[1];
+      const card = link.closest('[data-job-id], li') || link.parentElement;
+      const title = clean(link.querySelector('[aria-hidden="true"]')?.textContent || link.innerText);
+      if (!id || !title || items.has(id)) continue;
+      const company = clean(card.querySelector('.artdeco-entity-lockup__subtitle, .base-search-card__subtitle, .job-card-container__company-name')?.textContent);
+      const locationText = clean(card.querySelector('.artdeco-entity-lockup__caption, .job-search-card__location, .job-card-container__metadata-item')?.textContent);
+      items.set(id, {url: 'https://www.linkedin.com/jobs/view/' + id + '/', title: title.slice(0, 140),
+        company: company.slice(0, 90), evidence: locationText.slice(0, 100) || 'Apply on LinkedIn.',
+        posted: card.querySelector('time')?.dateTime?.slice(0, 10) || ''});
+      if (items.size >= 16) break;
+    }
+  } else if (feed) {
+    const postLinks = '[data-urn*="activity"], a[href*="/feed/update/"], a[href*="/posts/"]';
+    const cards = 'main [role="listitem"][componentkey^="update-card-focus"]';
+    const add = (type, id, text) => {
+      if (text.length < 40 || items.has(id)) return;
+      items.set(id, {url: 'https://www.linkedin.com/feed/update/urn:li:' + type + ':' + id + '/',
+        title: text.slice(0, 100), evidence: text.slice(0, 300), posted: ''});
+    };
+    const postText = element => clean(element?.innerText).replace(/https?:\/\/\S+/g, '');
+    for (let i = 0; i < 8 && !document.querySelector(postLinks + ', ' + cards); i++) await S(500);
+    for (let i = 0; i < 5; i++) { window.scrollBy(0, 1200); await S(650); }
+    for (const post of document.querySelectorAll(postLinks)) {
+      const href = (post.getAttribute('href') || '').split(/[?#]/, 1)[0];
+      const id = ((post.getAttribute('data-urn') || '') + ' ' + href).match(/activity(?::|%3A|-)(\d+)/i)?.[1];
+      const root = post.closest('[data-urn], article, [data-view-name="feed-full-update"]') || post.closest('div');
+      if (id) add('activity', id, postText(root || post));
+      if (items.size >= 10) break;
+    }
+    if (!items.size) {
+      // New feed cards expose the post identifier in the Embed preview.
+      const until = Date.now() + 50000;
+      const waitFor = async (find, milliseconds = 1400, limit = until) => {
+        const deadline = Math.min(limit, Date.now() + milliseconds);
+        while (Date.now() < deadline) {
+          const element = find();
+          if (element) return element;
+          await S(100);
+        }
+      };
+      const embedLabel = /^(?:embed this post|incorporar (?:esta|essa) publicação)$/i;
+      const deepAll = (selector, root = document) => {
+        const found = [...root.querySelectorAll(selector)];
+        for (const node of root.querySelectorAll('*')) {
+          if (node.shadowRoot) found.push(...deepAll(selector, node.shadowRoot));
+        }
+        return found;
+      };
+      const labelOf = el => {
+        const id = el.getAttribute('aria-labelledby');
+        const root = el.getRootNode();
+        const named = id && ((root.getElementById && root.getElementById(id)) || document.getElementById(id));
+        return clean(named?.textContent || el.getAttribute('aria-label') || el.querySelector('h1,h2')?.textContent);
+      };
+      const findDialog = () => deepAll('[data-test-modal][role="dialog"]')
+        .find(el => el.getClientRects().length && (embedLabel.test(labelOf(el)) ||
+          el.querySelector('iframe[src*="/embed/feed/update/"]')));
+      const candidates = [...document.querySelectorAll(cards)].slice(0, 10);
+      let menus = 0, dialogs = 0, index = 0;
+      const finish = () => items.size
+        ? snapshot({linkedin_login: login, linkedin_items: [...items.values()]})
+        : snapshot({discovery_error: 'LinkedIn feed exposed no post link (' +
+            candidates.length + ' feed cards, ' + menus + ' embed menu items, ' + dialogs + ' preview dialogs)'});
+      const readDialog = async (dialog, text) => {
+        const embeddedLink = await waitFor(() => {
+          const src = dialog.querySelector('iframe[src*="/embed/feed/update/"]')?.getAttribute('src') || '';
+          const code = dialog.querySelector('input,textarea')?.value || '';
+          return (src || code).match(/https:\/\/www\.linkedin\.com\/embed\/feed\/update\/urn:li:(activity|share|ugcPost):(\d+)/);
+        }, 4000, Infinity);
+        if (embeddedLink) add(embeddedLink[1], embeddedLink[2], text);
+        const close = dialog.querySelector('button[aria-label="Close modal"], button[aria-label="Fechar modal"]')
+          || deepAll('button[aria-label="Close modal"], button[aria-label="Fechar modal"]')
+            .find(button => button.getClientRects().length);
+        if (!close) return finish();
+        close.click();
+        const closed = await waitFor(() => !dialog.isConnected || !dialog.getClientRects().length);
+        return closed ? nextCard() : finish();
+      };
+      const nextCard = async () => {
+        while (index < candidates.length && Date.now() < until) {
+          const card = candidates[index++];
+          const control = card.querySelector('button[aria-label*="control menu for post" i], button[aria-label*="menu de controle" i]');
+          const text = postText(card);
+          if (!control || text.length < 40) continue;
+          control.scrollIntoView({block: 'center'});
+          await S(200);
+          if (!control.isConnected) continue;
+          control.click();
+          const embed = await waitFor(() => [...document.querySelectorAll('[role="menuitem"]')].find(item =>
+            embedLabel.test(clean(item.innerText || item.textContent))));
+          if (!embed) { control.click(); continue; }
+          menus++;
+          const bounds = embed.getBoundingClientRect();
+          const x = Math.round(bounds.left + bounds.width / 2);
+          const y = Math.round(bounds.top + bounds.height / 2);
+          if (!embed.contains(document.elementFromPoint(x, y))) { control.click(); continue; }
+          globalThis.jobKitContinueFeed = async () => {
+            delete globalThis.jobKitContinueFeed;
+            const dialog = await waitFor(findDialog, 5500, Infinity);
+            if (!dialog) {
+              const again = deepAll('[role="menuitem"]').find(item =>
+                embedLabel.test(clean(item.innerText || item.textContent)) && item.getClientRects().length);
+              if (again && (globalThis.jobKitEmbedTries = (globalThis.jobKitEmbedTries || 0) + 1) < 3) {
+                const rect = again.getBoundingClientRect();
+                globalThis.jobKitContinueFeed = globalThis.jobKitContinueFeed || (async () => {});
+                const retryX = Math.round(rect.left + rect.width / 2);
+                const retryY = Math.round(rect.top + rect.height / 2);
+                globalThis.jobKitContinueFeed = async () => {
+                  delete globalThis.jobKitContinueFeed;
+                  const opened = await waitFor(findDialog, 5500, Infinity);
+                  if (!opened) return finish();
+                  dialogs++;
+                  return readDialog(opened, text);
+                };
+                return `JOBKIT_CLICK_EMBED:${retryX},${retryY}`;
+              }
+              return finish();
+            }
+            dialogs++;
+            globalThis.jobKitEmbedTries = 0;
+            return readDialog(dialog, text);
+          };
+          return `JOBKIT_CLICK_EMBED:${x},${y}`;
+        }
+        return finish();
+      };
+      return nextCard();
+    }
+  }
+  return snapshot({linkedin_login: login, linkedin_items: [...items.values()]});
+}
+const route = pathname.split('/').slice(0, pathname.startsWith('/feed/') ? 3 : 2).join('/');
+return snapshot({discovery_error: 'Chrome opened an unexpected page: ' + location.hostname + route});
+})();
+"""
+
+
+def post_evidence(endpoint, evidence):
+    connection = http.client.HTTPConnection('127.0.0.1', endpoint.port, timeout=10)
+    try:
+        connection.request('POST', endpoint.path.rsplit('/', 1)[0] + '/evidence',
+                           urlencode({'evidence': json.dumps(evidence)}))
+        reply = connection.getresponse()
+        return 'saved' if reply.status == 200 and b'>SAVED<' in reply.read() else 'rejected'
+    except (OSError, http.client.HTTPException) as error:
+        return type(error).__name__
+    finally:
+        connection.close()
+
+
+def discovery_result(body):
+    return 'JOBKIT_PART:' in body or 'JOBKIT_CLICK_EMBED:' in body
+
+
+def usable_evidence(evidence):
+    if not isinstance(evidence, dict) or not evidence.get('resolved_url'):
+        return None
+    if ('body' in evidence or 'google_links' in evidence or 'linkedin_items' in evidence
+            or evidence.get('discovery_error') or evidence.get('blocked') or evidence.get('linkedin_login')):
+        return evidence
+    return None
+
+
+def page_evidence(body):
+    """Read the posting JSON returned by the page script."""
+    text = body.split('\n\nTab Context:', 1)[0].strip()
+    start = text.find('{')
+    if start < 0:
+        return None
+    try:
+        evidence, _end = json.JSONDecoder().raw_decode(text[start:])
+    except json.JSONDecodeError:
+        return None
+    return usable_evidence(evidence)
+
+
+def page_parts(body):
+    """Join the JSON strings returned in one Chrome tool result."""
+    text = body.split('\n\nTab Context:', 1)[0].strip()
+    if not text.startswith('['):
+        return None
+    try:
+        parts = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parts, list) or not parts or not all(isinstance(part, str) for part in parts):
+        return None
+    # A blocked part inside a text field still joins into valid JSON. Never save it.
+    if any(part.startswith('[BLOCKED:') for part in parts):
+        return None
+    try:
+        evidence = json.loads(''.join(parts))
+    except json.JSONDecodeError:
+        return None
+    return usable_evidence(evidence)
+
+
+def unreadable(body):
+    """Say why a page script result cannot be used. Other script results give ''."""
+    text = body.split('\n\nTab Context:', 1)[0].strip()
+    if '[BLOCKED:' in text:
+        return 'Chrome blocked part of the page result'
+    if 'OUTPUT TRUNCATED' in text:
+        return 'Chrome cut the page result at its size limit'
+    if text.startswith(('[', '{')):
+        return 'Chrome returned an unreadable page result'
+    return ''
+
+
+def note_tab(tabs, arguments, block):
+    """Keep the ledger of the tabs this session uses, so a stopped session leaves none."""
+    text = '\n'.join(part.get('text', '') for part in block.get('content') or [] if isinstance(part, dict))
+    closed = None if block.get('is_error') else re.search(r'Closed tab (\d+)', text)
+    if closed:
+        tabs.forget(closed[1])
+        return None
+    used = re.search(r'Executed on tabId: (\d+)', text)
+    if used:
+        landed = re.search(r'Navigated to (\S+)', text)
+        # Chrome lists each tab as: tabId 1: "title" ("url"). This is where a redirect ended.
+        shown = dict(re.findall(r'tabId (\d+): .*\("([^"\s]+)"\)', text.rsplit('Tab Context:', 1)[-1]))
+        tabs.note(used[1], arguments.get('url'), landed and landed[1], shown.get(used[1]))
+    return used and used[1]
+
+
+def opened_url(name, arguments):
+    """The URL that a navigate call, alone or in a batch, sends the tab to."""
+    steps = [{'name': name, 'input': arguments}]
+    if name.endswith('__browser_batch'):
+        steps = [step for step in arguments.get('actions') or [] if isinstance(step, dict)]
+    urls = [(step.get('input') or {}).get('url') for step in steps
+            if str(step.get('name', '')).endswith('navigate') and isinstance(step.get('input'), dict)]
+    urls = [url for url in urls if isinstance(url, str) and url.startswith(('http://', 'https://'))]
+    return urls[-1] if urls else None
+
+
 def relay_chrome_output(next_url, trace_path):
-    """Forward LinkedIn JS results locally when a page cannot post to loopback."""
+    """Save each page result on the bridge, and record the tabs the session uses."""
     endpoint = urlsplit(next_url)
     text_calls = set()
+    javascript_calls = set()
+    calls = {}
+    tabs = chrome_tabs.Tabs()
+    parts = []
+    opened = None
+
+    def post(evidence):
+        return post_evidence(endpoint, dict(evidence, requested_url=opened) if opened else evidence)
     with open(trace_path, 'w') as trace:
         for line in sys.stdin:
             if not line.startswith('{'):
@@ -310,13 +849,71 @@ def relay_chrome_output(next_url, trace_path):
                     continue
                 if block.get('type') == 'tool_use' and block['name'].endswith('__get_page_text'):
                     text_calls.add(block['id'])
-                if block.get('type') != 'tool_result' or block.get('tool_use_id') not in text_calls:
+                if block.get('type') == 'tool_use' and block['name'].endswith('__javascript_tool'):
+                    javascript_calls.add(block['id'])
+                if block.get('type') == 'tool_use':
+                    calls[block['id']] = block.get('input') or {}
+                    opened = opened_url(block['name'], calls[block['id']]) or opened
+                if block.get('type') != 'tool_result':
                     continue
+                call = block.get('tool_use_id')
+                tab = note_tab(tabs, calls.pop(call, {}), block)
                 for part in block.get('content') or []:
                     if not isinstance(part, dict):
                         continue
+                    # One browser_batch call labels each result. Read its script result like a single call.
+                    body, batched = re.subn(r'^\[javascript_tool(?::\w+)?\]\s*', '', part.get('text', ''))
+                    scripted = batched or call in javascript_calls
+                    piece = re.search(r'JOBKIT_PART:(\d+)/(\d+):([^\r\n]*)', body)
+                    if piece:
+                        forwarded = True
+                        index, total = map(int, piece.groups()[:2])
+                        if index == 1:
+                            parts.clear()
+                        if index != len(parts) + 1 or not index <= total <= 80:
+                            trace.write(json.dumps({'type': 'discovery_snapshot', 'status': 'missing part'}) + '\n')
+                            continue
+                        parts.append(piece[3])
+                        if index < total:
+                            continue
+                        try:
+                            evidence = json.loads(''.join(parts))
+                            state = post(evidence)
+                        except json.JSONDecodeError as error:
+                            state = f'invalid snapshot ({error.msg} at {error.pos})'
+                        except (KeyError, ValueError):
+                            state = 'invalid snapshot'
+                        event = {'type': 'discovery_snapshot', 'status': state}
+                        if state == 'rejected':
+                            url = urlsplit(evidence.get('resolved_url', ''))
+                            event['page'] = url.hostname, url.path
+                        trace.write(json.dumps(event) + '\n')
+                        parts.clear()
+                        continue
+                    if not discovery_result(body):
+                        evidence = page_parts(body)
+                        if evidence is None and scripted:
+                            evidence = page_evidence(body)
+                        if evidence:
+                            if tab:
+                                # A redirect can end on a host the session never asked for.
+                                tabs.note(tab, evidence.get('resolved_url'))
+                            state = post(evidence)
+                            trace.write(json.dumps({'type': 'page_relay', 'status': state,
+                                                    'title': evidence.get('page_title', ''),
+                                                    'body_len': len(evidence.get('body') or ''),
+                                                    'truncated': evidence.get('truncated', False)}) + '\n')
+                            forwarded = True
+                            continue
+                        reason = scripted and not block.get('is_error') and unreadable(body)
+                        if reason:
+                            # Fail the page now. The session must not wait on a result that cannot arrive.
+                            state = post({'relay_error': reason})
+                            trace.write(json.dumps({'type': 'page_relay', 'status': state, 'error': reason}) + '\n')
+                    if call not in text_calls:
+                        continue
                     match = re.match(r'Title: ([^\n]*)\nURL: (https://www\.linkedin\.com/[^\n]+)\n(.*)',
-                                     part.get('text', ''), re.S)
+                                     body, re.S)
                     if not match:
                         continue
                     title, url, body = match.groups()
@@ -326,20 +923,43 @@ def relay_chrome_output(next_url, trace_path):
                     forwarded = True
                     evidence = dict(resolved_url=url, page_title=title, body=body.strip(),
                                     linkedin_relay=True)
-                    connection = http.client.HTTPConnection('127.0.0.1', endpoint.port, timeout=10)
-                    try:
-                        connection.request('POST', endpoint.path.rsplit('/', 1)[0] + '/evidence',
-                                           urlencode({'evidence': json.dumps(evidence)}))
-                        reply = connection.getresponse()
-                        state = 'saved' if reply.status == 200 and b'>SAVED<' in reply.read() else 'rejected'
-                    except (OSError, http.client.HTTPException) as error:
-                        state = type(error).__name__
-                    finally:
-                        connection.close()
+                    state = post(evidence)
                     trace.write(json.dumps({'type': 'linkedin_relay', 'status': state}) + '\n')
             if not forwarded:
                 trace.write(line)
             trace.flush()
+        closed = tabs.close_left()
+        if closed:
+            trace.write(json.dumps({'type': 'tab_sweep', **closed}) + '\n')
+
+
+def session_result(trace_path, directory):
+    """Print what the session said last. Stop the pump when Claude or Chrome cannot go on."""
+    events = []
+    with open(trace_path) as trace:
+        for line in trace:
+            if line.startswith('{'):
+                try:
+                    events.append(json.loads(line))
+                except ValueError:
+                    pass
+    for event in events:
+        if not isinstance(event, dict) or event.get('type') != 'result':
+            continue
+        result = (event.get('result') or '').strip()
+        print(result)
+        reason = ''
+        if result in ('BROWSER-MISSING', 'WRONG-PROFILE'):
+            reason = result
+        # Only a failed session is a Claude limit. A normal report can quote a site that says "rate limit".
+        elif event.get('is_error') and (event.get('api_error_status') == 429
+                                        or re.search(r'hit your .*limit|usage limit', result, re.I)):
+            reason = f'Claude hit a usage limit: {result[:120]}'
+        if reason:
+            try:
+                storage.write_text(Path(directory) / 'stopped', reason + '\n')
+            except OSError:
+                pass
 
 
 def next_page(next_url):
@@ -397,7 +1017,9 @@ if __name__ == '__main__':
             relay_chrome_output(sys.argv[2], sys.argv[3])
         elif len(sys.argv) == 3 and sys.argv[1] == '--next':
             serve_next(sys.argv[2])
+        elif len(sys.argv) == 4 and sys.argv[1] == '--result':
+            session_result(sys.argv[2], sys.argv[3])
         else:
-            serve()
+            serve(discovery=sys.argv[1:] == ['--discovery'])
     except KeyboardInterrupt:
         sys.exit(0)

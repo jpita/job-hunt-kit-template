@@ -5,9 +5,12 @@ from urllib.parse import unquote, urlsplit
 def posting_url(url):
     parts = urlsplit(url)
     host = (parts.hostname or '').lower()
+    if host.endswith('.myworkdayjobs.com') and '/job/' in parts.path:
+        parts = parts._replace(path=re.sub(r'/apply(?:/useMyLastApplication)?/?$', '', parts.path))
+        url = parts.geturl()
     if (host.endswith(('.myworkdayjobs.com', '.recruitee.com', '.breezy.hr',
                        '.teamtailor.com', '.greenhouse.io', '.ashbyhq.com'))
-            or host == 'ats.rippling.com'):
+            or host in ('ats.rippling.com', 'jobs.smartrecruiters.com')):
         suffix = re.search(r'%3f|%23|%26(?=(?:hl|sl|tl|client|ref|source|utm_[a-z_]+)(?:%3d|=))',
                            parts.path, re.I)
         if suffix:

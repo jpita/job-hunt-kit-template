@@ -55,6 +55,7 @@ EXTRA_SECTIONS = dict(getattr(config.S, "EXTRA_SECTIONS", {}))
 # Home-and-remote rows move to this bucket on the dashboard. "" keeps them where they are.
 HOME_REMOTE_BUCKET = getattr(config.S, "HOME_REMOTE_BUCKET", "")
 AGENT_NAME = getattr(config.S, "AGENT_NAME", "Agent")
+REVIEW_NAME = AGENT_NAME if AGENT_NAME.lower().endswith("review") else AGENT_NAME + " review"
 SOURCE_PENDING_REASON = getattr(config.S, "SOURCE_PENDING_REASON",
                                 "Waiting for a review of the full posting")
 SOURCE_NOT_CHECKED = getattr(config.S, "SOURCE_NOT_CHECKED", "Not checked yet")
@@ -113,7 +114,7 @@ def health(today):
     rank = {"ok": 0, "warn": 1, "bad": 2}
 
     sources = [("boards", "Direct board scan"), ("google", "Google scan")]
-    for kind, label in (("verification", "Job link verification"), ("gmail", "Gmail application check")):
+    for kind, label in (("agent_check", "Agent review"), ("verification", "Job link verification"), ("gmail", "Gmail application check")):
         if runlog.last(kind, ok_only=False):
             sources.append((kind, label))
     for kind, label in sources:
@@ -198,6 +199,8 @@ def job_identity(url):
 
 def role_identity(row):
     """Use the same role boundary for duplicate display and applications."""
+    if row.get("url") and (not row["title"].strip() or row["company"].strip() in ("", "?")):
+        return (row["url"], "")
     return (row["company"].strip().casefold(),
             " ".join(row["title"].casefold().split()))
 
@@ -243,7 +246,7 @@ def source_buckets(rows):
     return keys + [b for b in private_buckets(rows) if b not in keys]
 
 
-def load(include_verification=True, include_reviews=True, *, dashboard=False, review_sources=False):
+def load(include_verification=True, include_reviews=True, *, dashboard=False, review_sources=False, salary=True):
     """Merge history, saved reviews and, when requested, discovered postings."""
     marks = feedback.load()
     marks_by_job = {}
@@ -304,6 +307,7 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
                 if r.get('source_section'):
                     rows[url]['sources'] = {'linkedin' if r['source_section'] in LINKEDIN_KEYS
                                             else r['source_section']}
+    reviews = review_decisions.load()
     checks = HERE / "link-checks.json"
     if include_verification and checks.exists():
         for url, check in json.loads(checks.read_text()).items():
@@ -312,6 +316,10 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
                     or (datetime.date.today() - datetime.date.fromisoformat(check["date"])).days > 7):
                 continue
             if check["status"] == "closed":
+                review = reviews.get(review_decisions.identity(url), {})
+                if (review.get("access_status") == "live" and review.get("read_at")
+                        and review["read_at"][:10] >= check["date"]):
+                    continue
                 row.update(bucket="closed", closed=check["date"],
                            closure_evidence=check.get("closure_evidence"))
             elif check["status"] == "live":
@@ -349,7 +357,6 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
     # Read the independent review store instead of trusting those older
     # derived reasons. Changed content/policy needs another glance, rather
     # than silently inheriting an obsolete positive recommendation.
-    reviews = review_decisions.load()
     reviewed_rows = [(url, r, reviews.get(review_decisions.identity(url)) or {})
                      for url, r in rows.items()]
     positive = [(url, r, item) for url, r, item in reviewed_rows
@@ -359,12 +366,18 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
         cache = bodies.load()
         for url, r, item in positive:
             job = bodies.as_job(url, cache.get(url) or {})
-            same = (item.get("fingerprint") == review_decisions.fingerprint(job)
+            if not r["title"].strip() and job.get("title"):
+                r["title"] = job["title"]
+            if r["company"].strip() in ("", "?"):
+                host = urlsplit(url).hostname or ""
+                if host.endswith(".gupy.io"):
+                    r["company"] = host.split(".")[0]
+            same = (review_decisions.covers(item, job)
                     and item.get("geography_policy") == rules.GEOGRAPHY_POLICY)
             bucket = item["bucket"] if same else "check"
-            reason = item.get("reason") or f"{AGENT_NAME} review"
+            reason = item.get("reason") or f"{REVIEW_NAME}"
             if not same:
-                reason += f"; posting content or location policy changed; refresh {AGENT_NAME} review"
+                reason += f"; posting content or location policy changed; refresh {REVIEW_NAME}"
             r.update(bucket=bucket, hard=[], soft=[review_decisions.PREFIX+bucket, f"{AGENT_NAME}: "+reason])
     reported = {}
     history = {}
@@ -378,7 +391,7 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
         entry = reported.get(identity) or history.get(identity) or {}
         r["reported_note"] = entry.get("note", "")
         check = entry.get("last_check") or {}
-        r["report_check_note"] = ((check.get("date", "") + ": " + check["note"])
+        r["report_check_note"] = ((check.get("date", "") + ": " + check["note"].replace("Reviewed with Luna:", AGENT_NAME + ":"))
                                   if check.get("note") else "")
         # A row you have disputed is not clean. It waits under Reported until
         # the rule behind it is fixed, so it stops competing for attention.
@@ -388,7 +401,8 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
         m = alias if feedback.is_handled(alias) else (marks.get(url) or alias)
         r["mark"] = m.get("verdict", "")
         r["state"] = m.get("state", "")
-        r["note"] = m.get("note", "")
+        r["note"] = re.sub(r"^Luna (?:country )?review (?=\(\d{4}-)", REVIEW_NAME + " ", m.get("note", ""), flags=re.M)
+        r["soft"] = [re.sub(r"^Luna:", AGENT_NAME + ":", text) for text in r["soft"]]
         if r["state"] == "luna_filtered":
             decision = reviews.get(review_decisions.identity(url)) or {}
             r["luna_filter_label"] = luna_filter_label(r["note"], decision, r.get("closed"))
@@ -412,8 +426,7 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
     # review decision may reroute a job; waiting is not a recommendation.
     for r in rows.values():
         item = pending.get(scan_agent_state.identity(r['url']))
-        if (item and r['state'] not in ('applied', 'wont')
-                and (not r.get('closed') or (not r.get('closure_evidence') and r['state'] != 'luna_filtered'))):
+        if item and r['state'] not in ('applied', 'wont'):
             r.update(agent_pending=True, agent_pending_reason=item.get('reason', ''),
                      soft=r['soft'] + [f'{AGENT_NAME} check pending: '+item.get('reason', '')])
     # An application is to the role, not one regional/reposted URL. Retain
@@ -452,6 +465,8 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             r["soft"].append("Check application history: previously applied at this company")
     if gmail_check.STATE.exists() or getattr(config.S, "GMAIL_CHECK", False):
         gmail_check.apply(rows.values(), job_identity)
+    if not salary and not dashboard:
+        return list(rows.values())
     rates = salary_rates.load()
     for row in rows.values():
         cached = cache.get(row['url']) or {}
@@ -463,6 +478,23 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
     if not dashboard:
         return list(rows.values())
     for r in rows.values():
+        review = reviews.get(review_decisions.identity(r['url'])) or {}
+        # Preserve source badges while grouping reviewed roles by priority.
+        if (r['bucket'] in ('clean', 'check', 'level') and review.get('access_status') == 'live'
+                and review.get('bucket') in ('clean', 'check', 'level') and not r.get('agent_pending')):
+            r.pop('source_section', None)
+            if r['bucket'] == 'check' and review.get('location_eligible') == 'unclear':
+                job = cache.get(r['url']) or {}
+                loc = job.get('loc') or r.get('loc') or ''
+                away = rules.advertised_elsewhere(loc, r.get('title'), job.get('body'))
+                r['bucket'] = 'other_market' if away else 'unclear'
+                if away:
+                    r['soft'] = [f'Advertised for {loc}. No broader hiring location confirmed.']
+                elif review.get('reason', '').startswith('Exclusion lacked'):
+                    r['soft'] = [f'Listed location: {loc or "unspecified"}. Check where the employer can hire.']
+                r['note'] = '\n'.join(line for line in r['note'].splitlines()
+                                       if not line.startswith(REVIEW_NAME + ' ('))
+            continue
         if r.get('source_section') and r['bucket'] in ('clean', 'check', 'level', 'failed'):
             if not r.get('agent_pending') and review_decisions.identity(r['url']) not in reviews:
                 r.update(agent_pending=True, agent_pending_reason=SOURCE_PENDING_REASON)
@@ -470,7 +502,7 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             continue
         if r['bucket'] not in ('clean', 'check', 'level'):
             continue
-        if ONSITE.search(r['title'] + ' ' + r['loc']):
+        if not review and ONSITE.search(r['title'] + ' ' + r['loc']):
             r['bucket'] = 'onsite'
             continue
         if (HOME_REMOTE_BUCKET and not r.get('closed') and rules.remote_signal(dict(cache.get(r['url']) or {}, title=r['title'], loc=r['loc']))
@@ -667,23 +699,25 @@ for _key in LINKEDIN_KEYS:
     _FRONT.setdefault(_key, (_LINKEDIN_TITLES.get(_key, _key), ""))
 
 SECTIONS = [(key, title, note) for key, (title, note) in _FRONT.items()] + [
-    ("clean", "Clean", "nothing against them"),
-    ("check", "Worth a glance", "right role, only the arrangement is unclear"),
-    ("level", "One level down", f"a real {config.ROLE_NOUN}, below the level you want"),
+    ("clean", "Strong matches", f"remote {config.ROLE_NOUN} with confirmed hiring scope"),
+    ("check", "Worth a glance", "potential matches with open questions"),
+    ("unclear", "Location unclear", "remote hiring eligibility needs confirmation"),
+    ("level", "Backup opportunities", "lower seniority or lower priority"),
     ("notqa", f"Not a {config.ROLE_NOUN}", "the title does not match your role"),
     ("reported", "Reported", "checked daily; unresolved corrections stay here" if REPORTED_CHECK
      else "you said the bucket is wrong, waiting on a rules fix"),
-    ("failed", "Could not read", "likely closed, still listed by Google"),
+    ("failed", "Could not read", "availability unconfirmed"),
     ("handled", "Handled", "applied, or you decided against it"),
-    ("luna_filtered", f"{AGENT_NAME} filtered", f"reviewed by {AGENT_NAME}; findings saved in the review note"),
+    ("luna_filtered", f"Excluded by {AGENT_NAME}", f"reviewed by {AGENT_NAME}; findings saved in the review note"),
+    ("other_market", "Other hiring locations", "advertised outside your search area · retained for review"),
     ("country", "Wrong country", "tied to a place you cannot work from"),
     ("onsite", "On-site / hybrid", "requires office attendance; not fully remote"),
     ("blocked", "Legally impossible", "US persons, clearance, US-only"),
     ("closed", "Archived", "the board stopped listing it"),
 ]
 # Keep SECTIONS in the order they should be read, not the order they grew in.
-_ORDER = list(_FRONT) + ["clean", "check", "level", "notqa", "reported", "failed",
-                         "country", "onsite", "blocked", "handled", "luna_filtered", "closed"]
+_ORDER = ["clean", "check", "unclear", "level"] + list(_FRONT) + ["notqa", "reported", "failed",
+                         "other_market", "country", "onsite", "blocked", "handled", "luna_filtered", "closed"]
 SECTIONS = sorted(SECTIONS, key=lambda x: _ORDER.index(x[0]))
 
 # Only what you have finished with leaves the main page: a posting the board
@@ -691,7 +725,7 @@ SECTIONS = sorted(SECTIONS, key=lambda x: _ORDER.index(x[0]))
 # stays in front of you, because you tag these by hand and a row you cannot
 # see is a row you cannot correct.
 REJECTED = {"closed", "handled", "luna_filtered"}
-MAIN = [x for x in SECTIONS if x[0] not in REJECTED and x[0] != "onsite"]
+MAIN = [x for x in SECTIONS if x[0] not in REJECTED]
 ASIDE = [x for x in SECTIONS if x[0] in REJECTED]
 
 
@@ -729,13 +763,13 @@ def group_dupes(items):
 
 
 def viable_buckets(rows):
-    return source_buckets(rows) + ["clean", "check", "level"]
+    return source_buckets(rows) + ["clean", "check", "unclear", "level"]
 
 
 def viable_count(rows):
     """Count roles shown, rather than URL variants of one role."""
     return sum(len(group_dupes([r for r in rows if r["bucket"] == bucket and not is_jobgether(r)
-                               and not (r.get("source_section") and r.get("agent_pending"))]))
+                               and not r.get("agent_pending")]))
                for bucket in viable_buckets(rows))
 
 
@@ -746,7 +780,7 @@ def luna_filter_label(note, decision, closed):
               "closed": "Closed"}
     bucket = decision.get("bucket")
     reason = decision.get("reason") or ""
-    saved = re.search(r"^\w+ review \(\d{4}-\d{2}-\d{2}\) [—-] ([^:\n]+): ([^\n]*)", note, re.M)
+    saved = re.search(r"(?i)^\w+ review \(\d{4}-\d{2}-\d{2}\) [—-] ([^:\n]+): ([^\n]*)", note, re.M)
     if saved:
         name, reason = saved.groups()
         bucket = next((key for key, label in labels.items() if label == name),
@@ -813,7 +847,7 @@ def feedback_box(r):
 
 def render(rows, today, sections=None, aside=True):
     rows = [r for r in rows if not is_jobgether(r)]
-    waiting = [r for r in rows if r.get('agent_pending') and (r['bucket'] in REJECTED or r['bucket'] == 'onsite')
+    waiting = [r for r in rows if r.get('agent_pending')
                and r.get('state') not in ('applied', 'wont')]
     waiting_urls = {r['url'] for r in waiting}
     if not aside:
@@ -827,7 +861,7 @@ def render(rows, today, sections=None, aside=True):
         items = group_dupes(items)
         # Best first. Bucketing says whether you can apply; this says which to
         # read first, and a 600-day-old evergreen posting is not it.
-        items = sorted(items, key=rank.sort_key)
+        items = sorted(items, key=lambda r: (bool(r.get('agent_pending') and r.get('hard')), rank.sort_key(r)))
         out = []
         for r in items:
             fresh = r["first_seen"] == today
@@ -950,7 +984,7 @@ def render(rows, today, sections=None, aside=True):
 
     # Clean and Worth a glance open; the long lists start shut so they do not
     # bury the short ones. 1,144 wrong-country rows made the page unusable.
-    OPEN = set(source_buckets(rows)) | {"level", "clean", "check", "reported"}
+    OPEN = set(source_buckets(rows)) | {"level", "clean", "check", "unclear", "reported"}
     sections = sections or MAIN
     if aside:
         known = {key for key, _, _ in sections}
@@ -961,7 +995,7 @@ def render(rows, today, sections=None, aside=True):
     if aside:
         sections = [('awaiting', 'Awaiting review',
                      'unfinished checks · retained here until the full posting can be reviewed')] + sections
-        high = [row for row in rows if compensation.qualifies(row) and row['url'] not in waiting_urls]
+        high = [row for row in rows if compensation.qualifies(row) and row['bucket'] not in ('other_market', 'clean', 'check', 'unclear', 'level') and row['url'] not in waiting_urls]
         high_urls = {row["url"] for row in high}
         parts.append(f'<details class="highsalary" open><summary><span class="chev">›</span>'
                      f'<span class="section-name">High salary ads</span><span>Above US${compensation.THRESHOLD:,}</span> '
@@ -997,7 +1031,7 @@ def render(rows, today, sections=None, aside=True):
     n_viable = viable_count(rows)
     n_new_viable = sum(sum(r["first_seen"] == today for r in group_dupes(
         [r for r in rows if r["bucket"] == key
-         and not (r.get("source_section") and r.get("agent_pending"))])) for key in viable_buckets(rows))
+         and not r.get("agent_pending")])) for key in viable_buckets(rows))
     shown = [r for r in rows if r["bucket"] in {k for k, _, _ in sections}]
     date_label = datetime.date.fromisoformat(today).strftime("%d %b %Y").upper()
     n_aside = len([r for r in rows if r["bucket"] in REJECTED and r['url'] not in waiting_urls])

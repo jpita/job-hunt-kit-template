@@ -454,3 +454,27 @@ def salary(structured="", body=""):
         out = f"{m.group(1)}{m.group(2)}"
     out = re.sub(r"\s+", " ", out).strip()
     return "" if _JUNK_PAY.match(out) else out[:60]
+
+
+def advertised_elsewhere(loc, title, body):
+    """A named foreign market is a weak lead, not a proven legal exclusion."""
+    loc = (loc or '').strip()
+    loc = re.sub(r'\s*\(Any Location\)', '', loc, flags=re.I)
+    if not loc or location_allowed(loc, remote=True) or BARE_REMOTE.match(loc):
+        return False
+    if not (COUNTRY_RX.search(loc) or PLACE_RX.search(loc) or CODE_RX.search(loc)
+            or re.search(r'\b(?:Mumbai|Bangalore|Bengaluru|Pune|New York|Toronto|United States|Noida|Gurugram|Indore|Bucharest|Costa Rica|Yerevan)\b', loc, re.I)):
+        return False
+    text = (title or '') + ' ' + (body or '')
+    text = re.split(r'(?im)^\s*(?:other jobs at|more jobs at|similar jobs|applicant privacy notice)\b', text)[0]
+    text = re.sub(r'\b(?:colleagues in|offices in|employees across) [^.!?\n]{1,110}[.!?]', ' ', text, flags=re.I)
+    text = re.sub(r'\b(?:EEA(?:/UK)? (?:applicant )?privacy notice|European Economic Area .EEA.|Português .Brasil.|partner of Spain)', ' ', text, flags=re.I)
+    home = '|'.join(p for p in (
+        getattr(config.S, 'HOME_PLACES', ''),
+        getattr(config.S, 'NEW_SCOPE_PLACES', ''),
+        getattr(config.S, 'REMOTE_REGIONS', '')) if p)
+    if broader_hiring_evidence(text) or re.search(
+            r'\b(?:work(?:ing)? (?:remotely )?from anywhere|hire (?:globally|worldwide)|worldwide remote|remote worldwide)\b',
+            text, re.I) or (home and re.search(r'\b(?:' + home + r')\b', text, re.I)):
+        return False
+    return True

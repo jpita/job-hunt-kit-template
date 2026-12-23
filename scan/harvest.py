@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Collect posting URLs from Google and any listing pages you add, through the Chrome bridge.
+"""Collect posting URLs from Google in the connected Chrome profile and from configured listings.
 
 Each query in GOOGLE_QUERIES (me/search.py) runs once per host below.
 One result page per query, never pagination: repeated pagination got the
-Chrome session blocked. The bridge paces every page
+Chrome session blocked. The signed-in Chrome session paces every page
 load. Each Google page is saved as a numbered checkpoint, so a rerun on the same
 day resumes at the first missing page. The dated harvest file is written only
 when every Google page is saved.
 
 Exit 0: harvest saved. Exit 3: Google blocked. Exit 1: incomplete.
 """
+from contextlib import ExitStack
 from datetime import datetime
 from html import unescape
 from html.parser import HTMLParser
@@ -22,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 import chrome_bridge
 import config
+import page_read
 from posting_url import posting_url
 import runlog
 import storage
@@ -92,13 +94,37 @@ class Links(HTMLParser):
 
 
 def links(page):
+    found = page.get('links')
+    if page.get('truncated') and (page.get('links_total') or 0) > len(found or []):
+        print(f"page cut by the Chrome result limit: {len(found or [])} of {page['links_total']} links kept: "
+              f"{page.get('resolved_url') or page.get('url') or ''}", flush=True)
+    if found:
+        base = page.get('resolved_url') or page.get('url') or ''
+        out = []
+        for item in found:
+            if isinstance(item, dict):
+                href, text = item.get('href') or '', item.get('text') or ''
+            elif isinstance(item, (list, tuple)) and item:
+                href, text = item[0], item[1] if len(item) > 1 else ''
+            else:
+                continue
+            out.append((urljoin(base, href), ' '.join(str(text).split())))
+        return out
     parser = Links(page.get('resolved_url') or page['url'])
     parser.feed(page.get('html') or '')
     return parser.links
 
 
 def read(url):
-    page = chrome_bridge.read(url)
+    try:
+        parts = urlsplit(url)
+        if parts.hostname == 'www.google.com' and parts.path == '/search':
+            with chrome_bridge.connected():
+                page = chrome_bridge.read(url)
+        else:
+            page = page_read.read(url)
+    except (chrome_bridge.Unavailable, page_read.Unavailable) as error:
+        raise ValueError(str(error)) from error
     if page.get('blocked'):
         raise Blocked(page.get('error') or 'blocked')
     if page.get('error'):
@@ -110,7 +136,7 @@ def google_jobs(page):
     if '/sorry/' in page.get('resolved_url', '') or re.search(
             r'our systems have detected unusual traffic', page.get('body', ''), re.I):
         raise Blocked('google served /sorry/')
-    targets = []
+    targets = list(page.get('google_links', ()))
     for href, _ in links(page):
         parts = urlsplit(href)
         if parts.path == '/url':
@@ -134,7 +160,7 @@ def apply_url(page, own_host):
         if urlsplit(href).hostname and own_host not in urlsplit(href).hostname:
             return href
     for href in candidates:
-        resolved = chrome_bridge.read(href).get('resolved_url', '')
+        resolved = read(href).get('resolved_url', '')
         if resolved and own_host not in (urlsplit(resolved).hostname or ''):
             return resolved
     return ''
@@ -182,25 +208,31 @@ def main():
     today = datetime.fromtimestamp(int(folder.name), ZONE).date().isoformat()
     jobs = []
     number = 0
+    blocked = False
     try:
-        for number, url in enumerate(urls, 1):
-            checkpoint = folder / f'{number}.json'
-            if not checkpoint.exists():
-                storage.write_json(checkpoint, google_jobs(read(url)))
-            jobs += json.loads(checkpoint.read_text())
-            print(f'google {number}/{len(urls)}: {len(jobs)} links so far', flush=True)
+        with ExitStack() as connection:
+            for number, url in enumerate(urls, 1):
+                checkpoint = folder / f'{number}.json'
+                if not checkpoint.exists():
+                    if not chrome_bridge.enabled():
+                        connection.enter_context(chrome_bridge.connected())
+                    storage.write_json(checkpoint, google_jobs(read(url)))
+                jobs += json.loads(checkpoint.read_text())
+                print(f'google {number}/{len(urls)}: {len(jobs)} links so far', flush=True)
     except Blocked as error:
         print(f'google blocked at query {number}: {error}', flush=True)
         runlog.record('google', False, why='google served /sorry/, unusual traffic')
-        return 3
-    except (ValueError, chrome_bridge.Unavailable) as error:
+        blocked = True
+    except (ValueError, OSError, chrome_bridge.Unavailable, page_read.Unavailable) as error:
         print(f'google incomplete at query {number}: {error}', flush=True)
         return 1
     for listing, host, pattern, name in LISTINGS:
         try:
             jobs += cards(listing, host, pattern, folder, name)
-        except (ValueError, Blocked, chrome_bridge.Unavailable) as error:
+        except (ValueError, Blocked, page_read.Unavailable) as error:
             print(f'{name} unavailable: {error}', flush=True)
+    if blocked:
+        return 3
     unique = list(dict.fromkeys(posting_url(u) for u in jobs))
     storage.write_json(config.STATE / f'harvest-{today}.json', {'jobs': unique})
     print(f'harvest-{today}.json: {len(unique)} unique URLs', flush=True)

@@ -15,7 +15,8 @@ STATE="${JOBKIT_ME:-$REPO/me}/scan"
 PYTHON="$(command -v python3 || true)"
 PROVIDER=$("$PYTHON" "$SCAN_DIR/scan_agent.py" provider) || exit 1
 AGENT=$(command -v "$PROVIDER") || { echo "Install $PROVIDER before scheduling the scan."; exit 1; }
-CLAUDE=$(command -v claude) || { echo "Install the claude CLI: the scan reads pages with Claude in Chrome."; exit 1; }
+CLAUDE=$(command -v claude) || { echo "Install claude: page reads use Claude in Chrome."; exit 1; }
+NODE=$(command -v node || true)
 HOUR="${HOUR:-8}"
 MINUTE="${MINUTE:-12}"
 WATCH_HOUR="${WATCH_HOUR:-$(( (HOUR + 4) % 24 ))}"
@@ -26,7 +27,7 @@ DEST="$HOME/Library/LaunchAgents"
 [ -f "$REPO/me/search.py" ] || [ -n "${JOBKIT_ME:-}" ] || { echo "me/search.py missing. Run: cp -R templates/me me"; exit 1; }
 
 mkdir -p "$DEST" "$STATE"
-PATHS="$(dirname "$PYTHON"):$(dirname "$AGENT"):$(dirname "$CLAUDE"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+PATHS="$(dirname "$PYTHON"):$(dirname "$AGENT"):$(dirname "$CLAUDE")${NODE:+:$(dirname "$NODE")}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 KINDS="job-scan job-scan-watchdog job-scan-server"
 if "$PYTHON" -c "import sys; sys.path.insert(0, '$SCAN_DIR'); import config; sys.exit(0 if getattr(config.S, 'SHARE_EMAIL', False) else 1)"; then

@@ -87,12 +87,12 @@ Write the interview into, in this order:
 ## 5. Daily scan
 
 - `me/search.py` is now set for their role and where they can work.
-- Ask before the first run. Then run `me/.venv/bin/python scan/scan.py --slice` and
-  `me/.venv/bin/python scan/report.py`, and open `me/scan/report.html`.
+- Ask before the first run. Then run `python3 scan/scan.py --slice` and
+  `python3 scan/report.py`, and open `me/scan/report.html`.
+- `me/.venv` is only for the CV builder. Setup creates it. The scanner uses `python3`.
 - Ask before installing the daily schedule: `scan/install-launchd.sh --load`.
-- Install Claude in Chrome in the user's Chrome profile. The scan loads every page through it, whichever provider reviews postings.
-- Ask Claude to list the connected browsers. If more than one is listed, set `CHROME_DEVICE` in `me/search.py` to the right device id.
-- Set `CHROME_PROFILE_EMAIL` to the Google account that Chrome profile is signed in to.
+- Public job pages are read from the board API or the signed-in Chrome profile. Claude in Chrome is required for those pages.
+- LinkedIn jobs and the feed use the same signed-in Chrome profile.
 
 ## 6. Done
 

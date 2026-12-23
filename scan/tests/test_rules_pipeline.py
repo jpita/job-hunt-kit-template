@@ -15,6 +15,19 @@ discover, judge, rejudge, rules = scan_fixture.load(
 
 
 class ClassificationTests(unittest.TestCase):
+    def test_advertised_market_and_broader_hiring_are_distinct(self):
+        for location, body, outside in [
+            ("Bengaluru, India", "Office attendance encouraged.", True),
+            ("US - United States", "Remote in the United States. EEA/UK Privacy Notice.", True),
+            ("Toronto, Canada", "Join colleagues in North America, EMEA and APAC.", True),
+            ("Mexico / Argentina / Brazil", "Remote within locations.", False),
+            ("London", "Remote applicants in Portugal are welcome.", False),
+            ("Remote", "Hiring countries to be confirmed.", False),
+            ("Japan", "Work from anywhere.", False),
+        ]:
+            with self.subTest(location=location):
+                self.assertEqual(rules.advertised_elsewhere(location, "Senior QA", body), outside)
+
     def test_non_software_quality_and_unrelated_roles_share_one_bucket(self):
         for reason in (rules.NOT_QA_REASON, rules.WRONG_ROLE_REASON,
                        rules.PHYSICAL_QUALITY_REASON):
