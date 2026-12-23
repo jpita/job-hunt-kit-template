@@ -295,7 +295,7 @@ class GoogleProcessingTests(unittest.TestCase):
     def test_carried_rows_do_not_inflate_current_read_count(self):
         url = "https://jobs.lever.co/example/00000000-0000-0000-0000-000000000000"
         carried = "https://jobs.lever.co/example/11111111-1111-1111-1111-111111111111"
-        job = {"title": "Role", "loc": "Exampleland", "body": "",
+        job = {"title": "Role", "loc": "Exampleland", "body": "Build tools.",
                "country": "", "remote": True, "pay": "", "posted": ""}
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
