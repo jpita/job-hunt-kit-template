@@ -41,6 +41,7 @@ import google_scan
 import harvest
 import linkedin_scan
 import review_decisions
+import scan
 import scan_agent_state
 
 
@@ -329,6 +330,38 @@ class LinkedInFeedTests(unittest.TestCase):
         self.assertEqual([item["url"] for item in kept], [post["url"]])
         self.assertEqual(kept[0]["evidence"], intro[:300])
         self.assertNotIn("text", kept[0])
+
+
+class BoardRotationTests(unittest.TestCase):
+    def test_a_board_not_read_for_over_a_week_is_due_again(self):
+        today = datetime.date(2026, 12, 23)
+        entries = [f"lever:board{n}" for n in range(30)]
+        due = scan.todays_slice(entries, 0)
+        late, later, recent = [e for e in entries if e not in due][:3]
+        read = {late: "2026-12-01", later: "2026-12-10", recent: "2026-12-16"}
+        picked = scan.todays_slice(entries, 0, read=read, today=today)
+        self.assertEqual(picked, due + [late, later])
+
+    def test_no_board_starts_after_the_time_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            companies = root / "companies.txt"
+            companies.write_text("lever:example\n")
+            board = mock.Mock(return_value=[])
+            with mock.patch.object(scan, "COMPANIES", companies), \
+                 mock.patch.object(scan, "SEEN", root / "board-seen.json"), \
+                 mock.patch.object(scan, "BOARD_LOG", root / "boards-read.json"), \
+                 mock.patch.object(scan, "SLICE_SECONDS", -1), \
+                 mock.patch.dict(scan.SOURCES, {"lever": board}), \
+                 mock.patch.object(scan.salary_rates, "refresh"), \
+                 mock.patch.object(scan.salary_boards, "save"), \
+                 mock.patch.object(scan.bodies, "load", return_value={}), \
+                 mock.patch.object(scan.bodies, "save"), \
+                 mock.patch.object(scan.runlog, "record"), \
+                 mock.patch.object(scan.sys, "argv", ["scan.py", "--slice"]), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                scan.main()
+        board.assert_not_called()
 
 
 if __name__ == "__main__":

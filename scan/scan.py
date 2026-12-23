@@ -31,6 +31,8 @@ DELAY = float(os.environ.get("SCAN_DELAY", "0.3"))
 # name, not its position, so editing companies.txt does not reshuffle
 # everything and leave a board unscanned for a fortnight.
 ROTATE_DAYS = 7
+# Under the 2700 second step limit in daily-agent.sh, with room to close and save.
+SLICE_SECONDS = 2100
 
 import bodies
 import judge as judging
@@ -106,8 +108,8 @@ def lever(slug):
 SOURCES = {"ashby": ashby, "greenhouse": greenhouse, "lever": lever}
 
 
-def todays_slice(entries, day, parts=ROTATE_DAYS, never=()):
-    """The boards due today, plus any board never read before.
+def todays_slice(entries, day, parts=ROTATE_DAYS, never=(), read=None, today=None):
+    """The boards due today, plus any board never read before or not read for over a week.
 
     A board discover.py adds would otherwise wait up to a week for its slot.
     A new board can hold the one job you want, so read it the same day.
@@ -115,7 +117,12 @@ def todays_slice(entries, day, parts=ROTATE_DAYS, never=()):
     due = [e for e in entries
            if zlib.crc32(e.encode()) % parts == day % parts]
     fresh = [e for e in entries if e in never and e not in due]
-    return due + fresh
+    late = []
+    if read and today:
+        cutoff = str(today - datetime.timedelta(days=parts))
+        late = sorted((e for e in entries if e not in due and e not in fresh
+                       and read.get(e, cutoff) < cutoff), key=read.get)
+    return due + fresh + late
 
 
 def boards_read():
@@ -214,7 +221,8 @@ def main():
     if args.slice:
         day = args.day if args.day is not None else datetime.date.today().toordinal()
         never = {e for e in entries if e not in asked}
-        entries = todays_slice(entries, day, never=never)
+        entries = todays_slice(entries, day, never=never,
+                               read=asked, today=datetime.date.today())
         extra = f", plus {len(never)} never read" if never else ""
         print(f"  rotation day {day % ROTATE_DAYS}: {len(entries)} of "
               f"{full} boards{extra}", file=sys.stderr)
@@ -228,6 +236,10 @@ def main():
                   file=sys.stderr)
             failed.append(line)
             continue
+        if args.slice and time.time() - started >= SLICE_SECONDS:
+            print(f"  time budget reached: {len(entries) - n + 1} boards left",
+                  file=sys.stderr)
+            break
         if n % 50 == 0:
             save()
         try:
