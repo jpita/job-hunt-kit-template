@@ -29,7 +29,6 @@ from unittest import mock
 import scan_agent as agent
 import scan_agent_state as state
 import bodies
-import gmail_check
 import judge
 import marks
 import notify
@@ -57,7 +56,6 @@ class DailyConfirmationTests(unittest.TestCase):
             (rule_reports, 'F', self.root / 'reports.json'),
             (state, 'F', self.root / 'pending.json'), (runlog, 'F', self.root / 'runs.json'),
             (runlog, 'LOCK', self.root / '.runs.lock'),
-            (gmail_check, 'STATE', self.root / 'gmail.json'),
             (getattr(report, 'linkedin_scan', None), 'CACHE', self.root / 'linkedin.json'),
         ):
             if obj is None or not hasattr(obj, name):
@@ -82,9 +80,6 @@ class DailyConfirmationTests(unittest.TestCase):
         board[url] = dict(company='example', title=title, loc=loc, blocked=hard or [],
                           check=[], date='2026-10-08', closed=closed)
         self.board.write_text(json.dumps(board))
-        checks = gmail_check.load()
-        checks[url] = dict(match='none', checked_at=runlog.now())
-        gmail_check.STATE.write_text(json.dumps({'checks': checks}))
         if cache:
             values = bodies.load()
             bodies.put(values, url, job)

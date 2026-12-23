@@ -166,21 +166,6 @@ def linkedin_feed():
     return f'connected Chrome profile read {len(result["items"])} feed posts'
 
 
-def gmail():
-    import config
-    import gmail_check
-
-    enabled('GMAIL_CHECK')
-    source = Path(os.environ['JOBKIT_CHECK_SOURCE'])
-    if (source / 'scan/work/desktop-gmail-handoff/active').exists():
-        raise Skipped('Gmail uses the desktop handoff; this check does not create a live request')
-    probe = {key: SAMPLE[key] for key in ('url', 'title', 'company')}
-    result, = gmail_check.check_batch([probe], config.STATE / 'gmail-probe')
-    if result['match'] != 'none':
-        raise ValueError('Gmail did not complete the read-only search for the synthetic posting ID')
-    return 'production Gmail reader completed a read-only search for a synthetic posting'
-
-
 def reported():
     import reported_check
 
@@ -215,8 +200,6 @@ def seed_local_report():
 
     today = datetime.now(ZoneInfo(config.TIMEZONE or 'UTC')).date().isoformat()
     storage.write_json(config.STATE / 'board-seen.json', {SAMPLE['url']: dict(SAMPLE, date=today)})
-    storage.write_json(config.STATE / 'gmail-applications.json', {'checks': {
-        SAMPLE['url']: {'match': 'none', 'checked_at': today}}})
     cache = {}
     bodies.put(cache, SAMPLE['url'], SAMPLE)
     bodies.save(cache)
@@ -310,7 +293,7 @@ CHECKS = {
     'setup': (15, setup), 'gupy': (20, gupy), 'discovery': (25, discovery), 'boards': (85, boards),
     'linkedin': (150, linkedin), 'linkedin-feed': (150, linkedin_feed), 'google': (150, google),
     'google-posting': (60, google_posting), 'verify': (75, verify_posting),
-    'gmail': (120, gmail), 'reported': (60, reported), 'review': (120, review),
+    'reported': (60, reported), 'review': (120, review),
     'report': (20, report_build), 'notify': (15, notification), 'runlog': (15, run_history),
     'share-email': (15, share_email), 'cleanup': (15, cleanup), 'report-server': (10, report_server),
     'tabs': (30, tabs),

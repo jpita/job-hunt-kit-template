@@ -17,7 +17,6 @@ from zoneinfo import ZoneInfo
 
 import bodies
 import compensation
-import gmail_check
 import salary_boards
 import salary_rates
 import config
@@ -114,7 +113,7 @@ def health(today):
     rank = {"ok": 0, "warn": 1, "bad": 2}
 
     sources = [("boards", "Direct board scan"), ("google", "Google scan")]
-    for kind, label in (("agent_check", "Agent review"), ("verification", "Job link verification"), ("gmail", "Gmail application check")):
+    for kind, label in (("agent_check", "Agent review"), ("verification", "Job link verification")):
         if runlog.last(kind, ok_only=False):
             sources.append((kind, label))
     for kind, label in sources:
@@ -463,8 +462,6 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             if r["bucket"] == "clean":
                 r["bucket"] = "check"
             r["soft"].append("Check application history: previously applied at this company")
-    if gmail_check.STATE.exists() or getattr(config.S, "GMAIL_CHECK", False):
-        gmail_check.apply(rows.values(), job_identity)
     if not salary and not dashboard:
         return list(rows.values())
     rates = salary_rates.load()
@@ -892,12 +889,6 @@ def render(rows, today, sections=None, aside=True):
             if r.get('agent_pending'):
                 note += (f'<span class="note said">Review pending: '
                          f'{html.escape(r.get("agent_pending_reason") or "full posting needs review")}.</span>')
-            if r.get('gmail_evidence') and r['state'] == 'applied':
-                evidence = r['gmail_evidence']
-                note += (f'<span class="note said">Applied: '
-                         f'<a href="https://mail.google.com/mail/u/0/#all/{html.escape(evidence["email_id"], quote=True)}" '
-                         f'target="_blank" rel="noopener">Gmail confirmation</a> '
-                         f'({html.escape(evidence["email_date"])}).</span>')
             if r.get("application_warning"):
                 previous = r["application_warning"]
                 note += (f'<span class="note said">Check before applying: '

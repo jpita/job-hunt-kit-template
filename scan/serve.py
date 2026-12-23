@@ -36,11 +36,11 @@ SALARY = HERE / "salary-boards.html"
 WATCH = [HERE / n for n in (
     "work/linkedin/results.json", "board-seen.json", "google-seen.json", "feedback.json",
     "rule-reports.json", "runs.json", "agent-check-pending.json",
-    "gmail-applications.json", "link-checks.json", "posting-reviews.json",
+    "link-checks.json", "posting-reviews.json",
     "salary-boards.json", "salary-rates.json")] + [
     CODE / n for n in (
         "report.py", "rules.py", "judge.py", "rank.py", "marks.py",
-        "scan_agent_state.py", "gmail_check.py", "salary_boards.py",
+        "scan_agent_state.py", "salary_boards.py",
         "compensation.py", "salary_rates.py")] + [config.FILE]
 SERVE_HOST = getattr(config.S, "SERVE_HOST", "127.0.0.1")
 ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]",

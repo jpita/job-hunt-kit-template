@@ -98,7 +98,7 @@ def main():
     groups = report.group_dupes([
         r for r in rows if r["bucket"] in WORTH and not report.is_jobgether(r) and not r.get("state")
         and r.get("mark") != "bad" and not r.get("agent_pending")
-        and not r.get("application_warning") and not r.get("gmail_pending")])
+        and not r.get("application_warning")])
     fresh = [r for r in groups if not any(
         x["url"] in seen for x in [r] + r["dupes"])]
 

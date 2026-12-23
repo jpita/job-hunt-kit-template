@@ -28,8 +28,7 @@ def candidates(day):
     cache = bodies.load()
     rows = [r for r in report.load()
             if r['bucket'] == 'clean'
-            and not any(r.get(k) for k in ('closed', 'link_broken', 'agent_pending',
-                                          'gmail_pending', 'application_warning'))
+            and not any(r.get(k) for k in ('closed', 'link_broken', 'agent_pending', 'application_warning'))
             and r.get('mark') != 'bad'
             and rules.remote_signal(bodies.as_job(r['url'], cache.get(r['url']) or {}))]
     return sorted([r for r in report.group_dupes(rows) if r.get('first_seen') == day],

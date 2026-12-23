@@ -65,9 +65,6 @@ class OneShotTests(unittest.TestCase):
             (review_decisions,'F',self.root/'reviews.json'), (rule_reports,'F',self.root/'reports.json')):
             patch = mock.patch.object(obj,attr,value); patch.start(); self.addCleanup(patch.stop)
         patch = mock.patch.object(report,'main'); patch.start(); self.addCleanup(patch.stop)
-        patch = mock.patch.object(report.gmail_check, 'load', return_value={
-            self.url: {'match': 'none', 'checked_at': report.runlog.now()}})
-        patch.start(); self.addCleanup(patch.stop)
         patch = mock.patch.object(report.scan_agent_state, 'load', return_value={})
         patch.start(); self.addCleanup(patch.stop)
 

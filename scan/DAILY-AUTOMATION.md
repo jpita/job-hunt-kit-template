@@ -9,7 +9,7 @@ All state and output is in `me/scan/`.
 2. `discover.py` and `scan.py --slice`. No browser.
 3. `linkedin_scan.py` if `LINKEDIN_SCAN` is on. It uses the signed-in Chrome profile.
 4. `harvest.py`: each query in `GOOGLE_QUERIES` × Lever, Greenhouse and Ashby, in the signed-in Chrome profile. One result page per query, never pagination. Listing cards in `LISTING_CARDS` run after Google.
-5. `google_scan.py`, `verify.py`, `gmail_check.py` (if `GMAIL_CHECK`), `reported_check.py` (if `REPORTED_CHECK`), then the posting review. Board APIs stay HTTP. Posting pages use the signed-in Chrome profile.
+5. `google_scan.py`, `verify.py`, `reported_check.py` (if `REPORTED_CHECK`), then the posting review. Board APIs stay HTTP. Posting pages use the signed-in Chrome profile.
    - With the job-classify skill at `CLASSIFY_SKILL`: `scan_agent.py --since`.
    - Without it: `scan_agent.py review`.
 6. `report.py`, `notify.py`, the daily record, then `cleanup_work.py`.

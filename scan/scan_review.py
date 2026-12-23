@@ -311,8 +311,7 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
             raise ValueError(f'Saved {NAME} decision could not be verified')
     protected = (actual.get('state') in ('applied', 'wont')
                  or (bucket == 'clean' and actual['bucket'] == 'check'
-                     and (actual.get('gmail_pending') or actual.get('application_warning')
-                          or actual.get('gmail_evidence'))))
+                     and actual.get('application_warning')))
     if actual['bucket'] != expected and not protected:
         raise ValueError('Routing verification failed: '+actual['bucket'])
     return dict(status='routed', changed=True, destination=f'Done with → {NAME} filtered' if bucket in ARCHIVE else LABELS[bucket])

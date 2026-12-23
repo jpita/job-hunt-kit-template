@@ -145,10 +145,6 @@ if ! step 3600 verify.py --budget 3000 --bucket clean --bucket check --bucket le
   runlog verification --failed >>"$STATE/verify.err.log" 2>&1
 fi
 
-if on GMAIL_CHECK; then
-  step 900 gmail_check.py >>"$STATE/gmail-check.log" 2>&1 || fail
-fi
-
 if on REPORTED_CHECK; then
   if ! step 2700 reported_check.py >>"$STATE/reported-check.log" 2>>"$STATE/reported-check.err.log"; then
     fail
