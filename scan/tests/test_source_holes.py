@@ -128,5 +128,42 @@ class FailedReadTests(unittest.TestCase):
         self.assertEqual(rows[closed]["closed"], "")
 
 
+class FallbackTests(unittest.TestCase):
+    def test_closed_rows_are_not_read_again(self):
+        history = [saved(lever(1)), saved(lever(2), bucket="closed", closed="2026-09-25")]
+        read = []
+        scan_google(history, None,
+                    lambda request: read.append(request[0]) or ("live", dict(JOB)))
+        self.assertEqual(read, [lever(1)])
+
+    def test_progress_is_saved_before_a_kill(self):
+        history = [saved(lever(n)) for n in (1, 2, 3)]
+        written = []
+
+        def read_link(request):
+            if request[0] == lever(3):
+                raise KeyboardInterrupt
+            return "live", dict(JOB)
+
+        with mock.patch.object(google_scan, "SAVE_EVERY", 2), \
+             mock.patch.object(google_scan.storage, "write_json",
+                               side_effect=lambda path, value, **_: written.append((path.name, value))):
+            with self.assertRaises(KeyboardInterrupt):
+                scan_google(history, None, read_link)
+        rows = {r["url"]: r for r in [v for n, v in written if n == "google-seen.json"][-1]}
+        self.assertEqual(rows[lever(1)]["title"], "Role")
+        self.assertEqual(rows[lever(3)]["title"], "Saved role")
+
+    def test_the_time_budget_stops_reading_and_counts_what_is_left(self):
+        history = [saved(lever(n)) for n in (1, 2, 3)]
+        ticks = iter([0, 0, 5000, 5000])
+        with mock.patch.object(google_scan.time, "monotonic", side_effect=lambda: next(ticks)):
+            _code, rows, record, _pending = scan_google(
+                history, None, lambda request: ("live", dict(JOB)))
+        self.assertEqual(record.call_args.kwargs["left"], 2)
+        self.assertEqual(rows[lever(1)]["title"], "Role")
+        self.assertEqual(rows[lever(3)], history[2])
+
+
 if __name__ == "__main__":
     unittest.main()
