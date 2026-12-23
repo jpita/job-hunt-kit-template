@@ -484,6 +484,11 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 and (row.get('source_section') or (baseline.get('mode') != 'replay_today'
                      and not row.get('state') and False in current[key]['closed']))):
             changed.add(key)
+        for url in row.get('variants', ()):
+            other = scan_agent_state.identity(url)
+            if other not in rows and other in pending:
+                pending[key] = {**pending.pop(other), **pending.get(key, {})}
+                changed.add(key)
     for url, item in decisions.items():
         key = scan_agent_state.identity(url)
         old_version = item.get('luna_review_version', '')
@@ -587,8 +592,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 continue
             job = source['job']
             # Recheck manual decisions and source freshness after the model returns.
-            latest_rows = [r for r in report.load(review_sources=True, salary=False) if scan_agent_state.identity(r['url']) == key]
-            latest_row = next((r for r in latest_rows if r['url'] == url), None)
+            latest_row = next((r for r in report.load(review_sources=True, salary=False)
+                               if url == r['url'] or url in r.get('variants', ())), None)
             if latest_row is None:
                 raise ValueError('Source row disappeared during review; retained for recovery.')
             if latest_row.get('state') in ('applied', 'wont'):

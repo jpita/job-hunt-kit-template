@@ -185,6 +185,21 @@ class ReviewQueueTests(unittest.TestCase):
             code, asked, record = self.since(['ok', 'ok'], '--budget', '15')
         self.assertEqual((code, len(asked), record['pending']), (0, 1, 1))
 
+    def test_a_job_with_two_spellings_of_its_link_is_reviewed_once(self):
+        self.add()
+        self.add(self.url + '?utm_source=feed')
+        result, call = self.run_check()
+        self.assertEqual((call.call_count, result['reviewed'], result['pending']), (1, 1, 0))
+
+    def test_a_pending_job_folded_into_another_spelling_is_not_stuck(self):
+        self.add()
+        other = self.url + '?utm_source=feed'
+        self.add(other)
+        state.save({other: dict(url=other, status='failed')})
+        result, call = self.run_check()
+        self.assertEqual((call.call_count, result['pending']), (1, 0))
+        self.assertEqual(state.load(), {})
+
     def test_reports_are_rewritten_under_their_lock(self):
         self.add()
         rule_reports.add(self.url, 'country')
