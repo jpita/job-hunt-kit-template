@@ -178,8 +178,8 @@ class FallbackTests(unittest.TestCase):
         self.assertIn("blocked", record.call_args.kwargs["why"])
 
 
-def run_harvest(found):
-    """Run harvest.main over three searches. found(n) gives the links of search n."""
+def run_harvest(found, searches=3):
+    """Run harvest.main over the searches. found(n) gives the links of search n."""
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory)
         folder = root / "1700000000"
@@ -190,7 +190,7 @@ def run_harvest(found):
             read.append(number)
             return found(number)
 
-        with mock.patch.object(harvest, "queries", return_value=[1, 2, 3]), \
+        with mock.patch.object(harvest, "queries", return_value=list(range(1, searches + 1))), \
              mock.patch.object(harvest, "folder_for_today", return_value=folder), \
              mock.patch.object(harvest.config, "STATE", root), \
              mock.patch.object(harvest, "LISTINGS", []), \
@@ -218,6 +218,21 @@ class HarvestFailureTests(unittest.TestCase):
         self.assertEqual(checkpoints, ["1.json", "3.json"])
         self.assertFalse(record.call_args.args[1])
         self.assertIn("2", record.call_args.kwargs["why"])
+
+    def test_three_failed_searches_in_a_row_stop_the_reading(self):
+        read = []
+
+        def found(number):
+            read.append(number)
+            if number in (2, 3, 4):
+                raise ValueError("no page")
+            return [lever(number)]
+
+        code, files, _checkpoints, record = run_harvest(found, searches=6)
+        self.assertEqual(code, 4)
+        self.assertEqual(read, [1, 2, 3, 4])
+        self.assertEqual(files, [{"jobs": [lever(1)], "failed_searches": [2, 3, 4]}])
+        self.assertIn("not read", record.call_args.kwargs["why"])
 
     def test_a_block_still_saves_the_links_found_before_it(self):
         def found(number):

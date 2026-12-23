@@ -209,6 +209,7 @@ def main():
     today = datetime.fromtimestamp(int(folder.name), ZONE).date().isoformat()
     jobs = []
     blocked = False
+    down = False
     failed = []
     with ExitStack() as connection:
         for number, url in enumerate(urls, 1):
@@ -216,7 +217,7 @@ def main():
             try:
                 found = json.loads(checkpoint.read_text()) if checkpoint.exists() else []
                 if not found:
-                    if blocked:
+                    if blocked or down:
                         continue
                     if not chrome_bridge.enabled():
                         connection.enter_context(chrome_bridge.connected())
@@ -232,6 +233,7 @@ def main():
             except (ValueError, OSError, chrome_bridge.Unavailable, page_read.Unavailable) as error:
                 print(f'google incomplete at query {number}: {error}', flush=True)
                 failed.append(number)
+                down = failed[-3:] == [number - 2, number - 1, number]
                 continue
             print(f'google {number}/{len(urls)}: {len(jobs)} links so far', flush=True)
     for listing, host, pattern, name in LISTINGS:
@@ -241,6 +243,8 @@ def main():
             print(f'{name} unavailable: {error}', flush=True)
     unique = list(dict.fromkeys(posting_url(u) for u in jobs))
     why = f'Google search incomplete: searches {", ".join(map(str, failed))} failed' if failed else ''
+    if down:
+        why += ', the later searches were not read'
     if failed and not blocked and not unique:
         runlog.record('google', False, why=why)
         return 1
