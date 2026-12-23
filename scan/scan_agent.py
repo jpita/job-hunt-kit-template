@@ -57,7 +57,8 @@ Give a brief reason and one exact quotation from the posting text.
 SKILL = Path(getattr(config.S, "CLASSIFY_SKILL", "") or "~/.agents/skills/job-classify").expanduser()
 LAUNCHER = SKILL / 'scripts/classify.py'
 LOCK = config.STATE / '.agent-check.lock'
-REVIEW_TIMEOUT_SECONDS = 120
+# One request holds a page read (chrome_bridge.TIMEOUT), two metadata reads and two classify attempts.
+REVIEW_TIMEOUT_SECONDS = 330
 # Signatures from before the sonnet entry was added to classify.py. Reviews
 # saved under them stay valid; without this every saved review is redone.
 LEGACY_SIGNATURES = set(getattr(config.S, 'LEGACY_REVIEW_SIGNATURES', ()))
@@ -274,7 +275,7 @@ def classify(source, audit, shared):
         attempt_dir.mkdir(parents=True, exist_ok=True)
         try:
             retry_source = {**source, 'previous_validation_error': errors[-1]} if errors else source
-            return classify_attempt(retry_source, attempt_dir, shared, timeout=120 + 60 * attempt)
+            return classify_attempt(retry_source, attempt_dir, shared, timeout=45 + 15 * attempt)
         except ClassifierLimit as error:
             storage.write_text(attempt_dir / 'error.txt', str(error))
             if switch_provider():
@@ -295,7 +296,7 @@ def classify_attempt(source, audit, shared, timeout):
     storage.write_json(prepared, source, indent=2)
     command = [sys.executable, str(LAUNCHER), '--agent', agent, '--effort', effort,
                '--prepared-file', str(prepared), '--audit-dir', str(audit), '--timeout', str(timeout)]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout + 20)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout + 10)
     storage.write_text(audit / 'launcher.stdout', result.stdout)
     storage.write_text(audit / 'launcher.stderr', result.stderr)
     value = json.loads(result.stdout)
@@ -658,7 +659,7 @@ def invoke(choice, prompt, *, usage=None):
             if usage is not None:
                 command += ["--output-format", "json"]
         result = subprocess.run(command, input=prompt, cwd=scratch, text=True,
-                                stdout=subprocess.PIPE, timeout=240, check=True)
+                                stdout=subprocess.PIPE, timeout=200, check=True)
         if provider == "codex":
             if usage is not None:
                 for line in result.stdout.splitlines():

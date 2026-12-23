@@ -25,6 +25,8 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
+import browser_reader
+import chrome_bridge
 import scan_agent as agent
 import scan_agent_state as state
 import bodies
@@ -187,6 +189,27 @@ class RemovalProofTests(unittest.TestCase):
         self.assertEqual((status, link, evidence['quote']), ('closed', '', '"posting": null'))
         board = 'https://jobs.ashbyhq.com/example'
         self.assertEqual(self.check(board, gone), ('unknown', '', None))
+
+
+class DeadlineTests(unittest.TestCase):
+    def test_one_review_request_outlasts_every_limit_inside_it(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        failed = mock.Mock(returncode=1, stdout='', stderr='usage limit')
+        with mock.patch.object(browser_reader.subprocess, 'run', return_value=failed) as run:
+            with self.assertRaises(browser_reader.ReaderUnavailable):
+                browser_reader.Reader(root / 'reader').extract([{'id': 0}], root / 'batch')
+        reads = [call.kwargs['timeout'] for call in run.call_args_list]
+        with mock.patch.object(agent.subprocess, 'run', side_effect=OSError('slow')) as run, \
+                mock.patch.object(agent, 'limit_reached', ''):
+            with self.assertRaises(ValueError):
+                agent.classify(dict(access_status='live', job={}), root / 'audit', None)
+        attempts = [call.kwargs['timeout'] for call in run.call_args_list]
+        self.assertEqual((len(reads), len(attempts)), (2, 2))
+        total = chrome_bridge.TIMEOUT + sum(reads) + sum(attempts)
+        self.assertLessEqual(total, agent.REVIEW_TIMEOUT_SECONDS)
+        self.assertLessEqual(agent.REVIEW_TIMEOUT_SECONDS, 330)
 
 
 if __name__ == '__main__':

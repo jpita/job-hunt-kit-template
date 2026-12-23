@@ -183,7 +183,7 @@ class Reader:
             try:
                 with tempfile.TemporaryDirectory(prefix='jobkit-reader-') as cwd:
                     result = subprocess.run(command, input=prompt, text=True, capture_output=True,
-                                            timeout=180, cwd=cwd, env=env)
+                                            timeout=40, cwd=cwd, env=env)
                 storage.write_text(folder / f'{provider}.jsonl', result.stdout)
                 storage.write_text(folder / f'{provider}.stderr', result.stderr)
                 events = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
