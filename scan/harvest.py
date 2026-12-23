@@ -5,7 +5,7 @@ Each query in GOOGLE_QUERIES (me/search.py) runs once per host below.
 One result page per query, never pagination: repeated pagination got the
 Chrome session blocked. The signed-in Chrome session paces every page
 load. Each Google page is saved as a numbered checkpoint, so a rerun on the same
-day reads only the missing pages. The dated harvest file holds the links of
+day reads only the missing pages. A page with no link is not saved. The dated harvest file holds the links of
 every saved page.
 
 Exit 0: harvest saved. Exit 4: saved, but some searches failed.
@@ -213,14 +213,17 @@ def main():
     with ExitStack() as connection:
         for number, url in enumerate(urls, 1):
             checkpoint = folder / f'{number}.json'
-            if blocked and not checkpoint.exists():
-                continue
             try:
-                if not checkpoint.exists():
+                found = json.loads(checkpoint.read_text()) if checkpoint.exists() else []
+                if not found:
+                    if blocked:
+                        continue
                     if not chrome_bridge.enabled():
                         connection.enter_context(chrome_bridge.connected())
-                    storage.write_json(checkpoint, google_jobs(read(url)))
-                jobs += json.loads(checkpoint.read_text())
+                    found = google_jobs(read(url))
+                    if found:
+                        storage.write_json(checkpoint, found)
+                jobs += found
             except Blocked as error:
                 print(f'google blocked at query {number}: {error}', flush=True)
                 runlog.record('google', False, why='google served /sorry/, unusual traffic')

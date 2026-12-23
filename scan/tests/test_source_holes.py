@@ -243,6 +243,12 @@ class HarvestFailureTests(unittest.TestCase):
         self.assertIn("0|4)", text)
         self.assertIn('--all-known "$STATE/harvest-$TODAY.json"', text)
 
+    def test_a_search_with_no_link_is_not_saved_for_the_day(self):
+        code, _files, checkpoints, _record = run_harvest(
+            lambda number: [] if number == 2 else [lever(number)])
+        self.assertEqual(code, 0)
+        self.assertEqual(checkpoints, ["1.json", "3.json"])
+
 
 if __name__ == "__main__":
     unittest.main()
