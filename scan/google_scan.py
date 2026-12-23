@@ -602,8 +602,24 @@ def main(read_link=read_posting):
         clean = posting_url(row['url'])
         if clean != row['url']:
             row['alt_url'] = clean
-        if read_ok < minimum or row['bucket'] == 'failed' or row['url'] in unverified_closed:
-            key = scan_agent_state.identity(row['url'])
+        previous = history.get(row['url'], {})
+        key = scan_agent_state.identity(row['url'])
+        unread = row['bucket'] == 'failed' or row['url'] in unverified_closed
+        review = reviews.get(key) or {}
+        if review.get('bucket') and review.get('access_status') not in ('unread', 'partial'):
+            fingerprint = review.get('fingerprint')
+            unchanged = (not row.get('closed') and fingerprint and row['url'] in store
+                         and review_decisions.fingerprint(bodies.as_job(row['url'], store[row['url']])) == fingerprint)
+            if unread or unchanged:
+                old = pending.get(key, {})
+                if old.get('reason') == incomplete_reason and not old.get('recheck') and old.get('status') == 'pending':
+                    pending.pop(key)
+                if unread and previous:
+                    rows[index] = previous
+                continue
+        if row.get('closed') and previous.get('closed') and previous.get('closure_evidence'):
+            continue
+        if read_ok < minimum or unread:
             pending[key] = {**pending.get(key, {}), 'url': row['url'], 'status': 'pending',
                             'reason': incomplete_reason,
                             'fresh_required': True,

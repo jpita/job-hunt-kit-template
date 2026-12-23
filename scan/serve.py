@@ -44,7 +44,7 @@ WATCH = [HERE / n for n in (
         "compensation.py", "salary_rates.py")] + [config.FILE]
 SERVE_HOST = getattr(config.S, "SERVE_HOST", "127.0.0.1")
 ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]",
-                 *getattr(config.S, "SERVE_EXTRA_HOSTS", ()))
+                 *(h.lower() for h in getattr(config.S, "SERVE_EXTRA_HOSTS", ())))
 
 
 def watched():

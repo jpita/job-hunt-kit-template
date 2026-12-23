@@ -134,6 +134,8 @@ def main():
         why = "" if ok else "job finished with errors"
     if "--found" in args:
         counts["found"] = int(args[args.index("--found") + 1])
+    if "--why" in args and not ok:
+        why = args[args.index("--why") + 1]
     record(kind, ok, why=why, **counts)
     print(f"{kind}: {'ok' if ok else why}")
 

@@ -5,6 +5,9 @@ import pathlib
 import sys
 import tempfile
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import scan_fixture
+
 _root = tempfile.TemporaryDirectory(prefix="jobkit-tests-")
 atexit.register(_root.cleanup)
 _me = pathlib.Path(_root.name) / "me"
@@ -25,7 +28,7 @@ _me.mkdir()
     'GOOGLE_QUERIES = []\n'
     'REVIEW_ACCEPTED_LOC = r"Portugal|Spain|Madrid|Barcelona|Lisbon|Porto"\n',
     encoding="utf-8")
-os.environ.setdefault("JOBKIT_ME", str(_me))
+scan_fixture.bind(_me)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import json
@@ -44,6 +47,7 @@ import rule_reports
 
 class OneShotTests(unittest.TestCase):
     def setUp(self):
+        scan_fixture.bind(_me)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)

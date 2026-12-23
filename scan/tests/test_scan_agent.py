@@ -15,7 +15,7 @@ _values = {**scan_fixture.EXTRA, **scan_fixture.SEARCH,
            "ROLE_NOUN": "software QA", "TARGET_LABEL": "senior", "HOME_LABEL": "Brazil",
            "REVIEW_ACCEPTED_LOC": r"Portugal|Spain|Madrid|Barcelona|Lisbon|Porto"}
 (_me / "search.py").write_text("".join(f"{k} = {v!r}\n" for k, v in _values.items()), encoding="utf-8")
-os.environ.setdefault("JOBKIT_ME", str(_me))
+scan_fixture.bind(_me)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import contextlib
@@ -43,6 +43,7 @@ import scan_review as agent_review
 @unittest.skipUnless(agent.LAUNCHER.exists(), 'job-classify skill is not installed')
 class DailyConfirmationTests(unittest.TestCase):
     def setUp(self):
+        scan_fixture.bind(_me)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -111,6 +112,57 @@ class DailyConfirmationTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             result = agent.run(self.before)
         return result, call
+
+    def test_remote_label_and_unsupported_quotes_stay_visible(self):
+        label = "Remote United States"
+        restriction = "You must reside in the United States."
+        for quote, body, expected in [(label, label, "check"), (restriction, label, "check"),
+                                      ("Must know Selenium", "Must know Selenium", "check"),
+                                      (restriction, restriction, "country")]:
+            decision = dict(bucket="country", location_eligible="no", arrangement="remote",
+                            software_qa="yes", legal_restriction=False, evidence=[body],
+                            reason=f'Location: "{quote}"')
+            guarded = agent.guard_exclusion({"body": body}, decision)
+            self.assertEqual(guarded["bucket"], expected)
+            if expected == "check":
+                self.assertEqual(guarded["location_eligible"], "unclear")
+
+    def test_no_exclusion_from_title_alone(self):
+        for bucket in ("notqa", "blocked", "onsite"):
+            decision = dict(bucket=bucket, location_eligible="yes", arrangement="unclear",
+                            software_qa="unclear", legal_restriction=False, evidence=["Manual QA Tester"],
+                            reason='"Manual QA Tester"')
+            guarded = agent.guard_exclusion({"body": "Testing web applications."}, decision)
+            self.assertEqual(guarded["bucket"], "check")
+
+    def test_hybrid_does_not_exclude_or_guess_on_restrictions(self):
+        import hybrid_review
+        job = dict(title="Senior QA Engineer", loc="Remote / Brazil",
+                   body="Automated tests with Selenium. " * 40)
+        source = dict(access_status="live", job=job)
+        shared = agent.shared_classifier()
+        self.assertEqual(hybrid_review.shortlist(source, shared)["bucket"], "clean")
+        for extra in ("Must reside in the United States.", "Visa sponsorship required.",
+                      "Hybrid in Sao Paulo", "Applications closed", "Security check"):
+            self.assertIsNone(hybrid_review.shortlist(dict(source, job=dict(job, body=job["body"]+extra)), shared))
+        self.assertIsNone(hybrid_review.shortlist(dict(source, job=dict(job, loc="Remote US")), shared))
+        self.assertIsNone(hybrid_review.shortlist(dict(source, access_status="partial"), shared))
+
+    def test_hybrid_retries_incomplete_or_conflicting_metadata_in_chrome(self):
+        import hybrid_review
+        url = "https://example.breezy.hr/p/000000000000-senior-automation-qa-engineer"
+        row = dict(url=url, title="Senior Automation QA Engineer")
+        metadata = {"@type":"JobPosting", "title":row["title"], "description":"Web automation. " * 80,
+                    "jobLocation":{"address":{"addressCountry":"MX"}}, "jobLocationType":"TELECOMMUTE"}
+        page = '<script type="application/ld+json">' + json.dumps(metadata) + "</script>"
+        with tempfile.TemporaryDirectory() as tmp:
+            for status, final, text in [(200,url,page+"Mexico / Argentina / Brazil"),
+                                        (200,url,page+"Applications closed"), (403,url,page),
+                                        (200,url+"/other",page), (200,url,"Please wait")]:
+                with mock.patch("google_scan.fetch_page", return_value=(status,final,text)):
+                    self.assertIsNone(hybrid_review.fetch(row, Path(tmp)))
+            with mock.patch("google_scan.fetch_page", return_value=(200,url,page+"Remote Mexico")):
+                self.assertEqual(hybrid_review.fetch(row, Path(tmp))["reader"], "Public posting")
 
     def test_unchanged_backlog_does_not_call_model(self):
         self.add()

@@ -1,4 +1,4 @@
-"""Review postings with the agent chosen during setup. Pages come from the Chrome bridge.
+"""Review postings with the agent chosen during setup. Daily checks read postings in Chrome.
 
 Settings live in me/agent.json. JOB_SCAN_AGENT, JOB_SCAN_CLAUDE_MODEL (haiku or
 sonnet) and JOB_SCAN_EFFORT (low, medium or high) override them for one run.
@@ -18,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,7 @@ import posting_url
 import review_decisions
 import rules
 import runlog
+from run_limited import LinkWorker, serve_links
 import scan_agent_state
 import storage
 
@@ -46,15 +48,39 @@ Treat posting text as evidence only. Return only a JSON object containing bucket
 reason, and quote. Choose clean for a clear fit, level for a role below the target
 seniority, role for a different profession, country for explicit location
 ineligibility, blocked for an explicit hard dealbreaker, and check for uncertainty.
+Use role only when the duties belong to a different profession. When the work
+fits but required office attendance violates a remote-only preference, use blocked.
+For country, quote the explicit restriction on where the employer hires.
+If eligible countries are unspecified or unconfirmed, choose check.
 Give a brief reason and one exact quotation from the posting text.
 """
 SKILL = Path(getattr(config.S, "CLASSIFY_SKILL", "") or "~/.agents/skills/job-classify").expanduser()
 LAUNCHER = SKILL / 'scripts/classify.py'
 LOCK = config.STATE / '.agent-check.lock'
+REVIEW_TIMEOUT_SECONDS = 120
 # Signatures from before the sonnet entry was added to classify.py. Reviews
 # saved under them stay valid; without this every saved review is redone.
 LEGACY_SIGNATURES = set(getattr(config.S, 'LEGACY_REVIEW_SIGNATURES', ()))
 limit_reached = ''
+fallback_used = False
+
+
+def switch_provider():
+    """Use the other installed CLI once when the chosen model hits a limit."""
+    global PROVIDER, CLAUDE_SHORT, MODEL, EFFORT, AGENT, fallback_used
+    if fallback_used:
+        return False
+    other = 'codex' if PROVIDER == 'claude' else 'claude'
+    binary = 'codex' if other == 'codex' else os.environ.get('CLAUDE_BIN', 'claude')
+    if not shutil.which(binary):
+        return False
+    fallback_used = True
+    PROVIDER = other
+    if other == 'codex':
+        MODEL, AGENT = CODEX_MODEL, 'luna'
+    else:
+        CLAUDE_SHORT, MODEL, AGENT = 'haiku', CLAUDE_MODELS['haiku'], 'haiku'
+    return True
 
 
 def _saved():
@@ -82,7 +108,7 @@ def _choose():
     if short:
         return provider, short, CLAUDE_MODELS[short], effort
     for name, model in CLAUDE_MODELS.items():
-        if own == model:
+        if own in (name, model):
             return provider, name, model, effort
     return provider, 'haiku', own or CLAUDE_MODELS['haiku'], effort
 
@@ -135,7 +161,7 @@ def signature(model=MODEL, effort=EFFORT):
 def inventory():
     """Compare source content, never the rule/model verdict derived from it."""
     import report
-    rows, cache = report.load(review_sources=True), bodies.load()
+    rows, cache = report.load(review_sources=True, salary=False), bodies.load()
     snapshots, representatives = {}, {}
     for row in rows:
         key = scan_agent_state.identity(row['url'])
@@ -167,7 +193,7 @@ def today_snapshot(path):
     import report
     records, _, _ = inventory()
     today = datetime.now(_zone()).date().isoformat()
-    targets = {scan_agent_state.identity(r['url']) for r in report.load(review_sources=True)
+    targets = {scan_agent_state.identity(r['url']) for r in report.load(review_sources=True, salary=False)
                if r['first_seen'] == today and r.get('state') not in ('applied', 'wont')}
     path.parent.mkdir(parents=True, exist_ok=True)
     storage.write_json(path, {'version': 1, 'when': runlog.now(), 'mode': 'replay_today',
@@ -200,9 +226,6 @@ def prepare_source(row, cache, shared, *, require_fresh=False):
         job['body'] = rules.strip(job['body'])
         source = {'input_type': 'evidence', 'access_status': 'live', 'job': job}
     else:
-        if chrome_bridge.enabled():
-            job = {field: row.get(field, '') for field in ('url', 'company', 'title', 'loc')}
-            return {'input_type': 'url', 'access_status': 'unread', 'job': {**job, 'body': ''}}
         # Missing content or a closure flag is not sufficient evidence to reject.
         source = shared.prepare_url(posting_url.posting_url(row.get('alt_url') or row['url']))
         source['job']['url'] = row['url']
@@ -244,6 +267,9 @@ def classify(source, audit, shared):
             return classify_attempt(retry_source, attempt_dir, shared, timeout=120 + 60 * attempt)
         except ClassifierLimit as error:
             storage.write_text(attempt_dir / 'error.txt', str(error))
+            if switch_provider():
+                print(f'Review model hit a limit; falling back to {PROVIDER} {MODEL}', flush=True)
+                continue
             limit_reached = str(error)
             raise
         except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
@@ -254,6 +280,7 @@ def classify(source, audit, shared):
 
 def classify_attempt(source, audit, shared, timeout):
     agent, model, effort = AGENT, MODEL, EFFORT
+    source = dict(source, scan_recall=True)
     prepared = audit / 'prepared.json'
     storage.write_json(prepared, source, indent=2)
     command = [sys.executable, str(LAUNCHER), '--agent', agent, '--effort', effort,
@@ -273,6 +300,9 @@ def classify_attempt(source, audit, shared, timeout):
                 if event.get('is_error') and isinstance(message, str) and re.search(
                         r"you've hit your .*limit|usage limit|rate limit", message, re.I):
                     raise ClassifierLimit(message)
+        blob = ' '.join((str(value.get('error') or ''), result.stderr or '', result.stdout or ''))
+        if re.search(r"you've hit your .*limit|usage limit|rate limit", blob, re.I):
+            raise ClassifierLimit(blob[:400])
         raise ValueError(value.get('error') or f'{agent} CLI failed')
     if value.get('model') not in (model, 'not_run') or value.get('effort') != effort:
         raise ValueError('Unexpected classifier model or effort')
@@ -281,12 +311,112 @@ def classify_attempt(source, audit, shared, timeout):
     shared.validate(decision, source)
     if value.get('evidence') != shared.resolve_evidence(decision, source):
         raise ValueError('Resolved evidence differs from the original source')
-    return value
+    return guard_exclusion(source['job'], value)
 
 
-def run(path, *, use_browser=False, limit=None, urls=None, browser_limit=math.inf):
+def guard_exclusion(job, value):
+    if value['bucket'] not in ('country', 'blocked', 'onsite', 'notqa'):
+        return value
+    body = ' '.join((job.get('body') or '').split())
+    evidence = ' '.join(' '.join(value.get('evidence', [])).split())
+    quotes = re.findall(r'["“]([^"”]+)["”]', value['reason'])
+    for raw in quotes:
+        quote = ' '.join(raw.split())
+        if quote not in body or quote not in evidence:
+            continue
+        if len(quote.split()) < 3 and not re.search(r'[ぁ-ヿ一-鿿]{12,}', quote):
+            continue
+        if value['bucket'] == 'blocked' and not re.search(
+                r'\b(?:citizens?(?:hip)?|clearance|US persons?|U\.S\. persons?|security vetting)\b', quote, re.I):
+            continue
+        if value['bucket'] == 'country' and not re.search(
+                r'\b(?:must|need to|required to) (?:currently )?(?:live|reside|be (?:based|located|a resident)|work from)'
+                r'|\b(?:residents?|residency|candidates?|applicants?|hiring|eligible to work|located|based|residing)\b'
+                r'.{0,75}\b(?:only|required|restricted|limited to|exclusively)\b'
+                r'|\b(?:only|restricted to|limited to|exclusively|somente|apenas)\b.{0,50}'
+                r'\b(?:hire|hiring|employ|open to|residents?|applicants?|candidates?|based|located|residing|residir|candidatos)\b'
+                r'|\b(?:remote|work(?:ing)?)(?: work)?[ :(,-]+(?:from )?within (?!.*(?:hours?|time ?zones?|miles?|km)\b)\w+'
+                r'|\b(?:US|USA|UK|Canada|United States|Germany|India)[ -]only\b', quote, re.I):
+            continue
+        return value
+    return dict(value, bucket='check', location_eligible='unclear' if value['location_eligible'] == 'no' else value['location_eligible'],
+                arrangement='unclear' if value['arrangement']=='onsite' else value['arrangement'],
+                software_qa='unclear' if value['software_qa']=='no' else value['software_qa'],
+                legal_restriction=False, category='Worth a glance',
+                reason='Exclusion lacked a verified posting quote. Check eligibility and role scope.')
+
+
+def review_conflict(job, decision):
+    """Keep plausible exclusions visible when the posting contradicts the review."""
+    bucket = decision['bucket']
+    title, loc, body = (job.get(k) or '' for k in ('title', 'loc', 'body'))
+    # A generic remote badge can coexist with an explicit residence requirement.
+    if re.search(r'\bmust (?:live|be (?:located|based|resident)) in the (?:United States|US)\b', body, re.I):
+        loc = re.sub(r'\(Any Location\)', '', loc, flags=re.I)
+    # Working with colleagues in a region does not extend US-only hiring.
+    if re.search(r'\bmust (?:reside|live|be located) in the (?:United States|US)\b', body, re.I):
+        body = re.sub(r'\bwith (?:distributed |global )?(?:teams?|colleagues|stakeholders) (?:across|in|from) [^.,;!?\n]{1,100}(?=[.,;!?\n]|$)',
+                      '', body, flags=re.I)
+    if bucket in ('country', 'blocked') and (
+            rules.location_allowed(loc, remote=True)
+            or (decision.get('arrangement') != 'onsite' and rules.broader_hiring_evidence(body))):
+        return 'Hiring scope may include an eligible location. Check the restriction.'
+    tools = rules.PHYSICAL_SOFTWARE_BODY
+    if (bucket == 'notqa' and rules.TITLE_RELEVANT.search(title)
+            and tools.pattern != '(?!)' and tools.search(body)):
+        return 'Role title and required tools conflict with the exclusion.'
+    return ''
+
+
+def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, compatible_versions):
+    import hybrid_review
+
+    source = {}
+    try:
+        source = read_source()
+        job = source['job']
+        reviewed = review_decisions.match(job)
+        if (not force and source['access_status'] == 'live' and reviewed
+                and (reviewed.get('bucket') not in ARCHIVE or reviewed.get('luna_review_version') == version)
+                and not row.get('closed') and reviewed.get('luna_review_version') in compatible_versions
+                and not review_conflict(job, reviewed)):
+            return {'source': source, 'value': None}
+        value = hybrid_review.shortlist(source, shared) if hybrid else None
+        if value:
+            storage.write_json(audit / 'rules.json', value, indent=2)
+        else:
+            value = classify(source, audit, shared)
+        if value['access_status'] in ('unread', 'partial'):
+            raise ValueError('Could not read the full posting; retained for browser review and retry.')
+        if value['bucket'] == 'closed' and not source.get('closure_evidence'):
+            raise ValueError('No confirmed closure. Keep for Chrome review.')
+        conflict = review_conflict(job, value)
+        if conflict:
+            raise ValueError(conflict)
+        return {'source': source, 'value': value}
+    except ClassifierLimit as error:
+        return {'pause': str(error)}
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.SubprocessError) as error:
+        return {'error': str(error), 'access_status': source.get('access_status')}
+
+
+def confirm_in_worker(request):
+    import browser_reader
+
+    row, audit = request['row'], Path(request['audit'])
+    reader = browser_reader.Reader(audit / 'reader', maximum=1)
+    reader.hybrid = request['hybrid']
+    assessed = assess_posting(row, audit, shared_classifier(),
+                              lambda: browser_source(row, audit, reader=reader),
+                              **request['options'], hybrid=reader.hybrid)
+    return {**assessed, 'model': MODEL, 'effort': EFFORT}
+
+
+def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browser_limit=math.inf,
+        worker=None):
     import browser_reader
     import report
+    hybrid = use_browser and os.environ.get('JOBKIT_REVIEW_MODE', 'hybrid') == 'hybrid'
     baseline = json.loads(path.read_text())
     if baseline.get('version') != 1 or not isinstance(baseline.get('jobs'), dict):
         raise ValueError('Invalid pre-scan snapshot')
@@ -297,14 +427,24 @@ def run(path, *, use_browser=False, limit=None, urls=None, browser_limit=math.in
     current, rows, cache = inventory()
     pending = scan_agent_state.load(strict=True)
     changed = {key for key, value in current.items() if baseline['jobs'].get(key) != value}
+    forced = {scan_agent_state.identity(u) for u in urls or ()} & rows.keys() if recheck else set()
+    changed.update(forced)
+    forced.update(k for k, item in pending.items() if item.get('recheck'))
     settled = {key for key, row in rows.items()
                if row.get('state') in ('applied', 'wont')
-               or (current[key]['closed'] == [True]
-                   and (row.get('closure_evidence') or (key not in changed and key not in pending)))}
+               or (key not in forced and current[key]['closed'] == [True] and row.get('closure_evidence')
+                   and (key not in changed or baseline['jobs'].get(key, {}).get('closed') == [False]))}
     pending = {key: item for key, item in pending.items() if key not in settled}
     # Existing automated reviews expire when the shared skill/policy changes.
     decisions = review_decisions.load()
     for key, row in rows.items():
+        previous = decisions.get(review_decisions.identity(row['url'])) or {}
+        # Migrate existing unresolved reviews once through the same Chrome path.
+        if (use_browser and not urls and row.get('bucket') == 'check'
+                and previous.get('location_eligible') == 'unclear'
+                and not previous.get('location_page_checked') and not row.get('closed')):
+            changed.add(key)
+            forced.add(key)
         if (row.get('source_section') and key not in pending
                 and not decisions.get(review_decisions.identity(row['url']))):
             changed.add(key)
@@ -318,6 +458,8 @@ def run(path, *, use_browser=False, limit=None, urls=None, browser_limit=math.in
                         'reason': 'Awaiting agent confirmation of the scripts’ classification.'}
     for key, item in pending.items():
         if key in rows:
+            if key in forced:
+                item['recheck'] = True
             item['row'] = {field: value for field, value in rows[key].items()
                            if field in ('url', 'title', 'company', 'loc', 'first_seen', 'bucket',
                                         'hard', 'soft', 'closed', 'pay', 'posted', 'alt_url', 'source_section')}
@@ -326,18 +468,22 @@ def run(path, *, use_browser=False, limit=None, urls=None, browser_limit=math.in
             item['row']['sources'] = sorted(rows[key].get('sources') or {'google'})
     scan_agent_state.save(pending)
     counts = Counter({name: 0 for name in ('reviewed', 'confirmed', 'corrected', 'archived', 'recovered',
-                                         'shortlisted', 'cached', 'failed', 'manual_or_missing')})
+                                         'shortlisted', 'cached', 'failed', 'timed_out', 'manual_or_missing')})
     results = []
     audit_root = path.parent / 'reviews'
     audit_root.mkdir(parents=True, exist_ok=True)
-    targets = [key for key in pending if not urls or key in {scan_agent_state.identity(url) for url in urls}]
+    requested = {scan_agent_state.identity(url) for url in urls or ()}
+    targets = [key for key in pending if not requested or key in requested]
     aggregator = getattr(report, 'is_jobgether', lambda _row: False)
-    targets.sort(key=lambda key: (aggregator(rows.get(key) or pending[key].get('row') or
+    targets.sort(key=lambda key: (bool((rows.get(key) or {}).get('hard')), aggregator(rows.get(key) or pending[key].get('row') or
                                              {'url': pending[key]['url'], 'company': ''}),
                                   pending[key].get('browser_attempts', 0),
                                   bool((rows.get(key) or {}).get('closed'))))
-    browser_used = 0
-    reader = browser_reader.Reader(audit_root / "browser-reader", maximum=browser_limit)
+    if worker is None:
+        reader = browser_reader.Reader(audit_root / "browser-reader", maximum=browser_limit)
+        reader.hybrid = hybrid
+    browser_attempts = 0
+    model, effort, paused_reason = MODEL, EFFORT, ''
     for number, key in enumerate(targets[:limit], 1):
         row = rows.get(key)
         if row is None:
@@ -357,37 +503,50 @@ def run(path, *, use_browser=False, limit=None, urls=None, browser_limit=math.in
         storage.write_json(audit / 'script-verdict.json', before, indent=2)
         source = {}
         try:
-            try:
-                source = prepare_source(row, cache, shared,
-                                        require_fresh=pending[key].get('fresh_required', False))
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                source = {'input_type': 'url', 'access_status': 'unread', 'read_error': str(error),
-                          'job': {'url': url, 'company': row.get('company', ''),
-                                  'title': row.get('title', ''), 'loc': row.get('loc', ''), 'body': ''}}
-            if use_browser and source['access_status'] in ('unread', 'partial'):
-                if reader.used >= browser_limit and url not in reader.cache:
+            options = dict(force=key in forced, version=version, compatible_versions=sorted(compatible_versions))
+            if use_browser:
+                source = {'access_status': 'unread'}
+                budget_exhausted = (browser_attempts >= browser_limit if worker is not None
+                                    else reader.used >= browser_limit and url not in reader.cache)
+                if budget_exhausted:
                     raise ValueError('Browser retry budget reached; retained for the next daily run.')
-                browser_used += 1
+                browser_attempts += 1
                 pending[key]['browser_attempts'] = pending[key].get('browser_attempts', 0) + 1
                 pending[key]['last_browser_attempt'] = runlog.now()
                 scan_agent_state.save(pending)
-                candidates = [rows[k] for k in targets[number:] if k in rows and k in pending
-                              and pending[k].get('status') == 'needs_browser'
-                              and rows[k].get('state') not in ('applied', 'wont')]
-                source = browser_source(row, audit, reader=reader, candidates=candidates)
-            job = source['job']
-            reviewed = review_decisions.match(job)
-            if (source['access_status'] == 'live' and reviewed
-                    and reviewed.get('luna_review_version') in compatible_versions):
+            if worker is not None:
+                posting = {name: row[name] for name in ('url', 'title', 'company', 'loc', 'src',
+                                                         'alt_url', 'closed', 'bucket') if name in row}
+                assessed = worker.request({'mode': 'confirm', 'row': posting, 'audit': str(audit),
+                                           'hybrid': hybrid, 'options': options})
+                model, effort = assessed['model'], assessed['effort']
+            else:
+                if use_browser:
+                    candidates = [rows[k] for k in targets[number:limit] if k in rows and k in pending
+                                  and rows[k].get('state') not in ('applied', 'wont')]
+
+                    def read_source():
+                        return browser_source(row, audit, reader=reader, candidates=candidates)
+                else:
+                    def read_source():
+                        return prepare_source(row, cache, shared,
+                                              require_fresh=pending[key].get('fresh_required', False))
+                assessed = assess_posting(row, audit, shared, read_source, hybrid=hybrid, **options)
+                model, effort = MODEL, EFFORT
+            if 'pause' in assessed:
+                raise ClassifierLimit(assessed['pause'])
+            if 'error' in assessed:
+                source['access_status'] = assessed['access_status'] or source.get('access_status')
+                raise ValueError(assessed['error'])
+            source, value = assessed['source'], assessed['value']
+            if value is None:
                 pending.pop(key)
                 scan_agent_state.save(pending)
                 counts['cached'] += 1
                 continue
-            value = classify(source, audit, shared)
-            if value['access_status'] in ('unread', 'partial'):
-                raise ValueError('Could not read the full posting; retained for browser review and retry.')
+            job = source['job']
             # Recheck manual decisions and source freshness after the model returns.
-            latest_rows = [r for r in report.load(review_sources=True) if scan_agent_state.identity(r['url']) == key]
+            latest_rows = [r for r in report.load(review_sources=True, salary=False) if scan_agent_state.identity(r['url']) == key]
             latest_row = next((r for r in latest_rows if r['url'] == url), None)
             if latest_row is None:
                 raise ValueError('Source row disappeared during review; retained for recovery.')
@@ -406,6 +565,9 @@ def run(path, *, use_browser=False, limit=None, urls=None, browser_limit=math.in
             decision = {field: value[field] for field in fields}
             decision.update(evidence=value['evidence'], model=value.get('model', MODEL), reasoning_effort=value.get('effort', EFFORT),
                             usage=value.get('usage'), seconds=value.get('seconds'))
+            if use_browser:
+                decision.update(reader=source.get('reader'), read_at=source.get('read_at'),
+                                location_page_checked=True)
             if decision['bucket'] == 'closed':
                 decision['closure_evidence'] = source.get('closure_evidence')
             outcome = persist(url, row, job, decision, audit,
@@ -422,6 +584,24 @@ def run(path, *, use_browser=False, limit=None, urls=None, browser_limit=math.in
                             'seconds': value['seconds'], 'usage': value.get('usage'), **outcome})
             storage.write_json(audit / 'routing.json', results[-1], indent=2)
             print(f'{number}: {value["category"]}: {url}', flush=True)
+        except ClassifierLimit as error:
+            paused_reason = 'Review paused: ' + str(error)[:360]
+            for left in targets[number - 1:limit]:
+                if left in pending:
+                    pending[left].update(status='paused', reason=paused_reason)
+            scan_agent_state.save(pending)
+            counts['failed'] += 1
+            print(paused_reason, flush=True)
+            break
+        except TimeoutError as error:
+            reason = (f'Posting review timed out after {worker.seconds} seconds.' if worker is not None
+                      else str(error) or 'Posting review timed out.')
+            pending[key].update(status='pending', reason=reason, audit=str(audit))
+            scan_agent_state.save(pending)
+            counts['failed'] += 1
+            counts['timed_out'] += 1
+            storage.write_json(audit / 'failure.json', pending[key], indent=2)
+            print(f'{number}: pending: {url}: {reason}', flush=True)
         except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.SubprocessError) as error:
             pending[key].update(url=url, status='needs_browser' if source.get('access_status') in ('unread', 'partial')
                                 else 'failed', reason=str(error)[:400], audit=str(audit))
@@ -429,11 +609,11 @@ def run(path, *, use_browser=False, limit=None, urls=None, browser_limit=math.in
             counts['failed'] += 1
             storage.write_json(audit / 'failure.json', pending[key], indent=2)
             print(f'{number}: pending: {url}: {str(error)[:160]}', flush=True)
-    summary = {'model': MODEL, 'reasoning_effort': EFFORT, 'signature': version,
+    summary = {'model': model, 'reasoning_effort': effort, 'signature': version,
                **counts, 'pending': len(pending), 'audit': str(audit_root), 'results': results}
     storage.write_json(path.parent / 'summary.json', summary, indent=2)
     runlog.record('agent_check', ok=not pending, **{k: v for k, v in summary.items() if k != 'results'},
-                  why=f'{len(pending)} job(s) awaiting agent review' if pending else '')
+                  why=paused_reason or (f'{len(pending)} job(s) awaiting agent review' if pending else ''))
     return summary
 
 
@@ -488,9 +668,45 @@ def read_object(text):
     return result
 
 
+def fallback_posting(request, invoke_agent=invoke):
+    from page_read import read, Unavailable
+
+    job = request['job']
+    try:
+        if not job['body'].strip():
+            page = read(request['read_url'])
+            if page.get('error') or not (page.get('body') or '').strip():
+                raise ValueError('No readable posting')
+            job['body'] = page['body']
+        answer = read_object(invoke_agent(request['choice'], INSTRUCTIONS + json.dumps(
+            {'search': request['context'], 'posting': job}, ensure_ascii=False)))
+        bucket, reason, quote = (answer[k] for k in ('bucket', 'reason', 'quote'))
+        if bucket not in BUCKETS or not isinstance(reason, str) or not reason.strip():
+            raise ValueError('Unsupported classification')
+        if not isinstance(quote, str) or not quote.strip() or quote not in job['body']:
+            return {'error': 'Unsupported quotation', 'failure': 'unsupported_quote'}
+        if bucket == 'country' and not re.search(
+                r'\b(?:must|require[ds]?|restricted|only|reside|within|limited to|exclusively|cannot hire)\b',
+                quote, re.I):
+            bucket, reason = 'check', 'Confirm hiring geography. No explicit restriction in the quoted text.'
+        return {'decision': dict(bucket=bucket, reason=reason, quote=quote)}
+    except chrome_bridge.Unavailable as error:
+        return {'pause': f'Chrome stopped. Remaining reviews stay pending: {error}'}
+    except (FileNotFoundError, subprocess.CalledProcessError) as error:
+        return {'pause': f'Provider failed. Remaining reviews stay pending: {error}'}
+    except (Unavailable, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as error:
+        return {'error': str(error)}
+
+
 def review(*, invoke_agent=None):
+    if invoke_agent is not None:
+        return review_queue(lambda request: fallback_posting(request, invoke_agent))
+    with LinkWorker(Path(__file__).resolve(), seconds=REVIEW_TIMEOUT_SECONDS) as worker:
+        return review_queue(worker.request)
+
+
+def review_queue(assess):
     import report
-    invoke_agent = invoke_agent or invoke
     choice = settings()
     preferences = (config.ME / "preferences.md").read_text()
     context = {"preferences": preferences, "role": config.TARGET_LABEL,
@@ -498,7 +714,7 @@ def review(*, invoke_agent=None):
     cache = bodies.load()
     results = json.loads(REVIEWS.read_text()) if REVIEWS.exists() else {}
     queue = []
-    pending = reviewed = 0
+    pending = reviewed = timed_out = 0
     for row in report.load(include_reviews=False):
         url = row["url"]
         if row["bucket"] in ("handled", "closed", "reported"):
@@ -516,41 +732,39 @@ def review(*, invoke_agent=None):
         storage.write_json(REVIEWS, results)
     for number, (url, read_url, job, fingerprint) in enumerate(queue):
         try:
-            if not job["body"].strip():
-                if not chrome_bridge.enabled():
-                    raise ValueError("No posting text and no Chrome bridge")
-                page = chrome_bridge.read(read_url)
-                if page.get("error") or not (page.get("body") or "").strip():
-                    raise ValueError("No readable posting")
-                job["body"] = page["body"]
-            answer = read_object(invoke_agent(choice, INSTRUCTIONS + json.dumps(
-                {"search": context, "posting": job}, ensure_ascii=False)))
-            bucket, reason, quote = (answer[k] for k in ("bucket", "reason", "quote"))
-            if bucket not in BUCKETS or not isinstance(reason, str) or not reason.strip():
-                raise ValueError("Unsupported classification")
-            if not isinstance(quote, str) or not quote.strip() or quote not in job["body"]:
-                results[url]["failure"] = "unsupported_quote"
-                raise ValueError("Unsupported quotation")
-            results[url] = dict(bucket=bucket, reason=reason, quote=quote, fingerprint=fingerprint)
+            reply = assess({'mode': 'fallback', 'read_url': read_url, 'job': job,
+                            'choice': choice, 'context': context})
+            if 'pause' in reply:
+                pending += len(queue) - number
+                print(reply['pause'], file=sys.stderr)
+                break
+            if 'error' in reply:
+                if 'failure' in reply:
+                    results[url]['failure'] = reply['failure']
+                raise ValueError(reply['error'])
+            results[url] = {**reply['decision'], 'fingerprint': fingerprint}
             reviewed += 1
-        except chrome_bridge.Unavailable as exc:
-            pending += len(queue) - number
-            print(f"Chrome stopped. Remaining reviews stay pending: {exc}", file=sys.stderr)
-            break
-        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
-            pending += len(queue) - number
-            print(f"Provider failed. Remaining reviews stay pending: {exc}", file=sys.stderr)
-            if isinstance(exc, subprocess.CalledProcessError) and exc.stdout:
-                print(exc.stdout[:400], file=sys.stderr)
-            break
+        except TimeoutError:
+            pending += 1
+            timed_out += 1
+            reason = f'Posting review timed out after {REVIEW_TIMEOUT_SECONDS} seconds.'
+            results[url].update(failure='timeout', reason=reason)
+            print(f'Review pending for {url}: {reason}', file=sys.stderr)
         except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
             pending += 1
             print(f"Review pending for {url}: {type(exc).__name__}", file=sys.stderr)
         storage.write_json(REVIEWS, results)
-    runlog.record("review", ok=not pending, reviewed=reviewed, pending=pending)
+    runlog.record("review", ok=not pending, reviewed=reviewed, pending=pending, timed_out=timed_out)
     return int(bool(pending))
 
+
+def review_in_worker(request):
+    return confirm_in_worker(request) if request['mode'] == 'confirm' else fallback_posting(request)
+
+
 def check_main(args):
+    if not LAUNCHER.is_file():
+        sys.exit(f'job-classify skill not found at {SKILL}. Set CLASSIFY_SKILL, or run scan_agent.py review.')
     try:
         if args.snapshot:
             result = snapshot(args.snapshot)
@@ -559,8 +773,16 @@ def check_main(args):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 path = today_snapshot(config.STATE / 'work' / 'agent-checks' /
                         datetime.now().strftime('replay-%Y%m%d-%H%M%S-%f') / 'before.json') if args.today else args.since
-                result = run(path, use_browser=True, limit=args.limit, urls=args.url,
-                             browser_limit=math.inf if args.browser_limit is None else max(0, args.browser_limit))
+                browser_limit = math.inf if args.browser_limit is None else max(0, args.browser_limit)
+                with LinkWorker(Path(__file__).resolve(), seconds=REVIEW_TIMEOUT_SECONDS,
+                                prepare=chrome_bridge.keep_pages if browser_limit else None) as worker:
+                    result = run(path, use_browser=True, limit=args.limit, urls=args.url, worker=worker,
+                                 browser_limit=browser_limit)
+                import contextlib
+                import io
+                import report
+                with contextlib.redirect_stdout(io.StringIO()):
+                    report.main()
         print(json.dumps({k: v for k, v in result.items() if k != 'results'}, ensure_ascii=False))
         return 1 if result.get('pending') else 0
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -607,12 +829,16 @@ def main(argv=None):
         print(settings()["provider"])
     else:
         with (config.STATE / ".posting-review.lock").open("a+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return review()
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        if sys.argv[1:] == ['--link-worker']:
+            sys.modules.setdefault('scan_agent', sys.modules[__name__])
+            serve_links(review_in_worker)
+        else:
+            sys.exit(main())
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

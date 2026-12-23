@@ -145,7 +145,7 @@ def validate(decision, source, access):
     if CONTRADICTION.search(decision['reason']):
         raise ValueError('The reason contradicts the confirmed candidate context in the review policy.')
     if bucket == 'notqa' and decision['software_qa'] != 'no':
-        raise ValueError('Non-QA exclusion must be explicit')
+        raise ValueError('Non-target exclusion must be explicit')
     if bucket == 'onsite' and decision['arrangement'] != 'onsite':
         raise ValueError('Office requirement must be explicit')
     if bucket == 'blocked' and not decision['legal_restriction']:
@@ -278,8 +278,8 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
             continue
         entry = marks.load().get(key, {})
         existing = entry.get('note','')
-        annotation = f'{NAME} review ({today}) - {LABELS[bucket]}: {decision["reason"]}'
-        note = '\n'.join([line for line in existing.splitlines() if not re.match(r'\w+ review \(', line)]+[annotation])
+        annotation = f'{report.REVIEW_NAME} ({today}) - {LABELS[bucket]}: {decision["reason"]}'
+        note = '\n'.join([line for line in existing.splitlines() if not re.match(r'\w+ review \(', line, re.I)]+[annotation])
         fields = dict(note=note)
         if bucket in ARCHIVE:
             fields['state'] = 'luna_filtered'
@@ -299,7 +299,7 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
         if rebuild:
             with contextlib.redirect_stdout(io.StringIO()):
                 report.main()
-    actual = next(r for r in report.load() if report.job_identity(r['url']) == identity)
+    actual = next(r for r in report.load(salary=False) if report.job_identity(r['url']) == identity)
     expected = 'luna_filtered' if bucket in ARCHIVE else bucket
     if bucket != 'closed':
         saved = review_decisions.load().get(review_decisions.identity(url), {})
