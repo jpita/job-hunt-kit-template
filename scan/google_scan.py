@@ -695,7 +695,8 @@ def main(read_link=read_posting):
         print(f"  {name}: {len(items)}" + (f" ({new} new)" if new else ""))
     print(f"  {n_new} new today, {len(carried)} carried from earlier runs")
 
-    runlog.record("google", ok=True,
+    why = 'Google search was blocked. Only known jobs were refreshed.' if fallback else ''
+    runlog.record("google", ok=not why, why=why,
                   urls_in=len(urls), judged=len(rows), read_ok=read_ok, timed_out=timed_out,
                   new=n_new, carried=len(carried), left=left)
     print(OUT)

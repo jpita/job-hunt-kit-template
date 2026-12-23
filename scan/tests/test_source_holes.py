@@ -157,12 +157,20 @@ class FallbackTests(unittest.TestCase):
     def test_the_time_budget_stops_reading_and_counts_what_is_left(self):
         history = [saved(lever(n)) for n in (1, 2, 3)]
         ticks = iter([0, 0, 5000, 5000])
-        with mock.patch.object(google_scan.time, "monotonic", side_effect=lambda: next(ticks)):
+        with mock.patch.object(google_scan.time, "monotonic", side_effect=lambda: next(ticks, 5000)):
             _code, rows, record, _pending = scan_google(
                 history, None, lambda request: ("live", dict(JOB)))
         self.assertEqual(record.call_args.kwargs["left"], 2)
         self.assertEqual(rows[lever(1)]["title"], "Role")
         self.assertEqual(rows[lever(3)], history[2])
+
+    def test_a_refresh_of_known_jobs_is_not_a_google_success(self):
+        code, _rows, record, _pending = scan_google(
+            [saved(lever(1))], None, lambda request: ("live", dict(JOB)))
+        self.assertEqual(code, 0)
+        self.assertEqual(record.call_args.args, ("google",))
+        self.assertFalse(record.call_args.kwargs["ok"])
+        self.assertIn("blocked", record.call_args.kwargs["why"])
 
 
 if __name__ == "__main__":
