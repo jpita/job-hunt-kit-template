@@ -108,16 +108,32 @@ def stale_boards(today):
     return len([g for g in gaps if g > BOARD_STALE]), max(gaps)
 
 
+SOURCE_LABELS = {"boards": "Direct board scan", "google": "Google scan", "discovery": "Board discovery",
+                 "linkedin": "LinkedIn scan", "agent_check": "Agent review", "review": "Posting review",
+                 "verification": "Job link verification", "reported": "Reported job check"}
+# A longer queue of unreviewed jobs is shown as a warning.
+BACKLOG_WARN = 50
+
+
+def health_kinds():
+    """(kind, label) for both scans and every other source that has recorded a run."""
+    off = {"report", "rejudge", "daily", "gmail"}
+    if not LINKEDIN:
+        off.add("linkedin")
+    if not REPORTED_CHECK:
+        off.add("reported")
+    ran = [r.get("kind") for r in runlog.load()]
+    kinds = dict.fromkeys(["boards", "google", *(k for k in SOURCE_LABELS if k in ran), *ran])
+    return [(k, SOURCE_LABELS.get(k) or k.replace("_", " ").capitalize())
+            for k in kinds if k and k not in off]
+
+
 def health(today):
     """One row per source: what it says, and how alarming it is."""
     items, worst = [], "ok"
     rank = {"ok": 0, "warn": 1, "bad": 2}
 
-    sources = [("boards", "Direct board scan"), ("google", "Google scan")]
-    for kind, label in (("agent_check", "Agent review"), ("verification", "Job link verification")):
-        if runlog.last(kind, ok_only=False):
-            sources.append((kind, label))
-    for kind, label in sources:
+    for kind, label in health_kinds():
         ok_run = runlog.last(kind, ok_only=True, completed_only=True)
         any_run = runlog.last(kind, ok_only=False, completed_only=True)
         age = runlog.age_days(ok_run.get("when"), today)
@@ -137,7 +153,8 @@ def health(today):
         if any_run and not any_run.get("ok") and (
                 not ok_run or any_run["when"] > ok_run["when"]):
             state = "bad"
-            note = any_run.get("why") or "last attempt failed"
+            note = (f'{any_run.get("why") or "last attempt failed"} · last run '
+                    f'{any_run["when"][:16].replace("T", " ")}')
         elif kind == "boards":
             # "the scan ran today" is not "the boards are fresh": rotation
             # reads a seventh of them, so a board can be a week behind and a
@@ -157,6 +174,12 @@ def health(today):
         elif kind == "google" and ok_run.get("read_ok") is not None:
             note = (f'{ok_run["read_ok"]} of {ok_run.get("urls_in", 0)} '
                     f'job pages could be read')
+        elif kind == "agent_check" and ok_run.get("pending"):
+            note = f'{ok_run["pending"]} job(s) awaiting review'
+            if state == "ok" and ok_run["pending"] > BACKLOG_WARN:
+                state = "warn"
+        else:
+            note = ok_run.get("why") or ""
 
         items.append(dict(label=label, when=when, note=note, state=state,
                           stamp=(ok_run.get("when") or "")[:16].replace("T", " ")))

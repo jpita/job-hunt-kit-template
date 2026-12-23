@@ -48,12 +48,11 @@ def group_urls(row):
 def failures():
     """Which sources did not complete, in words."""
     out = []
-    for kind, label in (("discovery", "board discovery"),
-                        ("boards", "board scan"), ("google", "Google scan"),
-                        ("verification", "shortlist verification"),
-                        ("review", "posting review"),
-                        ("agent_check", "posting review"),
-                        ("report", "report build")):
+    words = {"discovery": "board discovery", "boards": "board scan",
+             "verification": "shortlist verification", "review": "posting review",
+             "agent_check": "posting review"}
+    for kind, label in [*report.health_kinds(), ("report", "report build")]:
+        label = words.get(kind, label)
         ok = runlog.last(kind, ok_only=True, completed_only=True)
         any_run = runlog.last(kind, ok_only=False, completed_only=True)
         if any_run and not any_run.get("ok") and (

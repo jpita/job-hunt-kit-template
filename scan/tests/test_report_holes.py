@@ -8,8 +8,8 @@ from unittest import mock
 
 import scan_fixture
 
-marks, report, serve, review_decisions, rule_reports, scan_agent_state = scan_fixture.load(
-    "marks", "report", "serve", "review_decisions", "rule_reports", "scan_agent_state")
+marks, report, serve, notify, review_decisions, rule_reports, scan_agent_state = scan_fixture.load(
+    "marks", "report", "serve", "notify", "review_decisions", "rule_reports", "scan_agent_state")
 
 
 def listing(**fields):
@@ -142,6 +142,37 @@ class HighSalaryTests(HolesCase):
             self.assertIn(link, high)
             self.assertEqual(page.count(link), 1)
         self.assertNotIn('href="https://a.example/3"', high)
+
+class HealthCoverageTests(HolesCase):
+    def setUp(self):
+        super().setUp()
+        self.patch(report, "LINKEDIN", True)
+        self.patch(report, "REPORTED_CHECK", True)
+        self.patch(report, "BOARD_LOG", self.root / "boards-read.json")
+        self.patch(report.runlog, "F", self.root / "runs.json")
+
+    def write_runs(self, *runs):
+        report.runlog.F.write_text(json.dumps(
+            [dict(when="2026-10-09T08:00:00+00:00", **run) for run in runs]))
+
+    def test_every_recorded_source_is_in_the_banner_and_the_notification(self):
+        kinds = ("linkedin", "discovery", "reported", "brazil_jobs")
+        self.write_runs(*(dict(kind=k, ok=False, why=k + " broke") for k in kinds),
+                        dict(kind="gmail", ok=False, why="old"))
+        items = {i["label"]: i for i in report.health("2026-10-09")[0]}
+        for label, kind in zip(("LinkedIn scan", "Board discovery", "Reported job check",
+                                "Brazil jobs"), kinds):
+            self.assertEqual(items[label]["state"], "bad")
+            self.assertIn(kind + " broke", items[label]["note"])
+        self.assertNotIn("Gmail", items)
+        said = " ".join(notify.failures())
+        for kind in kinds:
+            self.assertIn(kind + " broke", said)
+
+    def test_a_large_review_backlog_is_a_warning(self):
+        self.write_runs(dict(kind="agent_check", ok=True, pending=400))
+        item = next(i for i in report.health("2026-10-09")[0] if i["label"] == "Agent review")
+        self.assertEqual((item["state"], item["note"]), ("warn", "400 job(s) awaiting review"))
 
 
 if __name__ == "__main__":
