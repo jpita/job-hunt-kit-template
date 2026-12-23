@@ -125,6 +125,22 @@ class ReviewQueueTests(unittest.TestCase):
         call.assert_not_called()
         self.assertEqual(result['pending'], 0)
 
+    def test_every_fourth_pick_goes_to_the_row_that_waited_longest(self):
+        for number in range(1, 6):
+            self.add(self.job_url(number))
+        old = self.job_url(9)
+        self.add(old)
+        state.save({old: dict(url=old, status='failed', browser_attempts=3,
+                              last_browser_attempt='2026-10-01T10:00:00+00:00')})
+        seen = []
+        def classify(source, *_):
+            seen.append(source['job']['url'])
+            return self.output(source)
+        self.run_check(classify, limit=4)
+        self.assertEqual(len(seen), 4)
+        self.assertEqual(seen[3], old)
+        self.assertTrue(all(item.get('queued') for item in state.load().values()))
+
     def test_closed_and_dismissed_rows_without_a_review_are_not_queued(self):
         self.add(closed='2026-10-09')
         self.add(self.job_url(2))

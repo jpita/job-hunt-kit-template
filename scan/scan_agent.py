@@ -426,6 +426,17 @@ def confirm_in_worker(request):
     return {**assessed, 'model': MODEL, 'effort': EFFORT}
 
 
+def share_with_waiting(first, waiting, share=4):
+    """The order of first, with every share-th pick taken from waiting."""
+    order, seen, ahead, longest = [], set(), iter(first), iter(waiting)
+    while len(order) < len(first):
+        queue = longest if (len(order) + 1) % share == 0 else ahead
+        key = next(key for key in queue if key not in seen)
+        order.append(key)
+        seen.add(key)
+    return order
+
+
 def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browser_limit=math.inf,
         worker=None):
     import browser_reader
@@ -478,7 +489,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         if key in rows and old_version.startswith('shared-job-classify:') and old_version not in compatible_versions:
             changed.add(key)
     for key in sorted(changed - settled):
-        pending[key] = {**pending.get(key, {}), 'url': rows[key]['url'], 'status': 'pending',
+        pending[key] = {**pending.get(key, {'queued': runlog.now()}), 'url': rows[key]['url'], 'status': 'pending',
                         'reason': 'Awaiting agent confirmation of the scripts’ classification.'}
     for key, item in pending.items():
         if key in rows:
@@ -503,6 +514,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                                              {'url': pending[key]['url'], 'company': ''}),
                                   pending[key].get('browser_attempts', 0),
                                   bool((rows.get(key) or {}).get('closed'))))
+    waiting = sorted(targets, key=lambda key: pending[key].get('last_browser_attempt') or pending[key].get('queued', ''))
+    targets = share_with_waiting(targets, waiting)
     if worker is None:
         reader = browser_reader.Reader(audit_root / "browser-reader", maximum=browser_limit)
         reader.hybrid = hybrid
