@@ -14,7 +14,8 @@ existed is lost. It is rewritten in the new shape on the next write.
 No network, no rendering. mark.py, report.py and serve.py all come through
 here so the shape is defined once.
 """
-import json, pathlib, datetime, os, tempfile
+import fcntl, json, pathlib, datetime, os, tempfile
+from contextlib import contextmanager
 
 import config
 
@@ -48,6 +49,13 @@ def load():
         return {}
 
 
+@contextmanager
+def locked():
+    with F.with_name(".feedback.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def save(marks):
     """Write the whole store atomically, so a crash cannot truncate it."""
     fd, tmp = tempfile.mkstemp(dir=str(F.parent), prefix=".feedback-")
@@ -71,14 +79,20 @@ def set_fields(url, *, row=None, **fields):
             raise ValueError(f"verdict must be one of {VERDICTS}")
         if k == "state" and v not in STATES:
             raise ValueError(f"state must be one of {STATES}")
-    marks = load()
-    entry = marks.get(url) or _entry({})
-    if fields.get("state") == "applied" and (
-            entry["state"] != "applied" or not entry.get("application")):
+
+    def unsaved(entry):
+        return fields.get("state") == "applied" and (
+            entry["state"] != "applied" or not entry.get("application"))
+
+    # The report load is slow, so it runs before the lock is taken.
+    if not row and unsaved(load().get(url) or _entry({})):
         import report
-        import bodies
-        row = row or report.row_for(url)
-        if row:
+        row = report.row_for(url)
+    with locked():
+        marks = load()
+        entry = marks.get(url) or _entry({})
+        if unsaved(entry) and row:
+            import bodies
             title = row["title"]
             if not title or title.strip().casefold() == row["company"].strip().casefold():
                 title = (bodies.load().get(url) or {}).get("title") or title
@@ -86,11 +100,11 @@ def set_fields(url, *, row=None, **fields):
                 "company": row["company"], "title": title,
                 "date": (entry["date"] if entry["state"] == "applied" else "")
                         or str(datetime.date.today())}
-    entry.update({k: v for k, v in fields.items()
-                  if k in ("verdict", "state", "note")})
-    entry["date"] = str(datetime.date.today())
-    marks[url] = entry
-    save(marks)
+        entry.update({k: v for k, v in fields.items()
+                      if k in ("verdict", "state", "note")})
+        entry["date"] = str(datetime.date.today())
+        marks[url] = entry
+        save(marks)
     return entry
 
 

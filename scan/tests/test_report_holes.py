@@ -1,4 +1,5 @@
 """Jobs must not come back, vanish or show as healthy when they should not."""
+import fcntl
 import json
 import pathlib
 import sys
@@ -173,6 +174,33 @@ class HealthCoverageTests(HolesCase):
         self.write_runs(dict(kind="agent_check", ok=True, pending=400))
         item = next(i for i in report.health("2026-10-09")[0] if i["label"] == "Agent review")
         self.assertEqual((item["state"], item["note"]), ("warn", "400 job(s) awaiting review"))
+
+class MarkLockTests(HolesCase):
+    def locked(self):
+        with (self.root / ".feedback.lock").open("a+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+
+    def test_save_holds_the_lock_and_the_report_load_does_not(self):
+        seen = {}
+        save = marks.save
+
+        def saving(store):
+            seen["save"] = self.locked()
+            save(store)
+
+        def finding(url):
+            seen["row_for"] = self.locked()
+            return dict(company="circle", title="QA Lead")
+
+        self.patch(marks, "save", saving)
+        self.patch(report, "row_for", finding)
+        marks.set_fields("https://a.example/1", state="applied")
+        self.assertEqual(seen, {"row_for": False, "save": True})
+        self.assertEqual(marks.load()["https://a.example/1"]["application"]["title"], "QA Lead")
 
 
 if __name__ == "__main__":
