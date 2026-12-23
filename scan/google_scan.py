@@ -498,7 +498,7 @@ def render(rows, queried, today):
 
 
 def read_posting(request):
-    url, (src, slug, jid) = request
+    url, (src, slug, jid), *api_only = request
     fetcher = FETCH.get(src, fetch_public)
     try:
         job = fetcher(slug, jid, url)
@@ -507,6 +507,8 @@ def read_posting(request):
         job = None
     if job and job.get('title') and job.get('body'):
         return 'live', job
+    if api_only:
+        return 'unknown', ''
     return read_page(url, slug)
 
 
@@ -536,6 +538,7 @@ def main(read_link=read_posting):
     rows = []
     unverified_closed = set()
     kept_unread = set()
+    confirmed_closed = set()
     timed_out = 0
     for i, url in enumerate(urls, 1):
         previous = history.get(url, {})
@@ -554,8 +557,9 @@ def main(read_link=read_posting):
             continue
         _, slug, _ = p
         reason = "the board API and the page both refused"
+        known_closed = bool(previous.get('closed') and previous.get('closure_evidence'))
         try:
-            state, found = read_link((url, p))
+            state, found = read_link((url, p, 'api') if known_closed else (url, p))
         except TimeoutError as error:
             timed_out += 1
             reason = str(error)
@@ -566,6 +570,10 @@ def main(read_link=read_posting):
             state, found = 'unknown', previous.get('title', '')
         if i % 25 == 0:
             print(f"  {i}/{len(urls)} checked ({timed_out} timed out)", file=sys.stderr, flush=True)
+        if known_closed and state != "live":
+            rows.append({**previous, "bucket": "closed"})
+            confirmed_closed.add(url)
+            continue
         if state != "live":
             # Keep verified closures until there is fresh live evidence.
             if state == "unknown" and previous.get("closed"):
@@ -602,7 +610,8 @@ def main(read_link=read_posting):
     unread_urls = unverified_closed | kept_unread
     read_ok = sum(r["bucket"] != "failed" and r["url"] not in unread_urls
                   for r in rows)
-    minimum = max(1, (len(urls) + 1) // 2)
+    checked = len(urls) - len(confirmed_closed)
+    minimum = (checked + 1) // 2 if checked or confirmed_closed else 1
     # Retain new discoveries even when an outage prevents publishing this
     # batch. The review queue also retries unchanged URLs that failed to read.
     import scan_agent_state
@@ -629,13 +638,13 @@ def main(read_link=read_posting):
                 continue
         if row.get('closed') and previous.get('closed') and previous.get('closure_evidence'):
             continue
-        if read_ok < minimum or unread:
+        if read_ok - len(confirmed_closed) < minimum or unread:
             pending[key] = {**pending.get(key, {}), 'url': row['url'], 'status': 'pending',
                             'reason': incomplete_reason,
                             'fresh_required': True,
                             'row': {**previous, **row}}
     scan_agent_state.save(pending)
-    if read_ok < minimum:
+    if read_ok - len(confirmed_closed) < minimum:
         if store:
             bodies.save(store)
         runlog.record("google", ok=False, why=f"only {read_ok} of {len(urls)} current pages could be read",

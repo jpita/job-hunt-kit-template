@@ -105,6 +105,28 @@ class FailedReadTests(unittest.TestCase):
             self.assertIn(url, pending)
         self.assertEqual(record.call_args.kwargs["read_ok"], 2)
 
+    def test_a_proven_closure_is_checked_without_chrome(self):
+        closed = lever(5)
+        history = [saved(closed, bucket="closed", closed="2026-09-25",
+                         closure_evidence={"posting_removed": True})]
+        with mock.patch.dict(google_scan.FETCH, {"lever": lambda *args: None}), \
+             mock.patch.object(google_scan, "read_page") as chrome:
+            code, rows, _record, pending = scan_google(
+                history, {"jobs": [closed]}, google_scan.read_posting)
+        chrome.assert_not_called()
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[closed], history[0])
+        self.assertEqual(pending, {})
+
+    def test_the_board_api_can_reopen_a_proven_closure(self):
+        closed = lever(6)
+        history = [saved(closed, bucket="closed", closed="2026-09-25",
+                         closure_evidence={"posting_removed": True})]
+        with mock.patch.dict(google_scan.FETCH, {"lever": lambda *args: dict(JOB)}):
+            _code, rows, _record, _pending = scan_google(
+                history, {"jobs": [closed]}, google_scan.read_posting)
+        self.assertEqual(rows[closed]["closed"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
