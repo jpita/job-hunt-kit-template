@@ -363,6 +363,16 @@ class BoardRotationTests(unittest.TestCase):
                 scan.main()
         board.assert_not_called()
 
+class ClosedLinkTests(unittest.TestCase):
+    def test_a_dead_link_closes_while_the_same_title_is_live(self):
+        row = dict(company="example", src="lever", title="Role")
+        seen = {lever(1): dict(row, last_seen="2026-12-01"),
+                lever(2): dict(row, last_seen="2026-12-23")}
+        closed, _reopened = scan.close_missing(seen, {("lever", "example")}, "2026-12-23")
+        self.assertEqual(closed, [lever(1)])
+        self.assertEqual(seen[lever(1)]["closure_evidence"]["moved_to"], lever(2))
+        self.assertNotIn("closed", seen[lever(2)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -153,8 +153,8 @@ def close_missing(seen, answered, today):
 
     Returns (closed now, reopened now).
     """
-    live_roles = {(v.get("company"), (v.get("title") or "").strip().lower())
-                  for v in seen.values() if v.get("last_seen") == today}
+    live_roles = {(v.get("company"), (v.get("title") or "").strip().lower()): url
+                  for url, v in seen.items() if v.get("last_seen") == today}
     closed, reopened = [], []
     for url, v in seen.items():
         # A row written before the source was stored falls back to the slug.
@@ -168,12 +168,12 @@ def close_missing(seen, answered, today):
                 v.pop("closure_evidence", None)
                 reopened.append(url)
             continue
-        # The same role listed again under a new URL is a move, not a closure.
-        if (v.get("company"), (v.get("title") or "").strip().lower()) in live_roles:
-            continue
         if not v.get("closed"):
             v["closed"] = today
             v["closure_evidence"] = {"current_board_read": True, "target_absent": True}
+            moved_to = live_roles.get((v.get("company"), (v.get("title") or "").strip().lower()))
+            if moved_to:
+                v["closure_evidence"]["moved_to"] = moved_to
             closed.append(url)
     return closed, reopened
 
