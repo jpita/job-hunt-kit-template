@@ -39,7 +39,7 @@ WATCH = [HERE / n for n in (
     "link-checks.json", "posting-reviews.json",
     "salary-boards.json", "salary-rates.json")] + [
     CODE / n for n in (
-        "report.py", "rules.py", "judge.py", "rank.py", "marks.py",
+        "report.py", "rules.py", "judge.py", "rank.py", "marks.py", "posting_url.py",
         "scan_agent_state.py", "salary_boards.py",
         "compensation.py", "salary_rates.py")] + [config.FILE]
 SERVE_HOST = getattr(config.S, "SERVE_HOST", "127.0.0.1")
@@ -58,6 +58,13 @@ REBUILD_INTERVAL = 30
 _mark_lock = threading.Lock()
 _refresh_lock = threading.Lock()
 _refresh_timer = None
+
+
+def other_spellings(url, saved):
+    """Marks on other spellings of one link, which would hide a reopened job again."""
+    job = report.job_identity(url)
+    return [u for u, item in saved.items()
+            if u != url and marks.is_handled(item) and report.job_identity(u) == job]
 
 
 def set_mark(url, *, context=None, **fields):
@@ -83,7 +90,11 @@ def set_mark(url, *, context=None, **fields):
                               for k in ('company', 'title')):
             if state == 'applied':
                 raise ValueError('Refresh the page and try marking Applied again')
-            return marks.set_fields(url, **fields)
+            entry = marks.set_fields(url, **fields)
+            if state == '':
+                for other in other_spellings(url, saved):
+                    marks.set_fields(other, state=state)
+            return entry
         variants = row.get('urls', variants)
         if not isinstance(variants, list) or any(not isinstance(u, str) or len(u) > 500
                 or not u.startswith(('https://', 'http://')) for u in variants):
@@ -103,6 +114,8 @@ def set_mark(url, *, context=None, **fields):
         else:
             targets.update(u for u, item in saved.items()
                            if item['state'] == 'wont' and report.job_identity(u) in identities)
+        if state == '':
+            targets.update(other_spellings(url, saved))
         entry = marks.set_fields(url, row=row, **fields)
         for other in sorted(targets - {url}):
             marks.set_fields(other, row=row, state=state)

@@ -1,6 +1,7 @@
 """Jobs must not come back, vanish or show as healthy when they should not."""
 import json
 import pathlib
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -21,6 +22,11 @@ class HolesCase(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = pathlib.Path(tmp.name)
+        # Lazy imports inside the scanner must find the modules loaded above.
+        modules = mock.patch.dict(sys.modules, {
+            "config": report.config, "report": report, "bodies": report.bodies})
+        modules.start()
+        self.addCleanup(modules.stop)
         self.board = self.root / "board-seen.json"
         self.google = self.root / "google-seen.json"
         for obj, name, value in (
@@ -73,6 +79,36 @@ class GroupedWontTests(HolesCase):
                 for url in ("https://a.example/1", "https://a.example/2")]
         self.assertEqual(len({report.role_identity(r) for r in rows}), 2)
         self.assertEqual(report.role_identity(rows[0]), ("https://a.example/1", ""))
+
+class LinkSpellingTests(HolesCase):
+    CLEAN = "https://jobs.smartrecruiters.com/Natixis/744-qa-engineer"
+
+    def test_one_link_has_one_identity(self):
+        for other in (self.CLEAN + "%23", self.CLEAN + "#", self.CLEAN + "?lang=es",
+                      self.CLEAN + "?utm_source=x",
+                      self.CLEAN.replace("Natixis", "natixis")):
+            self.assertEqual(report.job_identity(other), report.job_identity(self.CLEAN), other)
+        self.assertNotEqual(report.job_identity("https://a.example/jobs?gh_jid=1"),
+                            report.job_identity("https://a.example/jobs?gh_jid=2"))
+        self.assertNotEqual(report.job_identity("https://a.example/careers#/job/1"),
+                            report.job_identity("https://a.example/careers#/job/2"))
+
+    def test_mark_covers_the_other_spelling_and_shows_it_once(self):
+        dirty = self.CLEAN + "%23"
+        self.write_board({self.CLEAN: listing(), dirty: listing(title="QA Engineer II")})
+        marks.set_fields(self.CLEAN, state="wont")
+        rows = report.load(dashboard=True)
+        self.assertEqual([(r["url"], r["state"], r["bucket"]) for r in rows],
+                         [(self.CLEAN, "wont", "handled")])
+        self.assertEqual(rows[0]["variants"], [dirty])
+        self.assertEqual({r["url"] for r in report.load()}, {self.CLEAN, dirty})
+
+    def test_reopen_clears_the_mark_on_the_other_spelling(self):
+        dirty = self.CLEAN + "%23"
+        self.write_board({self.CLEAN: listing()})
+        marks.set_fields(dirty, state="wont")
+        serve.set_mark(self.CLEAN, state="")
+        self.assertFalse(marks.is_handled(marks.load()[dirty]))
 
 
 if __name__ == "__main__":

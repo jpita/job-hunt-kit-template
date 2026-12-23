@@ -39,6 +39,12 @@ def remember(urls):
     storage.write_json(STATE, sorted(urls), indent=1)
 
 
+def group_urls(row):
+    """Every link of one role, including other spellings of one posting."""
+    return [url for x in [row] + row["dupes"]
+            for url in [x["url"], *x.get("variants", ())]]
+
+
 def failures():
     """Which sources did not complete, in words."""
     out = []
@@ -99,8 +105,10 @@ def main():
         r for r in rows if r["bucket"] in WORTH and not report.is_jobgether(r) and not r.get("state")
         and r.get("mark") != "bad" and not r.get("agent_pending")
         and not r.get("application_warning")])
+    # A link spelled another way is the same job, so it was already announced.
+    told = {report.job_identity(url) for url in seen}
     fresh = [r for r in groups if not any(
-        x["url"] in seen for x in [r] + r["dupes"])]
+        report.job_identity(url) in told for url in group_urls(r))]
 
     lines = []
     if fresh:
@@ -126,7 +134,7 @@ def main():
         print("  --dry, nothing sent")
         return
     if notify(title, body):
-        remember(seen | {x["url"] for r in fresh for x in [r] + r["dupes"]})
+        remember(seen | {url for r in fresh for url in group_urls(r)})
 
 
 if __name__ == "__main__":

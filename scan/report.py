@@ -12,7 +12,7 @@ Nothing is hidden. Every job either scanner saw appears here, tagged with where
 it came from and the day it first showed up.
 """
 import datetime, html, json, pathlib, re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 import bodies
@@ -23,6 +23,7 @@ import config
 
 import judge
 import marks as feedback
+from posting_url import posting_url
 import rank
 import review_decisions
 import rule_reports
@@ -188,8 +189,29 @@ def bucket_of(hard, soft):
     return judge.bucket_for(hard, soft)
 
 
+TRACKING = re.compile(r"utm_\w+|hss_channel|gh_src|jobboardsource|lang|language|hl|ref|source", re.I)
+# These job sites read the employer name in the path without regard to case.
+ANY_CASE_HOSTS = ("jobs.ashbyhq.com", "jobs.lever.co", "jobs.smartrecruiters.com")
+
+
+def plain_url(url):
+    """One spelling of a posting link: no tracking query, suffix or slug case."""
+    parts = urlsplit(posting_url(url))
+    host = parts.netloc.lower()
+    path = parts.path
+    if host in ANY_CASE_HOSTS:
+        slug, slash, rest = path.lstrip("/").partition("/")
+        path = "/" + slug.lower() + slash + rest
+    query = parts.query
+    pairs = parse_qsl(query, keep_blank_values=True)
+    if any(TRACKING.fullmatch(key) for key, _ in pairs):
+        query = urlencode([(k, v) for k, v in pairs if not TRACKING.fullmatch(k)])
+    return parts._replace(netloc=host, path=path, query=query).geturl()
+
+
 def job_identity(url):
-    """Treat Greenhouse's old and new hosts as the same posting."""
+    """Treat every spelling of one link, and both Greenhouse hosts, as one posting."""
+    url = plain_url(url)
     m = re.match(
         r"https://(?:job-)?boards(?:\.eu)?\.greenhouse\.io/([^/]+)/jobs/(\d+)(?:[/?#]|$)",
         url, re.I)
@@ -253,9 +275,14 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
     """Merge history, saved reviews and, when requested, discovered postings."""
     marks = feedback.load()
     marks_by_job = {}
+    # A mark you made beats a filter verdict, and a newer mark beats an older one.
+    def weight(mark):
+        return (feedback.is_handled(mark), mark.get("state") != "luna_filtered",
+                mark.get("date", ""))
+
     for url, mark in marks.items():
         key = job_identity(url)
-        if key not in marks_by_job or feedback.is_handled(mark):
+        if key not in marks_by_job or weight(mark) >= weight(marks_by_job[key]):
             marks_by_job[key] = mark
     rows = {}
 
@@ -510,8 +537,30 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
                 and (rank.HOME.search(r['loc']) or rank.WORLDWIDE.search(r['loc']))):
             r['soft'].insert(0, r['loc'])
             r['bucket'] = HOME_REMOTE_BUCKET
-    return [r for r in rows.values() if not r.get('source_section')
-            or r['url'] in active_sources or r.get('agent_pending') or r['bucket'] in REJECTED]
+    return one_per_posting([r for r in rows.values() if not r.get('source_section')
+                            or r['url'] in active_sources or r.get('agent_pending')
+                            or r['bucket'] in REJECTED])
+
+
+def one_per_posting(rows):
+    """Show a posting once when its sources spell the link differently."""
+    found = {}
+    for r in rows:
+        found.setdefault(job_identity(r['url']), []).append(r)
+    out = []
+    for same in found.values():
+        same.sort(key=lambda r: (not r.get('state'), r['bucket'] == 'failed', bool(r.get('agent_pending')),
+                                 'boards' not in r['sources'], len(r['url'])))
+        head = same[0]
+        if len(same) > 1:
+            head['sources'] = set().union(*(r['sources'] for r in same))
+            head['first_seen'] = min((r['first_seen'] for r in same if r['first_seen']),
+                                     default=head['first_seen'])
+            head['variants'] = [r['url'] for r in same[1:]]
+            for key in ('pay', 'salary'):
+                head[key] = head.get(key) or next((r[key] for r in same if r.get(key)), head.get(key))
+        out.append(head)
+    return out
 
 
 CSS = r"""

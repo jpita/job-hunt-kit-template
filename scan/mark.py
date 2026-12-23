@@ -47,6 +47,12 @@ def main():
         fields["note"] = note
 
     entry = marks.set_fields(url, **fields)
+    if cmd == "open":
+        import report
+        job = report.job_identity(url)
+        for other, stored in marks.load().items():
+            if other != url and marks.is_handled(stored) and report.job_identity(other) == job:
+                marks.set_fields(other, state="")
     print(f'{cmd}: {url}')
     print(f'  verdict={entry["verdict"] or "-"} state={entry["state"] or "-"}')
 
