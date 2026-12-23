@@ -1,0 +1,79 @@
+"""Jobs must not come back, vanish or show as healthy when they should not."""
+import json
+import pathlib
+import tempfile
+import unittest
+from unittest import mock
+
+import scan_fixture
+
+marks, report, serve, review_decisions, rule_reports, scan_agent_state = scan_fixture.load(
+    "marks", "report", "serve", "review_decisions", "rule_reports", "scan_agent_state")
+
+
+def listing(**fields):
+    return {**dict(company="circle", title="Senior Quality Engineer",
+                   blocked=[], check=[], date="2026-10-07"), **fields}
+
+
+class HolesCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        self.board = self.root / "board-seen.json"
+        self.google = self.root / "google-seen.json"
+        for obj, name, value in (
+                (report, "HERE", self.root), (report, "BOARD", self.board),
+                (report, "GOOGLE", self.google), (report, "LINKEDIN", False),
+                (report, "HOME_REMOTE_BUCKET", ""), (marks, "F", self.root / "feedback.json"),
+                (scan_agent_state, "F", self.root / "agent-check-pending.json")):
+            self.patch(obj, name, value)
+        self.patch(review_decisions, "load", mock.Mock(return_value={}))
+        self.patch(rule_reports, "load", mock.Mock(return_value=[]))
+        self.patch(report.bodies, "load", mock.Mock(return_value={}))
+        self.patch(report.salary_rates, "load", mock.Mock(return_value={}))
+
+    def patch(self, obj, name, value):
+        patcher = mock.patch.object(obj, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_board(self, data):
+        self.board.write_text(json.dumps(data))
+
+
+class GroupedWontTests(HolesCase):
+    def setUp(self):
+        super().setUp()
+        self.urls = ["https://jobs.ashbyhq.com/circle/" + str(i) for i in range(3)]
+        self.other = "https://jobs.ashbyhq.com/other/1"
+        self.write_board({**{u: listing() for u in self.urls}, self.other: listing(company="other")})
+        self.context = dict(company="circle", title="Senior Quality Engineer",
+                            state="", urls=self.urls)
+
+    def test_wont_and_reopen_reach_every_url_of_the_group(self):
+        serve.set_mark(self.urls[0], context=self.context, state="wont")
+        saved = marks.load()
+        self.assertEqual([saved[u]["state"] for u in self.urls], ["wont"] * 3)
+        self.assertNotIn(self.other, saved)
+        serve.set_mark(self.urls[0], context={**self.context, "state": "wont"}, state="")
+        self.assertEqual([marks.load()[u]["state"] for u in self.urls], [""] * 3)
+
+    def test_wont_keeps_an_applied_variant(self):
+        marks.set_fields(self.urls[2], row=dict(company="circle", title="Senior Quality Engineer"),
+                         state="applied")
+        serve.set_mark(self.urls[0], context=self.context, state="wont")
+        self.assertEqual(marks.load()[self.urls[2]]["state"], "applied")
+        self.assertEqual(marks.load()[self.urls[1]]["state"], "wont")
+
+    def test_unnamed_employers_are_not_one_role(self):
+        rows = [dict(company=name, title="QA Engineer", url=url)
+                for name in ("Not stated", "Não informada")
+                for url in ("https://a.example/1", "https://a.example/2")]
+        self.assertEqual(len({report.role_identity(r) for r in rows}), 2)
+        self.assertEqual(report.role_identity(rows[0]), ("https://a.example/1", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

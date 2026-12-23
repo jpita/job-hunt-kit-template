@@ -61,10 +61,10 @@ _refresh_timer = None
 
 
 def set_mark(url, *, context=None, **fields):
-    """Apply/reopen the grouped application while retaining individual notes."""
+    """Apply, pass on or reopen a grouped role while retaining individual notes."""
     with _mark_lock:
         state = fields.get('state')
-        if state not in ('applied', ''):
+        if state not in ('applied', 'wont', ''):
             return marks.set_fields(url, **fields)
         saved = marks.load()
         row = context if isinstance(context, dict) else None
@@ -94,12 +94,15 @@ def set_mark(url, *, context=None, **fields):
                    and (report.job_identity(u) in identities
                         or (item.get('application') and report.role_identity(item['application']) == role))}
         targets = {url}
-        if state == 'applied':
+        if state in ('applied', 'wont'):
             protected = {report.job_identity(u) for u, item in saved.items()
                          if item['state'] in ('applied', 'wont')}
             targets.update(u for u in variants if report.job_identity(u) not in protected)
         elif saved.get(url, {}).get('state') != 'wont' and row.get('state') != 'wont':
             targets.update(applied)
+        else:
+            targets.update(u for u, item in saved.items()
+                           if item['state'] == 'wont' and report.job_identity(u) in identities)
         entry = marks.set_fields(url, row=row, **fields)
         for other in sorted(targets - {url}):
             marks.set_fields(other, row=row, state=state)

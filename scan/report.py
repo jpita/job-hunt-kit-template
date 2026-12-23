@@ -196,9 +196,13 @@ def job_identity(url):
     return ("greenhouse", m.group(1).lower(), m.group(2)) if m else ("url", url)
 
 
+UNKNOWN_COMPANIES = ("", "?", "not stated", "não informada")
+
+
 def role_identity(row):
     """Use the same role boundary for duplicate display and applications."""
-    if row.get("url") and (not row["title"].strip() or row["company"].strip() in ("", "?")):
+    if row.get("url") and (not row["title"].strip()
+                           or row["company"].strip().casefold() in UNKNOWN_COMPANIES):
         return (row["url"], "")
     return (row["company"].strip().casefold(),
             " ".join(row["title"].casefold().split()))
