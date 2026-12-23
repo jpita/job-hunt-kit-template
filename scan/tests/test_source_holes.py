@@ -37,6 +37,7 @@ os.environ.setdefault("JOB_SCAN_AGENT", "claude")
 
 import google_scan
 import harvest
+import linkedin_scan
 import review_decisions
 import scan_agent_state
 
@@ -248,6 +249,26 @@ class HarvestFailureTests(unittest.TestCase):
             lambda number: [] if number == 2 else [lever(number)])
         self.assertEqual(code, 0)
         self.assertEqual(checkpoints, ["1.json", "3.json"])
+
+
+def linkedin_job(number):
+    return dict(url=f"https://www.linkedin.com/jobs/view/{number}/", title="Role",
+                company="Example", evidence="Remote", posted="")
+
+
+class LinkedInSearchTests(unittest.TestCase):
+    def test_a_failed_search_does_not_stop_the_later_ones(self):
+        def listing(url):
+            if url == "first":
+                raise ValueError("timed out")
+            return [linkedin_job(2)]
+
+        with mock.patch.object(linkedin_scan, "SEARCHES", ["first", "second"]), \
+             mock.patch.object(linkedin_scan.chrome_bridge, "connected", contextlib.nullcontext), \
+             mock.patch.object(linkedin_scan, "read_listing", side_effect=listing):
+            result = linkedin_scan.read_jobs()
+        self.assertEqual(result["items"], [linkedin_job(2)])
+        self.assertEqual(result["status"], "timed out")
 
 
 if __name__ == "__main__":

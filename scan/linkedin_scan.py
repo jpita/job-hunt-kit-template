@@ -39,15 +39,15 @@ def read_listing(url):
 
 
 def read_jobs():
-    jobs = {}
+    jobs, errors = {}, []
     with chrome_bridge.connected():
         for search in SEARCHES:
             try:
                 jobs.update((job['url'], job) for job in read_listing(search))
             except (ValueError, chrome_bridge.Unavailable) as error:
-                return {'status': str(error), 'items': list(jobs.values())}
-    return {'status': 'ok' if jobs else 'LinkedIn Chrome search returned no jobs',
-            'items': list(jobs.values())}
+                errors.append(str(error))
+    status = '; '.join(dict.fromkeys(errors)) or ('ok' if jobs else 'LinkedIn Chrome search returned no jobs')
+    return {'status': status, 'items': list(jobs.values())}
 
 
 def read_feed():
