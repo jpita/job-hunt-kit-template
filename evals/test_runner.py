@@ -51,12 +51,12 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(len(data['rows']), 16)
         self.assertEqual(len({r['model'] for r in data['rows']}), 8)
         overview = render_overview(data)
-        self.assertEqual(sum(line.startswith('| ') for line in overview.splitlines()), 17)
-        for row in data['rows']:
-            self.assertIn(f"`{row['model']}`", overview)
+        self.assertIn('evals/BENCHMARKS.md', overview)
+        self.assertNotIn('| Experiment |', overview)
         readme = (root.parent / 'README.md').read_text()
         generated = README_START + readme.split(README_START, 1)[1].split(README_END, 1)[0] + README_END
         self.assertEqual(generated, overview)
+        self.assertNotIn('| Experiment |', readme.split('## Start', 1)[0])
 
 
 if __name__ == '__main__':

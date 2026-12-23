@@ -40,62 +40,11 @@ README_END = '<!-- END GENERATED EVAL RESULTS -->'
 
 
 def render_overview(data):
-    lines = [README_START, '', '## Agent evaluations', '',
-             'These experiments tested whether command-line AI agents could assign documents '
-             'to predefined categories, follow a classification policy and cite supporting text. '
-             'The table contains 16 recorded results across eight model IDs, measured '
-             '8-9 October 2026.', '',
-             'Each row summarizes one agent configuration. Most configurations classified ten '
-             'documents; batch tests classified eight, and compatibility checks classified one. '
-             'The source documents and personal policy are private. The reusable '
-             '[eval template](evals/README.md) includes a separate synthetic support-ticket '
-             'dataset; the scores below were not measured on that example.', '',
-             '**Reading the table:** Reasoning is the requested level of model deliberation. '
-             'Category matches compares answers with predefined expected labels. Valid answers '
-             'passed the experiment\'s response-format and evidence checks. A score of 10/10 '
-             'means ten out of ten documents. Time, tokens and cost are totals for the row.', '',
-             'Compare configurations using the same experiment and reasoning setting. '
-             'The experiments used different prompts and grading rules; the tools also supplied '
-             'different system instructions, cache behavior and internal model calls. '
-             'This measures complete agent workflows, rather than model performance in isolation.', '',
-             '| Experiment | Agent / model | Reasoning | Category matches | Valid answers | Total time (s) | Input tokens | Output tokens | Estimated cost (USD) |',
-             '|---|---|---|---:|---:|---:|---:|---:|---|']
-    names = {'shared-ids-high': 'Evidence references', 'verified-low': 'Verified request settings',
-             'initial-low': 'Custom prompt', 'initial-high': 'Custom prompt',
-             'shared-quotes-high': 'Supporting quotations',
-             'exploratory-batches': 'Batch classification',
-             'one-case-smoke': 'Single-document check'}
-    for cohort in GROUPS:
-        for r in data['rows']:
-            if r['cohort'] != cohort:
-                continue
-            ratio = lambda value: 'not scored' if value is None else f"{value}/{r['cases']}"
-            cost = 'unknown'
-            if r['cost_usd'] is not None:
-                basis = {'cli-estimate': 'CLI estimate', 'token-rate-estimate': 'rate estimate',
-                         'legacy-rate-estimate-unverified': 'unverified legacy estimate'}[r['cost_basis']]
-                cost = f"${r['cost_usd']:.6f} ({basis})"
-            elif r.get('premium_requests') is not None:
-                cost = f"{r['premium_requests']} premium request; USD unknown"
-            lines.append(f"| {names[cohort]} | {r['provider']} / `{r['model']}` | "
-                         f"{r['reasoning_effort']} | {ratio(r['category_correct'])} | "
-                         f"{ratio(r['valid_outputs'])} | {r['seconds']:.3f} | "
-                         f"{r['input_tokens']:,} | {r['output_tokens']:,} | {cost} |")
-    lines += ['', 'Tokens are the provider-reported units of input and generated text, including '
-              'the agent tool\'s own instructions and internal calls. A CLI estimate is reported '
-              'by the command-line tool; a rate estimate applies published token prices to '
-              'recorded usage. Neither is a settled bill. Unknown subscription costs do not mean '
-              'the service is free. Copilot reported a premium-request unit rather than dollars.', '',
-              '**Correct answers still need a reliable integration.** DeepSeek Pro produced '
-              'ten valid, correctly categorized answers, but its command-line tool reported '
-              'successful completion for only four. Flash produced a correct answer but reported '
-              'failure and included extra prose. The batch Haiku test matched category labels '
-              'but included unsupported evidence. The quotation experiment counted a category '
-              'match only after evidence validation. The detailed report explains these '
-              'grading differences and the remaining limitations.', '',
-              '[Full results, cache/reasoning tokens and methodology](evals/BENCHMARKS.md) · '
-              '[Reusable eval template](evals/README.md)', '', README_END]
-    return '\n'.join(lines)
+    return '\n'.join([
+        README_START, '',
+        'Historical agent scores live in [evals/BENCHMARKS.md](evals/BENCHMARKS.md). '
+        'The reusable eval template is [evals/README.md](evals/README.md).',
+        '', README_END])
 
 
 def render(data):
