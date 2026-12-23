@@ -167,6 +167,19 @@ def closure_evidence(row, page=None):
     return None
 
 
+def removal_proof(url):
+    """What the posting's own page says when the posting is gone. A redirect is not proof."""
+    status, final, page = g.fetch_page(url)
+    requested, resolved = urlsplit(url), urlsplit(final)
+    if (status == 200 and requested.hostname == resolved.hostname == "jobs.ashbyhq.com"
+            and requested.path.rstrip("/") == resolved.path.rstrip("/")
+            and re.search(r'"posting"\s*:\s*null', page)):
+        return {"page_read_closed": True, "url": final, "quote": '"posting": null'}
+    if g.desktop_removed(url, final):
+        return {"page_read_closed": True, "url": final, "quote": "explicit removal message"}
+    return None
+
+
 def check(row):
     """Return the status, working link and closure evidence for one row.
 
@@ -203,8 +216,12 @@ def check(row):
     evidence = closure_evidence(row)
     if evidence:
         return 'closed', '', evidence
-    if state == "closed" and g.fetch_page(row["url"])[0] in (404, 410):
-        return "closed", "", {"page_read_closed": True}
+    if state == "closed":
+        if g.fetch_page(row["url"])[0] in (404, 410):
+            return "closed", "", {"page_read_closed": True}
+        evidence = removal_proof(row["url"])
+        if evidence:
+            return "closed", "", evidence
     return "unknown", "", None
 
 

@@ -172,5 +172,22 @@ class VerificationResultTests(unittest.TestCase):
                     self.assertEqual(record['why'], '2 of 3 rows could not be checked (2 timed out)')
 
 
+class RemovalProofTests(unittest.TestCase):
+    URL = 'https://jobs.ashbyhq.com/example/00000000-0000-0000-0000-000000000001'
+
+    def check(self, final, markup):
+        with mock.patch.dict(verify.g.FETCH, {'ashby': lambda *_: None}), \
+                mock.patch.object(verify.g, 'page_state', return_value=(200, final, markup, '')), \
+                mock.patch.object(verify.g, 'desktop_removed', return_value=False):
+            return verify.check(dict(url=self.URL, company='example', title='Role'))
+
+    def test_an_ashby_page_with_no_posting_is_closed_and_a_redirect_is_not(self):
+        gone = '<title>Jobs</title>\nwindow.__appData = {"posting": null}'
+        status, link, evidence = self.check(self.URL, gone)
+        self.assertEqual((status, link, evidence['quote']), ('closed', '', '"posting": null'))
+        board = 'https://jobs.ashbyhq.com/example'
+        self.assertEqual(self.check(board, gone), ('unknown', '', None))
+
+
 if __name__ == '__main__':
     unittest.main()
