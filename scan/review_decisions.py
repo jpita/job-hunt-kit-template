@@ -5,10 +5,12 @@ import re
 
 import config
 import rules
+import storage
 
 F = config.STATE / "review-decisions.json"
 PREFIX = "reviewed classification: "
 BUCKETS = {"clean", "check", "level", "country", "blocked", "notqa", "onsite"}
+KEPT = 6
 
 
 def identity(url):
@@ -36,6 +38,28 @@ def load():
         return {}
 
 
+def prints(item):
+    """The text a review stands for: as the reviewer read it, and as the scans save it."""
+    item = item or {}
+    return {value for value in (item.get("fingerprint"), *(item.get("scan_fingerprints") or ())) if value}
+
+
+def covers(item, job):
+    return fingerprint(job) in prints(item)
+
+
+def accept(url, scan_prints):
+    """Record scan text that was saved while the posting still read as it did in the review."""
+    store = load()
+    item = store.get(identity(url))
+    new = sorted(set(scan_prints) - prints(item)) if item else []
+    if not new:
+        return False
+    item["scan_fingerprints"] = [*(item.get("scan_fingerprints") or ()), *new][-KEPT:]
+    storage.write_json(F, store, indent=1)
+    return True
+
+
 def match(job):
     url = job.get("url")
     if not url:
@@ -46,7 +70,7 @@ def match(job):
         item["soft"] = [PREFIX + rules.canonical_bucket(reason[len(PREFIX):])
                         if reason.startswith(PREFIX) else reason
                         for reason in item["soft"]]
-    if item.get("bucket") in BUCKETS and item.get("fingerprint") == fingerprint(job):
+    if item.get("bucket") in BUCKETS and covers(item, job):
         if (item["bucket"] == "country"
                 and item.get("geography_policy") != rules.GEOGRAPHY_POLICY
                 and rules.new_european_scope(job)):

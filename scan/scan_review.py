@@ -263,9 +263,13 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
     if bucket != 'closed':
         store = review_decisions.load()
         cache = bodies.load()
+        scanned = {review_decisions.fingerprint(bodies.as_job(key, cache[key])) for key in aliases
+                   if ((cache.get(key) or {}).get('body') or '').strip()}
         for key in aliases:
             reviewed_job = {**job, 'url':key}
-            store[review_decisions.identity(key)] = dict(fingerprint=review_decisions.fingerprint(reviewed_job),
+            reviewed = review_decisions.fingerprint(reviewed_job)
+            store[review_decisions.identity(key)] = dict(fingerprint=reviewed,
+                scan_fingerprints=sorted(scanned - {reviewed})[-review_decisions.KEPT:],
                 bucket=bucket, hard=[], soft=soft, geography_policy=GEOGRAPHY_POLICY,
                 luna_review_version=review_version, date=today, **{k:v for k,v in decision.items() if k != 'bucket'})
             bodies.put(cache, key, reviewed_job)
@@ -346,7 +350,7 @@ def review(url, *, dry_run=False, force=False, evidence=None):
     cached = review_decisions.load().get(review_decisions.identity(url)) or {}
     cache_hit = not force and access == 'live' and cached.get('luna_review_version') == VERSION \
         and cached.get('geography_policy') == GEOGRAPHY_POLICY \
-        and cached.get('fingerprint') == review_decisions.fingerprint(job)
+        and review_decisions.covers(cached, job)
     if cache_hit:
         decision = {k:cached[k] for k in ('bucket','location_eligible','software_qa','arrangement',
                     'legal_restriction','reason','evidence_ids','evidence','model','reasoning_effort')}

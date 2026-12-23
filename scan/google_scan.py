@@ -607,9 +607,8 @@ def main(read_link=read_posting):
         unread = row['bucket'] == 'failed' or row['url'] in unverified_closed
         review = reviews.get(key) or {}
         if review.get('bucket') and review.get('access_status') not in ('unread', 'partial'):
-            fingerprint = review.get('fingerprint')
-            unchanged = (not row.get('closed') and fingerprint and row['url'] in store
-                         and review_decisions.fingerprint(bodies.as_job(row['url'], store[row['url']])) == fingerprint)
+            unchanged = (not row.get('closed') and row['url'] in store
+                         and review_decisions.covers(review, bodies.as_job(row['url'], store[row['url']])))
             if unread or unchanged:
                 old = pending.get(key, {})
                 if old.get('reason') == incomplete_reason and not old.get('recheck') and old.get('status') == 'pending':

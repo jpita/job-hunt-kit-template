@@ -48,6 +48,37 @@ class ReviewedClassificationTests(unittest.TestCase):
                 self.assertIsNone(reviews.match(changed))
                 self.assertEqual(judge.judge(changed)[0], "clean")
 
+    def test_a_review_stands_for_the_page_text_and_for_the_scan_text(self):
+        url = "https://jobs.lever.co/example/00000000-0000-0000-0000-000000000001"
+        page = dict(url=url, title="QA Engineer", loc="Remote", remote=True,
+                    body="Back to jobs QA Engineer Remote Apply Test software. Submit application")
+        scan = {**page, "body": "Test software."}
+        edited = {**page, "body": "Test software in the Berlin office."}
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "reviews.json"
+            path.write_text(json.dumps({reviews.identity(url): dict(
+                fingerprint=reviews.fingerprint(page), bucket="clean", hard=[], soft=[reviews.PREFIX + "clean"])}))
+            with mock.patch.object(reviews, "F", path):
+                self.assertTrue(reviews.match(page))
+                self.assertIsNone(reviews.match(scan))
+                self.assertTrue(reviews.accept(url, [reviews.fingerprint(scan)]))
+                self.assertFalse(reviews.accept(url, [reviews.fingerprint(scan), reviews.fingerprint(page)]))
+                self.assertFalse(reviews.accept("https://jobs.lever.co/example/unknown", ["x"]))
+                saved = reviews.load()[url]
+                self.assertEqual(saved["scan_fingerprints"], [reviews.fingerprint(scan)])
+                self.assertEqual(saved["fingerprint"], reviews.fingerprint(page))
+                self.assertEqual(reviews.match(scan)["bucket"], "clean")
+                self.assertEqual(judge.judge(scan)[0], "clean")
+                self.assertTrue(reviews.match(page))
+                self.assertIsNone(reviews.match(edited))
+                self.assertFalse(reviews.covers(None, scan))
+                self.assertFalse(reviews.covers({}, scan))
+                for number in range(reviews.KEPT + 3):
+                    reviews.accept(url, [f"print-{number:02d}"])
+                kept = reviews.load()[url]["scan_fingerprints"]
+                self.assertEqual(len(kept), reviews.KEPT)
+                self.assertEqual(kept[-1], f"print-{reviews.KEPT + 2:02d}")
+
     def test_greenhouse_alias_and_html_formatting_do_not_lose_review(self):
         old = dict(url="https://boards.greenhouse.io/example/jobs/12345",
                    title="QA Engineer", loc="Brazil", body="<p>Test software.</p>")

@@ -181,6 +181,16 @@ def inventory():
              for key, entry in snapshots.items()}, representatives, cache)
 
 
+def saved_prints(cache):
+    """The scan text on disk for each posting, under every link it has."""
+    found = {}
+    for url, item in cache.items():
+        if (item.get('body') or '').strip():
+            found.setdefault(scan_agent_state.identity(url), set()).add(
+                review_decisions.fingerprint(bodies.as_job(url, item)))
+    return found
+
+
 def snapshot(path):
     records, _, _ = inventory()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -426,7 +436,17 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                            (*CLAUDE_MODELS.values(), CODEX_MODEL))}
     current, rows, cache = inventory()
     pending = scan_agent_state.load(strict=True)
-    changed = {key for key, value in current.items() if baseline['jobs'].get(key) != value}
+    decisions = review_decisions.load()
+    scanned = saved_prints(cache)
+
+    def reviewed_as_saved(key, value):
+        # The reviewer and the scans read one posting as different text; only new text is a change.
+        old = baseline['jobs'].get(key)
+        return bool(old and old.get('closed') == value['closed'] and scanned.get(key)
+                    and set(value['fingerprints']) <= review_decisions.prints(decisions.get(key)))
+
+    changed = {key for key, value in current.items()
+               if baseline['jobs'].get(key) != value and not reviewed_as_saved(key, value)}
     forced = {scan_agent_state.identity(u) for u in urls or ()} & rows.keys() if recheck else set()
     changed.update(forced)
     forced.update(k for k, item in pending.items() if item.get('recheck'))
@@ -436,7 +456,6 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                    and (key not in changed or baseline['jobs'].get(key, {}).get('closed') == [False]))}
     pending = {key: item for key, item in pending.items() if key not in settled}
     # Existing automated reviews expire when the shared skill/policy changes.
-    decisions = review_decisions.load()
     for key, row in rows.items():
         previous = decisions.get(review_decisions.identity(row['url'])) or {}
         # Migrate existing unresolved reviews once through the same Chrome path.
@@ -540,6 +559,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 raise ValueError(assessed['error'])
             source, value = assessed['source'], assessed['value']
             if value is None:
+                review_decisions.accept(url, scanned.get(key, ()))
                 pending.pop(key)
                 scan_agent_state.save(pending)
                 counts['cached'] += 1

@@ -187,6 +187,77 @@ class DailyConfirmationTests(unittest.TestCase):
         call.assert_not_called()
         self.assertEqual(result['cached'], 1)
 
+    PAGE = 'Back to jobs Senior QA Engineer Apply Build automated software tests. Remote LATAM hiring. Submit application'
+
+    def run_with_page(self, text, classifier=None):
+        """A review that reads the posting page, as the Chrome reader does, and not the scan text."""
+        def read(row, *_arguments, **_options):
+            return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
+                    'job': dict(url=row['url'], title=row['title'], company='example', loc=row.get('loc', ''),
+                                country='', remote=True, body=text)}
+        with mock.patch.object(agent, 'prepare_source', side_effect=read) as reader:
+            result, call = self.run_check(classifier)
+        return result, call, reader
+
+    def next_day(self, **scan):
+        agent.snapshot(self.before)
+        return self.add(**scan)
+
+    def test_a_job_reviewed_from_its_page_is_not_queued_when_the_scan_saves_its_own_text(self):
+        scan = self.add()
+        result, call, reader = self.run_with_page(self.PAGE)
+        self.assertEqual((call.call_count, reader.call_count, result['reviewed']), (1, 1, 1))
+        saved = review_decisions.load()[self.url]
+        self.assertEqual(saved['scan_fingerprints'], [review_decisions.fingerprint(scan)])
+        self.assertNotEqual(saved['fingerprint'], review_decisions.fingerprint(scan))
+        for _day in range(3):
+            self.next_day()
+            result, call, reader = self.run_with_page(self.PAGE)
+            self.assertEqual((call.call_count, reader.call_count), (0, 0))
+            self.assertEqual((result['reviewed'], result['cached'], result['pending']), (0, 0, 0))
+            row = report.load()[0]
+            self.assertEqual(row['bucket'], 'clean')
+            self.assertNotIn('refresh', ' '.join(row['soft']))
+        self.assertEqual(state.load(), {})
+
+    def test_an_edit_of_a_reviewed_job_is_still_reviewed_again(self):
+        self.add()
+        self.run_with_page(self.PAGE)
+        self.next_day(loc='Remote Germany', body='Changed: software QA for candidates in Germany only.')
+        result, call, reader = self.run_with_page(self.PAGE.replace('LATAM', 'Germany'),
+                                                  lambda source, *_: self.output(source, 'country'))
+        self.assertEqual((call.call_count, reader.call_count, result['archived']), (1, 1, 1))
+
+    def test_a_review_saved_before_this_change_is_settled_by_one_page_read(self):
+        scan = self.add()
+        self.run_with_page(self.PAGE)
+        store = review_decisions.load()
+        del store[self.url]['scan_fingerprints']
+        review_decisions.F.write_text(json.dumps(store))
+        self.next_day()
+        self.assertIn('refresh', ' '.join(report.load()[0]['soft']))
+        result, call, reader = self.run_with_page(self.PAGE)
+        self.assertEqual((call.call_count, reader.call_count, result['cached']), (0, 1, 1))
+        self.assertEqual(review_decisions.load()[self.url]['scan_fingerprints'],
+                         [review_decisions.fingerprint(scan)])
+        self.assertNotIn('refresh', ' '.join(report.load()[0]['soft']))
+        self.next_day()
+        result, call, reader = self.run_with_page(self.PAGE)
+        self.assertEqual((call.call_count, reader.call_count, result['cached']), (0, 0, 0))
+
+    def test_a_review_saved_before_this_change_is_reviewed_again_when_the_page_changed(self):
+        self.add()
+        self.run_with_page(self.PAGE)
+        store = review_decisions.load()
+        del store[self.url]['scan_fingerprints']
+        review_decisions.F.write_text(json.dumps(store))
+        self.next_day()
+        result, call, reader = self.run_with_page(self.PAGE + ' New: weekly on-call.')
+        self.assertEqual((call.call_count, reader.call_count, result['cached']), (1, 1, 0))
+        self.next_day()
+        result, call, reader = self.run_with_page(self.PAGE + ' New: weekly on-call.')
+        self.assertEqual((call.call_count, reader.call_count), (0, 0))
+
     def test_confirmed_exclusion_goes_to_luna_filtered_not_manual_wont(self):
         self.add(loc='Remote Germany')
         marks.set_fields(self.url, verdict='good', note='My personal note')

@@ -372,7 +372,7 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
                 host = urlsplit(url).hostname or ""
                 if host.endswith(".gupy.io"):
                     r["company"] = host.split(".")[0]
-            same = (item.get("fingerprint") == review_decisions.fingerprint(job)
+            same = (review_decisions.covers(item, job)
                     and item.get("geography_policy") == rules.GEOGRAPHY_POLICY)
             bucket = item["bucket"] if same else "check"
             reason = item.get("reason") or f"{REVIEW_NAME}"
