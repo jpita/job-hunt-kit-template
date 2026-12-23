@@ -71,7 +71,7 @@ def scan():
     feed = []
     role = re.compile(config.ROLE_GATE.pattern, re.I) if config.ROLE_GATE.pattern else None
     hidden = [re.escape(name) for name in (getattr(config.S, 'HIDE_AGGREGATORS', ()) or ()) if name]
-    skip = re.compile('|'.join([*hidden, r'hybrid', r'híbrido', r'on-site', r'on site', r'presencial', r'course', r'curso']), re.I)
+    skip = re.compile('|'.join([*hidden, r'hybrid', r'híbrido', r'on-site', r'on site', r'presencial', r'\bcourses?\b', r'\bcursos?\b']), re.I)
     remote = re.compile(r'\b(?:remote|remoto|remota|worldwide|anywhere)\b', re.I)
     for item in data['linkedin_feed']['items']:
         text = item.pop('text', item.get('evidence') or '')

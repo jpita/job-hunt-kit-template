@@ -604,7 +604,7 @@ if (['www.linkedin.com', 'linkedin.com'].includes(location.hostname) && (jobs ||
     const add = (type, id, text) => {
       if (text.length < 40 || items.has(id)) return;
       items.set(id, {url: 'https://www.linkedin.com/feed/update/urn:li:' + type + ':' + id + '/',
-        title: text.slice(0, 100), evidence: text.slice(0, 300), posted: ''});
+        title: text.slice(0, 100), evidence: text.slice(0, 300), text: text.slice(0, 2500), posted: ''});
     };
     const postText = element => clean(element?.innerText).replace(/https?:\/\/\S+/g, '');
     for (let i = 0; i < 8 && !document.querySelector(postLinks + ', ' + cards); i++) await S(500);

@@ -36,6 +36,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 os.environ.setdefault("JOB_SCAN_AGENT", "claude")
 
+import chrome_bridge
 import google_scan
 import harvest
 import linkedin_scan
@@ -309,6 +310,25 @@ class LinkedInResultTests(unittest.TestCase):
         code, record = run_linkedin([linkedin_job(1)], runs=runs)
         self.assertEqual(code, 0)
         self.assertEqual(record.call_args.kwargs["found"], 1)
+
+
+class LinkedInFeedTests(unittest.TestCase):
+    def test_the_feed_reader_returns_more_text_than_it_shows(self):
+        self.assertIn("evidence: text.slice(0, 300), text: text.slice(0, 2500)", chrome_bridge.DISCOVERY_JS)
+
+    def test_the_filter_reads_the_whole_post(self):
+        intro = "Our team is hiring a QA engineer. Recursos and benefits below. " * 6
+        post = dict(url="https://www.linkedin.com/feed/update/urn:li:activity:1/", title=intro[:100],
+                    evidence=intro[:300], text=intro + "The role is fully remote.", posted="")
+        with mock.patch.object(linkedin_scan.chrome_bridge, "connected", contextlib.nullcontext), \
+             mock.patch.object(linkedin_scan, "read_jobs", return_value={"status": "ok", "items": []}), \
+             mock.patch.object(linkedin_scan, "read_feed", return_value={"status": "ok", "items": [post]}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            data, _counts = linkedin_scan.scan()
+        kept = data["linkedin_feed"]["items"]
+        self.assertEqual([item["url"] for item in kept], [post["url"]])
+        self.assertEqual(kept[0]["evidence"], intro[:300])
+        self.assertNotIn("text", kept[0])
 
 
 if __name__ == "__main__":
