@@ -320,8 +320,10 @@ def main():
         print("\ndry run, nothing written")
     else:
         storage.write_json(RESULTS, saved, indent=1)
-        runlog.record("verification", ok=True, checked=done, left=len(rows) - done, relinked=relinked,
-                      no_link=no_link, timed_out=timed_out, **counts)
+        mostly_unread = counts["unknown"] * 2 > done
+        why = {"why": f"{counts['unknown']} of {done} rows could not be checked ({timed_out} timed out)"}
+        runlog.record("verification", ok=not mostly_unread, checked=done, left=len(rows) - done, relinked=relinked,
+                      no_link=no_link, timed_out=timed_out, **counts, **(why if mostly_unread else {}))
     print(json.dumps(counts))
     print(f"\n  {counts['closed']} closed, {relinked} link fixes, {no_link} with no link, "
           f"{counts['unknown']} still unknown ({timed_out} timed out), "

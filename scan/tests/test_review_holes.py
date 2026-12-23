@@ -161,6 +161,16 @@ class VerificationResultTests(unittest.TestCase):
         order = {a['url']: dict(date='2026-10-01', tried='2026-10-09'), b['url']: dict(date='2026-10-05')}
         self.assertEqual(verify.oldest_first([a, b], order), [b, a])
 
+    def test_a_run_that_could_not_check_most_rows_is_not_ok(self):
+        live = ('live', 'https://jobs.example/0', None, '', False)
+        for results, ok in (([self.TIMEOUT, self.TIMEOUT, live], False), ([self.TIMEOUT, live], True), ([], True)):
+            with self.subTest(rows=len(results)):
+                self.verify(results)
+                record = runlog.last('verification', ok_only=False)
+                self.assertEqual(record['ok'], ok)
+                if not ok:
+                    self.assertEqual(record['why'], '2 of 3 rows could not be checked (2 timed out)')
+
 
 if __name__ == '__main__':
     unittest.main()
