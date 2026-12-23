@@ -31,7 +31,6 @@ import scan_agent_state as state
 import bodies
 import judge
 import marks
-import notify
 import report
 import review_decisions
 import rule_reports
@@ -314,7 +313,7 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual(report.load()[0]['bucket'], 'luna_filtered')
         self.assertTrue(report.load()[0]['agent_pending'])
         self.assertEqual(marks.load()[self.url]['state'], 'luna_filtered')
-        self.assertTrue(any('posting review' in reason for reason in notify.failures()))
+        self.assertEqual(runlog.last('agent_check', ok_only=False)['pending'], 1)
         agent.snapshot(self.before)
         result, call = self.run_check()
         self.assertEqual(call.call_count, 1)

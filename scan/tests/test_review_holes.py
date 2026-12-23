@@ -20,6 +20,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import contextlib
 import io
+import itertools
 import json
 from pathlib import Path
 import unittest
@@ -131,7 +132,7 @@ class ReviewQueueTests(unittest.TestCase):
         old = self.job_url(9)
         self.add(old)
         state.save({old: dict(url=old, status='failed', browser_attempts=3,
-                              last_browser_attempt='2026-10-01T10:00:00+00:00')})
+                              last_browser_attempt='2000-01-01T10:00:00+00:00')})
         seen = []
         def classify(source, *_):
             seen.append(source['job']['url'])
@@ -140,6 +141,49 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertEqual(len(seen), 4)
         self.assertEqual(seen[3], old)
         self.assertTrue(all(item.get('queued') for item in state.load().values()))
+
+    def since(self, replies, *options):
+        """Run --since with a worker that answers one reply per job."""
+        answers = iter(replies)
+        asked = []
+
+        class Worker(contextlib.nullcontext):
+            def __init__(self, *_arguments, **_options):
+                super().__init__(self)
+
+            def request(self, value):
+                asked.append(value)
+                reply = next(answers)
+                if reply == 'ok':
+                    source = dict(access_status='live', job=dict(url=value['row']['url']))
+                    reply = {'source': source, 'value': None}
+                return {**reply, 'model': agent.MODEL, 'effort': 'high'}
+
+        with mock.patch.object(agent, 'LinkWorker', Worker), \
+                mock.patch.object(agent, 'LOCK', self.root / '.agent-check.lock'), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = agent.main(['--since', str(self.before), *options])
+        return code, asked, runlog.last('agent_check', ok_only=False)
+
+    def test_a_backlog_is_counted_but_does_not_fail_the_step(self):
+        self.add()
+        self.add(self.job_url(2))
+        unread = {'error': 'Chrome did not expose a complete posting', 'access_status': 'unread'}
+        code, _, record = self.since([unread, 'ok'])
+        self.assertEqual((code, record['ok'], record['pending']), (0, True, 1))
+        self.assertEqual(record['why'], '1 job(s) awaiting agent review')
+
+    def test_a_paused_review_fails_the_step(self):
+        self.add()
+        code, _, record = self.since([{'pause': 'usage limit'}])
+        self.assertEqual((code, record['ok']), (1, False))
+
+    def test_no_new_review_starts_after_the_time_budget(self):
+        self.add()
+        self.add(self.job_url(2))
+        with mock.patch.object(agent.time, 'monotonic', side_effect=itertools.count(0, 10)):
+            code, asked, record = self.since(['ok', 'ok'], '--budget', '15')
+        self.assertEqual((code, len(asked), record['pending']), (0, 1, 1))
 
     def test_closed_and_dismissed_rows_without_a_review_are_not_queued(self):
         self.add(closed='2026-10-09')

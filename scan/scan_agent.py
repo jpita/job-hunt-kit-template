@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from zoneinfo import ZoneInfo
 
 import bodies
@@ -438,7 +439,7 @@ def share_with_waiting(first, waiting, share=4):
 
 
 def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browser_limit=math.inf,
-        worker=None):
+        worker=None, stop_at=None):
     import browser_reader
     import report
     hybrid = use_browser and os.environ.get('JOBKIT_REVIEW_MODE', 'hybrid') == 'hybrid'
@@ -522,6 +523,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     browser_attempts = 0
     model, effort, paused_reason = MODEL, EFFORT, ''
     for number, key in enumerate(targets[:limit], 1):
+        if stop_at and time.monotonic() >= stop_at:
+            break
         row = rows.get(key)
         if row is None:
             pending[key].update(status='missing_source', reason='Source row unavailable; retained for recovery')
@@ -647,10 +650,13 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             counts['failed'] += 1
             storage.write_json(audit / 'failure.json', pending[key], indent=2)
             print(f'{number}: pending: {url}: {str(error)[:160]}', flush=True)
+    through = counts['reviewed'] + counts['cached'] + counts['manual_or_missing']
+    step_failed = bool(paused_reason) or (not through and counts['failed'] >= 3)
     summary = {'model': model, 'reasoning_effort': effort, 'signature': version,
-               **counts, 'pending': len(pending), 'audit': str(audit_root), 'results': results}
+               **counts, 'pending': len(pending), 'step_failed': step_failed,
+               'audit': str(audit_root), 'results': results}
     storage.write_json(path.parent / 'summary.json', summary, indent=2)
-    runlog.record('agent_check', ok=not pending, **{k: v for k, v in summary.items() if k != 'results'},
+    runlog.record('agent_check', ok=not step_failed, **{k: v for k, v in summary.items() if k != 'results'},
                   why=paused_reason or (f'{len(pending)} job(s) awaiting agent review' if pending else ''))
     return summary
 
@@ -815,14 +821,15 @@ def check_main(args):
                 with LinkWorker(Path(__file__).resolve(), seconds=REVIEW_TIMEOUT_SECONDS,
                                 prepare=chrome_bridge.keep_pages if browser_limit else None) as worker:
                     result = run(path, use_browser=True, limit=args.limit, urls=args.url, worker=worker,
-                                 browser_limit=browser_limit)
+                                 browser_limit=browser_limit,
+                                 stop_at=time.monotonic() + args.budget if args.budget else None)
                 import contextlib
                 import io
                 import report
                 with contextlib.redirect_stdout(io.StringIO()):
                     report.main()
         print(json.dumps({k: v for k, v in result.items() if k != 'results'}, ensure_ascii=False))
-        return 1 if result.get('pending') else 0
+        return 1 if result.get('step_failed') else 0
     except (OSError, ValueError, KeyError, TypeError) as error:
         runlog.record('agent_check', ok=False, why=str(error)[:400])
         print(json.dumps({'status': 'error', 'error': str(error)}))
@@ -846,6 +853,8 @@ def main(argv=None):
     parser.add_argument('--url', action='append', help='Retry only this pending posting')
     parser.add_argument('--browser-limit', type=int,
                         help='Optional maximum Chrome fallbacks; unlimited when omitted')
+    parser.add_argument('--budget', type=int, default=3000, metavar='SECONDS',
+                        help='Start no new review after this time, so the step ends inside its deadline')
     args = parser.parse_args(argv)
     checking = bool(args.snapshot or args.since or args.today)
     if checking == bool(args.action):
