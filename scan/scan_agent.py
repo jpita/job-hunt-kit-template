@@ -403,7 +403,10 @@ def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, c
             raise ValueError('No confirmed closure. Keep for Chrome review.')
         conflict = review_conflict(job, value)
         if conflict:
-            raise ValueError(conflict)
+            value = dict(value, bucket='check', category='Worth a glance', reason=conflict, legal_restriction=False,
+                         location_eligible='unclear' if value['location_eligible'] == 'no' else value['location_eligible'],
+                         software_qa='unclear' if value['software_qa'] == 'no' else value['software_qa'],
+                         arrangement='unclear' if value['arrangement'] == 'onsite' else value['arrangement'])
         return {'source': source, 'value': value}
     except ClassifierLimit as error:
         return {'pause': str(error)}

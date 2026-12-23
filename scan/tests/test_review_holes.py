@@ -113,6 +113,18 @@ class ReviewQueueTests(unittest.TestCase):
         result, call = self.run_check()
         self.assertEqual((call.call_count, result['reviewed'], result['pending']), (1, 1, 0))
 
+    def test_a_conflicting_review_is_saved_as_check_and_not_repeated(self):
+        self.add()
+        result, call = self.run_check(lambda source, *_: self.output(source, 'country'))
+        self.assertEqual((call.call_count, result['reviewed'], result['pending']), (1, 1, 0))
+        saved = review_decisions.load()[self.url]
+        self.assertEqual((saved['bucket'], saved['location_eligible']), ('check', 'unclear'))
+        self.assertIn('Hiring scope may include an eligible location', saved['reason'])
+        agent.snapshot(self.before)
+        result, call = self.run_check()
+        call.assert_not_called()
+        self.assertEqual(result['pending'], 0)
+
     def test_closed_and_dismissed_rows_without_a_review_are_not_queued(self):
         self.add(closed='2026-10-09')
         self.add(self.job_url(2))
