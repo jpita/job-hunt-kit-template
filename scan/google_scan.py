@@ -535,6 +535,7 @@ def main(read_link=read_posting):
     store = bodies.load()
     rows = []
     unverified_closed = set()
+    kept_unread = set()
     timed_out = 0
     for i, url in enumerate(urls, 1):
         previous = history.get(url, {})
@@ -542,6 +543,10 @@ def main(read_link=read_posting):
         posted = previous.get("posted", "")
         p = parse(url)
         if not p:
+            if previous:
+                rows.append({**previous, "read_failed": today, "read_error": "URL shape not recognised"})
+                kept_unread.add(url)
+                continue
             rows.append(dict(company="?", title="", url=url, bucket="failed",
                              hard=[], soft=["URL shape not recognised"],
                              first_seen=first, posted=posted, pay="",
@@ -567,6 +572,11 @@ def main(read_link=read_posting):
                 rows.append({**previous, "bucket": "closed"})
                 unverified_closed.add(url)
                 continue
+            if state == "unknown" and previous:
+                rows.append({**previous, "title": previous.get("title") or found,
+                             "read_failed": today, "read_error": reason})
+                kept_unread.add(url)
+                continue
             rows.append(dict(
                 company=slug, title=found, url=url,
                 bucket="closed" if state == "closed" else "failed",
@@ -589,7 +599,8 @@ def main(read_link=read_posting):
 
     # A partial outage must not replace the previous history with hundreds of
     # unreadable rows or claim a successful Google scan.
-    read_ok = sum(r["bucket"] != "failed" and r["url"] not in unverified_closed
+    unread_urls = unverified_closed | kept_unread
+    read_ok = sum(r["bucket"] != "failed" and r["url"] not in unread_urls
                   for r in rows)
     minimum = max(1, (len(urls) + 1) // 2)
     # Retain new discoveries even when an outage prevents publishing this
@@ -604,7 +615,7 @@ def main(read_link=read_posting):
             row['alt_url'] = clean
         previous = history.get(row['url'], {})
         key = scan_agent_state.identity(row['url'])
-        unread = row['bucket'] == 'failed' or row['url'] in unverified_closed
+        unread = row['bucket'] == 'failed' or row['url'] in unread_urls
         review = reviews.get(key) or {}
         if review.get('bucket') and review.get('access_status') not in ('unread', 'partial'):
             unchanged = (not row.get('closed') and row['url'] in store
@@ -613,7 +624,7 @@ def main(read_link=read_posting):
                 old = pending.get(key, {})
                 if old.get('reason') == incomplete_reason and not old.get('recheck') and old.get('status') == 'pending':
                     pending.pop(key)
-                if unread and previous:
+                if row['url'] in unverified_closed and previous:
                     rows[index] = previous
                 continue
         if row.get('closed') and previous.get('closed') and previous.get('closure_evidence'):

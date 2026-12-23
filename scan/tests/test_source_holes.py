@@ -1,0 +1,110 @@
+"""Cases where finding or reading jobs silently lost one."""
+import atexit
+import contextlib
+import io
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+
+_test_root = tempfile.TemporaryDirectory(prefix="jobkit-tests-")
+atexit.register(_test_root.cleanup)
+_me = pathlib.Path(_test_root.name) / "me"
+_me.mkdir()
+(_me / "search.py").write_text(
+    'NAME = ""\n'
+    'TIMEZONE = "UTC"\n'
+    'PORT = 8777\n'
+    'ROLE_NOUN = "role"\n'
+    'TARGET_LABEL = "target"\n'
+    'HOME_LABEL = "home"\n'
+    'ROLE_GATE = r".*"\n'
+    'TARGET_TITLE = r".*"\n'
+    'EXCLUDE_TITLES = r"(?!)"\n'
+    'LOWER_LEVEL = r"(?!)"\n'
+    'HOME_PLACES = r"Exampleland"\n'
+    'HOME_COUNTRY_CODES = ["ZZ"]\n'
+    'GOOGLE_QUERIES = []\n',
+    encoding="utf-8")
+os.environ["JOBKIT_ME"] = str(_me)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+os.environ.setdefault("JOB_SCAN_AGENT", "claude")
+
+import google_scan
+import review_decisions
+import scan_agent_state
+
+
+def lever(number):
+    return f"https://jobs.lever.co/example/{number:08d}-1111-1111-1111-111111111111"
+
+
+JOB = dict(title="Role", loc="Exampleland", body="Test software.", remote=True,
+           country="", pay="", posted="")
+
+
+def saved(url, **fields):
+    row = dict(url=url, company="example", title="Saved role", loc="Exampleland", pay="$1",
+               bucket="clean", first_seen="2026-09-20", hard=[], soft=[], closed="")
+    row.update(fields)
+    return row
+
+
+def scan_google(history, argument, read_link):
+    """Run google_scan.main on temporary files. Return (exit code, rows, record mock, pending)."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        seen = root / "google-seen.json"
+        seen.write_text(json.dumps(history))
+        if isinstance(argument, dict):
+            harvest_file = root / "harvest.json"
+            harvest_file.write_text(json.dumps(argument))
+            arguments = [str(harvest_file)]
+        else:
+            arguments = ["--all-known"]
+            if argument is not None:
+                extra = root / "harvest.json"
+                extra.write_text(json.dumps({"jobs": argument}))
+                arguments.append(str(extra))
+        with mock.patch.object(google_scan, "SEEN", seen), \
+             mock.patch.object(google_scan, "OUT", root / "report.html"), \
+             mock.patch.object(google_scan, "render", return_value="report"), \
+             mock.patch.object(scan_agent_state, "F", root / "pending.json"), \
+             mock.patch.object(review_decisions, "F", root / "reviews.json"), \
+             mock.patch.object(google_scan.bodies, "load", return_value={}), \
+             mock.patch.object(google_scan.bodies, "save"), \
+             mock.patch.object(google_scan.runlog, "record") as record, \
+             mock.patch.object(google_scan.sys, "argv", ["google_scan.py", *arguments]), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = google_scan.main(read_link)
+        rows = {r["url"]: r for r in json.loads(seen.read_text())}
+        pending_file = root / "pending.json"
+        pending = json.loads(pending_file.read_text()) if pending_file.exists() else {}
+    return code, rows, record, pending
+
+
+class FailedReadTests(unittest.TestCase):
+    def test_a_failed_read_keeps_the_saved_row(self):
+        unread = lever(3)
+        linkedin = "https://www.linkedin.com/jobs/view/123/"
+        history = [saved(unread), saved(linkedin)]
+        jobs = {"jobs": [lever(1), lever(2), unread, linkedin]}
+        code, rows, record, pending = scan_google(
+            history, jobs,
+            lambda request: ("unknown", "") if request[0] == unread else ("live", dict(JOB)))
+        self.assertEqual(code, 0)
+        for url in (unread, linkedin):
+            for field in ("title", "company", "loc", "pay", "bucket"):
+                self.assertEqual(rows[url][field], saved(url)[field])
+            self.assertIn("read_error", rows[url])
+            self.assertIn(url, pending)
+        self.assertEqual(record.call_args.kwargs["read_ok"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
