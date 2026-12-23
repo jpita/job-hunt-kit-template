@@ -185,6 +185,31 @@ class ReviewQueueTests(unittest.TestCase):
             code, asked, record = self.since(['ok', 'ok'], '--budget', '15')
         self.assertEqual((code, len(asked), record['pending']), (0, 1, 1))
 
+    def test_reports_are_rewritten_under_their_lock(self):
+        self.add()
+        rule_reports.add(self.url, 'country')
+        held, writes = [], []
+        real = agent_review.storage.write_json
+
+        @contextlib.contextmanager
+        def locked():
+            held.append(True)
+            try:
+                yield
+            finally:
+                held.pop()
+
+        def write(path, value, **options):
+            if path == rule_reports.F:
+                writes.append(bool(held))
+            real(path, value, **options)
+
+        with mock.patch.object(rule_reports, 'locked', locked), \
+                mock.patch.object(agent_review.storage, 'write_json', side_effect=write):
+            self.run_check()
+        self.assertEqual(writes, [True])
+        self.assertFalse(rule_reports.load()[0]['open'])
+
     def test_closed_and_dismissed_rows_without_a_review_are_not_queued(self):
         self.add(closed='2026-10-09')
         self.add(self.job_url(2))

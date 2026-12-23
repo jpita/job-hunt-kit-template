@@ -295,11 +295,12 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
             report.main()
     if bucket in SHORTLIST:
         import rule_reports
-        reports = rule_reports.load()
-        for item in reports:
-            if report.job_identity(item['url']) == identity and item.get('open'):
-                item.update(open=False, resolved=today, resolution=f'{NAME} one-shot review: '+LABELS[bucket])
-        storage.write_json(rule_reports.F, reports, indent=1)
+        with rule_reports.locked():
+            reports = rule_reports.load()
+            for item in reports:
+                if report.job_identity(item['url']) == identity and item.get('open'):
+                    item.update(open=False, resolved=today, resolution=f'{NAME} one-shot review: '+LABELS[bucket])
+            storage.write_json(rule_reports.F, reports, indent=1)
         if rebuild:
             with contextlib.redirect_stdout(io.StringIO()):
                 report.main()
