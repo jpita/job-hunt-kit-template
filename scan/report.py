@@ -1041,7 +1041,10 @@ def render(rows, today, sections=None, aside=True):
     if aside:
         sections = [('awaiting', 'Awaiting review',
                      'unfinished checks · retained here until the full posting can be reviewed')] + sections
-        high = [row for row in rows if compensation.qualifies(row) and row['bucket'] not in ('other_market', 'clean', 'check', 'unclear', 'level') and row['url'] not in waiting_urls]
+        paid = {role_identity(row) for row in rows
+                if compensation.qualifies(row) and row['url'] not in waiting_urls}
+        high = [row for row in rows if role_identity(row) in paid and row['url'] not in waiting_urls
+                and row['bucket'] in ('clean', 'check', 'level') and not row.get('state')]
         high_urls = {row["url"] for row in high}
         parts.append(f'<details class="highsalary" open><summary><span class="chev">›</span>'
                      f'<span class="section-name">High salary ads</span><span>Above US${compensation.THRESHOLD:,}</span> '

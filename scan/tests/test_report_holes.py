@@ -124,6 +124,25 @@ class LinkCheckAgeTests(HolesCase):
         self.assertEqual(rows[moved]["alt_url"], "")
         self.assertEqual(rows[untried]["closed"], "")
 
+class HighSalaryTests(HolesCase):
+    def test_a_job_above_the_threshold_is_listed_once_in_high_salary(self):
+        def row(number, title, salary):
+            return dict(company="circle", title=title, url="https://a.example/" + number,
+                        bucket="clean", hard=[], soft=[], first_seen="2026-12-01",
+                        sources={"boards"}, loc="", pay="", state="", mark="", closed="",
+                        salary=salary)
+
+        pay = dict(annual_min=150000, annual_max=170000, currency="USD")
+        rows = [row("1", "Senior QA Engineer", pay), row("2", "Senior QA Engineer", None),
+                row("3", "QA Lead", None)]
+        page = report.render(rows, "2026-12-23")
+        high = page.split('<details class="highsalary"')[1].split("</details>")[0]
+        for number in "12":
+            link = f'href="https://a.example/{number}"'
+            self.assertIn(link, high)
+            self.assertEqual(page.count(link), 1)
+        self.assertNotIn('href="https://a.example/3"', high)
+
 
 if __name__ == "__main__":
     unittest.main()
