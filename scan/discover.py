@@ -93,6 +93,8 @@ def harvest(host, slug_rx):
     for page in range(1, PAGES + 1):
         d = gh_search(host, page)
         if d is None:
+            d = gh_search(host, page)
+        if d is None:
             complete = False
             break
         if not d:
