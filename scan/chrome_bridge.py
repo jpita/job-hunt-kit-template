@@ -584,10 +584,22 @@ if (['www.linkedin.com', 'linkedin.com'].includes(location.hostname) && (jobs ||
   const items = new Map();
   if (jobs) {
     const links = 'a[href*="/jobs/view/"]';
-    for (let attempt = 0; attempt < 8 && !document.querySelector(links); attempt++) await S(500);
-    if (/No results found|Nenhum resultado/i.test((document.querySelector('main') || document.body).innerText.slice(0, 400)))
+    const cards = '[componentkey^="job-card-component-ref-"]';
+    for (let attempt = 0; attempt < 8 && !document.querySelector(cards + ', ' + links); attempt++) await S(500);
+    // The search results page has no link on a job card, and LinkedIn can drop the remote filter of the search.
+    for (const card of document.querySelectorAll(cards)) {
+      const id = card.getAttribute('componentkey').match(/(\d+)$/)?.[1];
+      const lines = (card.innerText || '').split('\n').map(clean).filter(Boolean);
+      const at = lines.findIndex((line, n) => n > 1 && /\(remot[eoa]\)$/i.test(line));
+      const [title, company, place] = at < 0 ? [] : lines.slice(at - 2);
+      if (!id || !title || items.has(id)) continue;
+      items.set(id, {url: 'https://www.linkedin.com/jobs/view/' + id + '/', title: title.slice(0, 140),
+        company: (company || '').slice(0, 90), evidence: place.slice(0, 100),
+        posted: card.querySelector('time')?.dateTime?.slice(0, 10) || ''});
+    }
+    if (!items.size && /No results found|Nenhum resultado/i.test((document.querySelector('main') || document.body).innerText.slice(0, 400)))
       return snapshot({discovery_error: 'LinkedIn search returned no results'});
-    for (const link of document.querySelectorAll(links)) {
+    for (const link of document.querySelector(cards) ? [] : document.querySelectorAll(links)) {
       const path = (link.getAttribute('href') || '').split(/[?#]/, 1)[0];
       const id = path.match(/(?:\/|-)(\d+)\/?$/)?.[1];
       const card = link.closest('[data-job-id], li') || link.parentElement;

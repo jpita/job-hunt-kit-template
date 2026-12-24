@@ -333,6 +333,12 @@ class LinkedInEmptySearchTests(unittest.TestCase):
         self.assertIn("return snapshot({discovery_error: 'LinkedIn search returned no results'})",
                       chrome_bridge.DISCOVERY_JS)
 
+    def test_the_job_search_reads_remote_cards_that_carry_no_link(self):
+        self.assertIn("""const cards = '[componentkey^="job-card-component-ref-"]';""", chrome_bridge.DISCOVERY_JS)
+        self.assertIn(r"lines.findIndex((line, n) => n > 1 && /\(remot[eoa]\)$/i.test(line))", chrome_bridge.DISCOVERY_JS)
+        self.assertIn("for (const link of document.querySelector(cards) ? [] : document.querySelectorAll(links))",
+                      chrome_bridge.DISCOVERY_JS)
+
     def test_a_search_with_no_results_fails_the_run_and_keeps_the_other_search(self):
         def listing(url):
             if url == "first":
