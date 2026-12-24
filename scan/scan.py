@@ -109,10 +109,11 @@ SOURCES = {"ashby": ashby, "greenhouse": greenhouse, "lever": lever}
 
 
 def todays_slice(entries, day, parts=ROTATE_DAYS, never=(), read=None, today=None):
-    """The boards due today, plus any board never read before or not read for over a week.
+    """The boards due today, plus any board never read before or that missed its last slot.
 
     A board discover.py adds would otherwise wait up to a week for its slot.
     A new board can hold the one job you want, so read it the same day.
+    A board that missed two slots in a row is not answering. It keeps its weekly slot only.
     """
     due = [e for e in entries
            if zlib.crc32(e.encode()) % parts == day % parts]
@@ -120,8 +121,9 @@ def todays_slice(entries, day, parts=ROTATE_DAYS, never=(), read=None, today=Non
     late = []
     if read and today:
         cutoff = str(today - datetime.timedelta(days=parts))
+        dead = str(today - datetime.timedelta(days=2 * parts))
         late = sorted((e for e in entries if e not in due and e not in fresh
-                       and read.get(e, cutoff) < cutoff), key=read.get)
+                       and dead <= read.get(e, cutoff) < cutoff), key=read.get)
     return due + fresh + late
 
 

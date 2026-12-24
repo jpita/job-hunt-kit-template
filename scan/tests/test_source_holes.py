@@ -367,14 +367,22 @@ class LinkedInFeedTests(unittest.TestCase):
 
 
 class BoardRotationTests(unittest.TestCase):
-    def test_a_board_not_read_for_over_a_week_is_due_again(self):
+    def test_a_board_that_missed_its_last_slot_is_due_again(self):
         today = datetime.date(2026, 12, 23)
         entries = [f"lever:board{n}" for n in range(30)]
         due = scan.todays_slice(entries, 0)
         late, later, recent = [e for e in entries if e not in due][:3]
-        read = {late: "2026-12-01", later: "2026-12-10", recent: "2026-12-16"}
+        read = {late: "2026-12-09", later: "2026-12-15", recent: "2026-12-16"}
         picked = scan.todays_slice(entries, 0, read=read, today=today)
         self.assertEqual(picked, due + [late, later])
+
+    def test_a_board_that_missed_two_slots_keeps_only_its_weekly_slot(self):
+        today = datetime.date(2026, 12, 23)
+        entries = [f"lever:board{n}" for n in range(30)]
+        due = scan.todays_slice(entries, 0)
+        dead = [e for e in entries if e not in due][0]
+        picked = scan.todays_slice(entries, 0, read={dead: "2026-12-08"}, today=today)
+        self.assertEqual(picked, due)
 
     def test_no_board_starts_after_the_time_budget(self):
         with tempfile.TemporaryDirectory() as directory:
