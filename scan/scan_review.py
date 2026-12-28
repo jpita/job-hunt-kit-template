@@ -283,7 +283,8 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
             if key not in scan_text:
                 bodies.put(cache, key, reviewed_job)
         storage.write_json(review_decisions.F, store, indent=1)
-        bodies.save(cache)
+        if aliases - scan_text:
+            bodies.save(cache)
     storage.write_json(report.BOARD, board, indent=1)
     storage.write_json(report.GOOGLE, google, indent=1)
     for key in aliases:

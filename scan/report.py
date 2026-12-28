@@ -11,6 +11,7 @@ run, and this merges them.
 Nothing is hidden. Every job either scanner saw appears here, tagged with where
 it came from and the day it first showed up.
 """
+import functools
 import datetime, html, json, pathlib, re
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
@@ -232,6 +233,7 @@ def plain_url(url):
     return parts._replace(netloc=host, path=path, query=query).geturl()
 
 
+@functools.lru_cache(maxsize=None)
 def job_identity(url):
     """Treat every spelling of one link, and both Greenhouse hosts, as one posting."""
     url = plain_url(url)
