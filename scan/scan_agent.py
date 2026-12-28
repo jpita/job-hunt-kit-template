@@ -65,6 +65,10 @@ REVIEW_TIMEOUT_SECONDS = 330
 LEGACY_SIGNATURES = set(getattr(config.S, 'LEGACY_REVIEW_SIGNATURES', ()))
 limit_reached = ''
 fallback_used = False
+AWAITING = 'Awaiting agent confirmation of the scripts’ classification.'
+NO_QUOTE = 'Exclusion lacked a verified posting quote.'
+# Raise it when guard_exclusion accepts more quotes, so the jobs the older check turned down are judged again.
+QUOTE_RULE = 2
 
 
 def switch_provider():
@@ -183,14 +187,39 @@ def inventory():
              for key, entry in snapshots.items()}, representatives, cache)
 
 
-def saved_prints(cache):
-    """The scan text on disk for each posting, under every link it has."""
+def saved_texts(cache):
+    """The scan text on disk for each posting, under every link it has: {posting: {fingerprint: text}}."""
     found = {}
     for url, item in cache.items():
         if (item.get('body') or '').strip():
-            found.setdefault(scan_agent_state.identity(url), set()).add(
-                review_decisions.fingerprint(bodies.as_job(url, item)))
+            job = bodies.as_job(url, item)
+            found.setdefault(scan_agent_state.identity(url), {})[review_decisions.fingerprint(job)] = job
     return found
+
+
+def reuse_for_repost(key, row, texts, reviewed, rows, audit_root):
+    """A posting put up again under a new link with the same text keeps the review of the first link.
+
+    reviewed: {fingerprint: (posting, its saved review)}.
+    """
+    company = (row.get('company') or '').strip().casefold()
+    if not company or company in ('?', 'not stated') or row.get('closed'):
+        return False
+    for fingerprint, job in texts.items():
+        other, item = reviewed.get(fingerprint) or ('', {})
+        twin = rows.get(other) or {}
+        if other in ('', key) or (twin.get('company') or '').strip().casefold() != company:
+            continue
+        decision = {name: value for name, value in item.items()
+                    if name not in ('fingerprint', 'scan_fingerprints', 'hard', 'soft', 'geography_policy',
+                                    'luna_review_version', 'date')}
+        decision.update(bucket=rules.canonical_bucket(item['bucket']), same_text_as=twin.get('url', other))
+        audit = audit_root / hashlib.sha256(key.encode()).hexdigest()[:16]
+        audit.mkdir(parents=True, exist_ok=True)
+        outcome = persist(row['url'], row, dict(job, url=row['url'], company=row.get('company', '')),
+                          decision, audit, rebuild=False, review_version=item.get('luna_review_version', ''))
+        return outcome.get('status') != 'manual_mark_preserved'
+    return False
 
 
 def snapshot(path):
@@ -326,36 +355,53 @@ def classify_attempt(source, audit, shared, timeout):
     return guard_exclusion(source['job'], value)
 
 
+# A quote must speak of the restriction itself. A place name or a tool proves nothing.
+BLOCKED_QUOTE = re.compile(
+    r'\b(?:citizens?(?:hip)?|clearance|US persons?|U\.S\. persons?|security vetting|TS/SCI|polygraph'
+    r'|work authori[sz]ation|authori[sz]ed to work|right to work)\b', re.I)
+COUNTRY_QUOTE = re.compile(
+    r'\b(?:must|need to|required to) (?:currently )?(?:live|reside|be (?:\w+ )?(?:based|located|a resident)|work from)'
+    r'|\b(?:residents?|residency|candidates?|applicants?|hiring|eligible to work|located|based|residing)\b'
+    r'.{0,75}\b(?:only|required|restricted|limited to|exclusively)\b'
+    r'|\b(?:only|restricted to|limited to|exclusively|somente|apenas)\b.{0,50}'
+    r'\b(?:hire|hiring|employ|open to|residents?|applicants?|candidates?|based|located|residing|residir|candidatos)\b'
+    r'|\b(?:remote|work(?:ing)?)(?: work)?[ :(,-]+(?:from )?within (?!.*(?:hours?|time ?zones?|miles?|km)\b)\w+'
+    r'|\b(?:US|USA|UK|Canada|United States|Germany|India)[ -]only\b'
+    r'|\blooking for\b.{0,120}\bbased in\b|\bnot based in\b.{0,80}\bnot a fit\b'
+    r'|\blocals only\b|\b(?:necessary|required|need) to live\b', re.I)
+# A posting states the work arrangement as a one or two word label.
+ONSITE_LABEL = re.compile(r'\b(?:hybrid|h[íi]brid[oa]|on[- ]?site|presencial|in[- ]office)\b', re.I)
+
+
+def quoted_in(posting, quote):
+    """The posting holds the quoted words. A copied line differs in spacing, case and
+    punctuation, and "..." stands for words the reviewer left out."""
+    parts = [review_decisions.squash(part) for part in re.split(r'…|\.{3}', quote)]
+    return any(parts) and all(part in posting for part in parts)
+
+
 def guard_exclusion(job, value):
     if value['bucket'] not in ('country', 'blocked', 'onsite', 'notqa'):
         return value
-    body = ' '.join((job.get('body') or '').split())
-    evidence = ' '.join(' '.join(value.get('evidence', [])).split())
-    quotes = re.findall(r'["“]([^"”]+)["”]', value['reason'])
-    for raw in quotes:
-        quote = ' '.join(raw.split())
-        if quote not in body or quote not in evidence:
+    posting = review_decisions.whole(job)
+    for raw in re.findall(r'["“]([^"”]+)["”]', value['reason']):
+        # A reviewer can write a line break of the posting as the two characters \n.
+        quote = ' '.join(raw.replace(r'\n', ' ').split())
+        if not quoted_in(posting, quote):
             continue
-        if len(quote.split()) < 3 and not re.search(r'[ぁ-ヿ一-鿿]{12,}', quote):
+        if (len(quote.split()) < 3 and not re.search(r'[ぁ-ヿ一-鿿]{12,}', quote)
+                and not (value['bucket'] == 'onsite' and ONSITE_LABEL.search(quote))):
             continue
-        if value['bucket'] == 'blocked' and not re.search(
-                r'\b(?:citizens?(?:hip)?|clearance|US persons?|U\.S\. persons?|security vetting)\b', quote, re.I):
+        if value['bucket'] == 'blocked' and not BLOCKED_QUOTE.search(quote):
             continue
-        if value['bucket'] == 'country' and not re.search(
-                r'\b(?:must|need to|required to) (?:currently )?(?:live|reside|be (?:based|located|a resident)|work from)'
-                r'|\b(?:residents?|residency|candidates?|applicants?|hiring|eligible to work|located|based|residing)\b'
-                r'.{0,75}\b(?:only|required|restricted|limited to|exclusively)\b'
-                r'|\b(?:only|restricted to|limited to|exclusively|somente|apenas)\b.{0,50}'
-                r'\b(?:hire|hiring|employ|open to|residents?|applicants?|candidates?|based|located|residing|residir|candidatos)\b'
-                r'|\b(?:remote|work(?:ing)?)(?: work)?[ :(,-]+(?:from )?within (?!.*(?:hours?|time ?zones?|miles?|km)\b)\w+'
-                r'|\b(?:US|USA|UK|Canada|United States|Germany|India)[ -]only\b', quote, re.I):
+        if value['bucket'] == 'country' and not COUNTRY_QUOTE.search(quote):
             continue
         return value
     return dict(value, bucket='check', location_eligible='unclear' if value['location_eligible'] == 'no' else value['location_eligible'],
                 arrangement='unclear' if value['arrangement']=='onsite' else value['arrangement'],
                 software_qa='unclear' if value['software_qa']=='no' else value['software_qa'],
                 legal_restriction=False, category='Worth a glance',
-                reason='Exclusion lacked a verified posting quote. Check eligibility and role scope.')
+                reason=NO_QUOTE + ' Check eligibility and role scope.')
 
 
 def review_conflict(job, decision):
@@ -453,16 +499,30 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     current, rows, cache = inventory()
     pending = scan_agent_state.load(strict=True)
     decisions = review_decisions.load()
-    scanned = saved_prints(cache)
+    texts = saved_texts(cache)
+    scanned = {key: set(found) for key, found in texts.items()}
+    audit_root = path.parent / 'reviews'
+    audit_root.mkdir(parents=True, exist_ok=True)
+
+    def expired(item):
+        old_version = (item or {}).get('luna_review_version', '')
+        return old_version.startswith('shared-job-classify:') and old_version not in compatible_versions
 
     def reviewed_as_saved(key, value):
+        """The saved review answers for every text on disk: it read that text, a scan saved
+        it while the review stood, or the text still holds every line an exclusion quoted."""
         # The reviewer and the scans read one posting as different text; only new text is a change.
-        old = baseline['jobs'].get(key)
-        return bool(old and old.get('closed') == value['closed'] and scanned.get(key)
-                    and set(value['fingerprints']) <= review_decisions.prints(decisions.get(key)))
+        item, found = decisions.get(key), texts.get(key) or {}
+        return bool(item and found) and all(
+            fingerprint in found and review_decisions.evidence_stands(item, found[fingerprint])
+            for fingerprint in set(value['fingerprints']) - review_decisions.prints(item))
 
-    changed = {key for key, value in current.items()
-               if baseline['jobs'].get(key) != value and not reviewed_as_saved(key, value)}
+    def unchanged_closure(key, value):
+        old = baseline['jobs'].get(key)
+        return bool(old and old.get('closed') == value['closed'])
+
+    changed = {key for key, value in current.items() if baseline['jobs'].get(key) != value
+               and not (unchanged_closure(key, value) and reviewed_as_saved(key, value))}
     forced = {scan_agent_state.identity(u) for u in urls or ()} & rows.keys() if recheck else set()
     changed.update(forced)
     forced.update(k for k, item in pending.items() if item.get('recheck'))
@@ -470,10 +530,42 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                if row.get('state') in ('applied', 'wont')
                or (key not in forced and current[key]['closed'] == [True] and row.get('closure_evidence')
                    and (key not in changed or baseline['jobs'].get(key, {}).get('closed') == [False]))}
-    pending = {key: item for key, item in pending.items() if key not in settled}
+    # A job queued before, whose saved review answers for the text on disk, needs no second review.
+    answered_since = {key for key, item in pending.items()
+                      if item.get('status') == 'pending' and item.get('reason') == AWAITING
+                      and not item.get('recheck') and not item.get('fresh_required')
+                      and key in rows and key not in changed and current[key]['closed'] == [False]
+                      and not expired(decisions.get(key)) and reviewed_as_saved(key, current[key])}
+    pending = {key: item for key, item in pending.items() if key not in settled | answered_since}
+    learned = False
+    for key, value in current.items():
+        if key not in changed and decisions.get(key) and reviewed_as_saved(key, value):
+            learned |= review_decisions.record(decisions, key, value['fingerprints'])
+    if learned:
+        storage.write_json(review_decisions.F, decisions, indent=1)
+    queueing = baseline.get('mode') != 'replay_today' and not urls
+    reviewed = {fingerprint: (key, item) for key, item in decisions.items()
+                if item.get('bucket') in review_decisions.BUCKETS and not expired(item)
+                for fingerprint in review_decisions.prints(item)}
+    reposts = False
     # Existing automated reviews expire when the shared skill/policy changes.
     for key, row in rows.items():
         previous = decisions.get(review_decisions.identity(row['url'])) or {}
+        # A positive review that no longer answers for the saved text is read again, never left flagged.
+        if (queueing and key not in pending and previous.get('bucket') in SHORTLIST and not row.get('state')
+                and current[key]['closed'] == [False] and scanned.get(key)
+                and not reviewed_as_saved(key, current[key])):
+            changed.add(key)
+        # An exclusion the old quote check turned down is judged once by the current check.
+        if (queueing and previous.get('reason', '').startswith(NO_QUOTE)
+                and previous.get('quote_rule') != QUOTE_RULE and not row.get('closed')):
+            changed.add(key)
+            forced.add(key)
+        if (queueing and not previous and key not in pending and key not in settled and texts.get(key)
+                and reuse_for_repost(key, row, texts[key], reviewed, rows, audit_root)):
+            changed.discard(key)
+            reposts = True
+            continue
         # Migrate existing unresolved reviews once through the same Chrome path.
         if (use_browser and not urls and row.get('bucket') == 'check'
                 and previous.get('location_eligible') == 'unclear'
@@ -489,14 +581,15 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             if other not in rows and other in pending:
                 pending[key] = {**pending.pop(other), **pending.get(key, {})}
                 changed.add(key)
+    if reposts:
+        decisions = review_decisions.load()
     for url, item in decisions.items():
         key = scan_agent_state.identity(url)
-        old_version = item.get('luna_review_version', '')
-        if key in rows and old_version.startswith('shared-job-classify:') and old_version not in compatible_versions:
+        if key in rows and expired(item):
             changed.add(key)
     for key in sorted(changed - settled):
         pending[key] = {**pending.get(key, {'queued': runlog.now()}), 'url': rows[key]['url'], 'status': 'pending',
-                        'reason': 'Awaiting agent confirmation of the scripts’ classification.'}
+                        'reason': AWAITING}
     for key, item in pending.items():
         if key in rows:
             if key in forced:
@@ -511,13 +604,14 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     counts = Counter({name: 0 for name in ('reviewed', 'confirmed', 'corrected', 'archived', 'recovered',
                                          'shortlisted', 'cached', 'failed', 'timed_out', 'manual_or_missing')})
     results = []
-    audit_root = path.parent / 'reviews'
-    audit_root.mkdir(parents=True, exist_ok=True)
     requested = {scan_agent_state.identity(url) for url in urls or ()}
     targets = [key for key in pending if not requested or key in requested]
     aggregator = getattr(report, 'is_jobgether', lambda _row: False)
+    # A job nobody has reviewed goes before a second look at a reviewed one, newest first.
+    targets.sort(key=lambda key: (rows.get(key) or {}).get('first_seen') or '', reverse=True)
     targets.sort(key=lambda key: (bool((rows.get(key) or {}).get('hard')), aggregator(rows.get(key) or pending[key].get('row') or
                                              {'url': pending[key]['url'], 'company': ''}),
+                                  key in decisions,
                                   pending[key].get('browser_attempts', 0),
                                   bool((rows.get(key) or {}).get('closed'))))
     waiting = sorted(targets, key=lambda key: pending[key].get('last_browser_attempt') or pending[key].get('queued', ''))
@@ -610,7 +704,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             fields = json.loads((SKILL / 'schema.json').read_text())['required']
             decision = {field: value[field] for field in fields}
             decision.update(evidence=value['evidence'], model=value.get('model', MODEL), reasoning_effort=value.get('effort', EFFORT),
-                            usage=value.get('usage'), seconds=value.get('seconds'))
+                            usage=value.get('usage'), seconds=value.get('seconds'), quote_rule=QUOTE_RULE)
             if use_browser:
                 decision.update(reader=source.get('reader'), read_at=source.get('read_at'),
                                 location_page_checked=True)

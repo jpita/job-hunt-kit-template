@@ -101,10 +101,10 @@ class DailyConfirmationTests(unittest.TestCase):
                 'evidence': self.shared.resolve_evidence(decision, source), 'model': agent.MODEL,
                 'effort': 'high', 'seconds': 1.0, 'usage': {'input_tokens': 100, 'output_tokens': 20}}
 
-    def run_check(self, classifier=None):
+    def run_check(self, classifier=None, **options):
         with mock.patch.object(agent, 'classify', side_effect=classifier or (lambda source, *_: self.output(source))) as call, \
                 contextlib.redirect_stdout(io.StringIO()):
-            result = agent.run(self.before)
+            result = agent.run(self.before, **options)
         return result, call
 
     def test_remote_label_and_unsupported_quotes_stay_visible(self):
@@ -184,14 +184,18 @@ class DailyConfirmationTests(unittest.TestCase):
 
     PAGE = 'Back to jobs Senior QA Engineer Apply Build automated software tests. Remote LATAM hiring. Submit application'
 
-    def run_with_page(self, text, classifier=None):
-        """A review that reads the posting page, as the Chrome reader does, and not the scan text."""
+    def run_with_page(self, text, classifier=None, **options):
+        """A review that reads the posting page, as the Chrome reader does, and not the scan text.
+
+        text: the page text, or a function that gives the page text of a row.
+        """
         def read(row, *_arguments, **_options):
             return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
-                    'job': dict(url=row['url'], title=row['title'], company='example', loc=row.get('loc', ''),
-                                country='', remote=True, body=text)}
+                    'job': dict(url=row['url'], title=f"Job Application for {row['title']} at example",
+                                company='example', loc='', country='', remote=True,
+                                body=text(row) if callable(text) else text)}
         with mock.patch.object(agent, 'prepare_source', side_effect=read) as reader:
-            result, call = self.run_check(classifier)
+            result, call = self.run_check(classifier, **options)
         return result, call, reader
 
     def next_day(self, **scan):
@@ -252,6 +256,287 @@ class DailyConfirmationTests(unittest.TestCase):
         self.next_day()
         result, call, reader = self.run_with_page(self.PAGE + ' New: weekly on-call.')
         self.assertEqual((call.call_count, reader.call_count), (0, 0))
+
+    # The board gives the description alone. The posting page wraps it in its own buttons.
+    TEXT = ('Build automated software tests for the payments platform with Playwright and Python. '
+            'Own the release checks for the mobile apps and the public API. Work with the product '
+            'engineers to find defects before a release, and report the test results every week.')
+    GERMANY = TEXT + ' Candidates must reside in Germany. This role hires in Germany only.'
+
+    def posting(self, number=1, **changes):
+        """One job as the board API gives it."""
+        return {**dict(url=self.url[:-1] + str(number), title='Senior QA Engineer', loc='Remote LATAM', country='',
+                       remote=True, body=self.TEXT, pay='', posted='2026-10-01'), **changes}
+
+    def board_read(self, *jobs):
+        """The board scan, which saves the board's own text of every job it lists."""
+        import scan
+        companies = self.root / 'companies.txt'
+        companies.write_text('lever:example\n')
+        with mock.patch.multiple(scan, SEEN=self.board, BOARD_LOG=self.root / 'boards-read.json',
+                                 COMPANIES=companies), \
+                mock.patch.dict(scan.SOURCES, {'lever': lambda _slug: [dict(job) for job in jobs]}), \
+                mock.patch.object(scan.salary_rates, 'refresh'), mock.patch.object(scan.salary_boards, 'observe'), \
+                mock.patch.object(scan.salary_boards, 'save'), mock.patch.object(sys, 'argv', ['scan.py']), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            scan.main()
+
+    def page(self, row):
+        """The posting page of a row, as Chrome reads it."""
+        saved = bodies.load()[row['url']]
+        return f"Back to jobs {saved['title']} {saved['loc']} Apply {saved['body']} Submit application"
+
+    def by_place(self, source, *_):
+        return self.output(source, 'country' if 'Germany only' in source['job']['body'] else 'clean')
+
+    def daily_run(self, *jobs, **options):
+        """One daily run: the snapshot, the board scan, then the review that reads pages."""
+        agent.snapshot(self.before)
+        self.board_read(*jobs)
+        return self.run_with_page(self.page, self.by_place, **options)
+
+    def as_saved_before_the_scan_text_was_kept(self, url, evidence=None):
+        """The state an older review left: it knew the page text only, and saved it over the scan text."""
+        store = review_decisions.load()
+        item = store[url]
+        del item['scan_fingerprints']
+        if evidence:
+            item['evidence'] = evidence
+        review_decisions.F.write_text(json.dumps(store))
+        cache = bodies.load()
+        row = dict(url=url)
+        cache[url] = dict(cache[url], title=f"Job Application for {cache[url]['title']} at example", loc='',
+                          body=self.page(row))
+        bodies.save(cache)
+        self.assertEqual(review_decisions.fingerprint(bodies.as_job(url, cache[url])), item['fingerprint'])
+
+    def row(self, url=None):
+        return next(r for r in report.load() if r['url'] == (url or self.url))
+
+    def test_a_page_review_leaves_the_scan_text_and_the_title_as_the_scan_saved_them(self):
+        job = self.posting()
+        result, call, reader = self.daily_run(job)
+        self.assertEqual((call.call_count, reader.call_count, result['reviewed']), (1, 1, 1))
+        saved = bodies.load()[self.url]
+        self.assertEqual((saved['title'], saved['loc'], saved['body']), (job['title'], job['loc'], job['body']))
+        board = json.loads(self.board.read_text())[self.url]
+        self.assertEqual((board['title'], board['loc']), (job['title'], job['loc']))
+        self.assertEqual(self.row()['title'], job['title'])
+        review = review_decisions.load()[self.url]
+        self.assertNotEqual(review['fingerprint'], review_decisions.fingerprint(job))
+        self.assertEqual(review['scan_fingerprints'], [review_decisions.fingerprint(job)])
+
+    def test_the_weekly_board_read_starts_no_second_review_of_a_reviewed_job(self):
+        job = self.posting()
+        self.daily_run(job)
+        for _week in range(3):
+            result, call, reader = self.daily_run(job)
+            self.assertEqual((call.call_count, reader.call_count, result['pending']), (0, 0, 0))
+            self.assertEqual(self.row()['bucket'], 'clean')
+            self.assertNotIn('refresh', ' '.join(self.row()['soft']))
+        self.assertEqual(state.load(), {})
+
+    def test_an_older_review_of_the_page_stands_when_the_board_saves_its_own_text(self):
+        job = self.posting()
+        self.daily_run(job)
+        self.as_saved_before_the_scan_text_was_kept(self.url)
+        result, call, reader = self.daily_run(job)
+        self.assertEqual((call.call_count, reader.call_count, result['pending']), (0, 0, 0))
+        self.assertEqual(review_decisions.load()[self.url]['scan_fingerprints'], [review_decisions.fingerprint(job)])
+        self.assertEqual(self.row()['bucket'], 'clean')
+        self.assertNotIn('refresh', ' '.join(self.row()['soft']))
+
+    def test_an_older_positive_review_takes_its_first_scan_text_when_its_quotes_are_in_it(self):
+        job = self.posting()
+        self.daily_run(job)
+        store = review_decisions.load()
+        # As an older review left it: the page text only, and no record of a scan text.
+        del store[self.url]['scan_fingerprints']
+        store[self.url].update(fingerprint='the page text of an older review',
+                               evidence=['Build automated software tests for the payments platform', 'Senior QA Engineer'])
+        review_decisions.F.write_text(json.dumps(store))
+        self.assertIn('refresh', ' '.join(self.row()['soft']))
+        result, call, reader = self.daily_run(job)
+        self.assertEqual((call.call_count, reader.call_count, result['pending']), (0, 0, 0))
+        self.assertEqual(review_decisions.load()[self.url]['scan_fingerprints'], [review_decisions.fingerprint(job)])
+        self.assertEqual(self.row()['bucket'], 'clean')
+        self.assertNotIn('refresh', ' '.join(self.row()['soft']))
+        # From now on the review has a scan text, so a new line in the posting means a new review.
+        result, call, reader = self.daily_run(dict(job, body=job['body'] + ' New: on-call duty each month.'))
+        self.assertEqual((call.call_count, result['reviewed']), (1, 1))
+
+    def test_an_older_review_is_done_again_when_the_board_text_holds_a_line_the_review_did_not_read(self):
+        job = self.posting()
+        self.daily_run(job)
+        self.as_saved_before_the_scan_text_was_kept(self.url)
+        edited = dict(job, body=job['body'] + ' New: three days each week in the Berlin office.')
+        result, call, reader = self.daily_run(edited)
+        self.assertEqual((call.call_count, reader.call_count, result['reviewed']), (1, 1, 1))
+
+    def test_an_exclusion_in_the_queue_is_settled_with_no_review_while_its_quotes_are_in_the_posting(self):
+        job = self.posting(loc='Remote Germany', body=self.GERMANY)
+        self.daily_run(job)
+        self.assertEqual(self.row()['bucket'], 'luna_filtered')
+        store = review_decisions.load()
+        store[self.url].update(scan_fingerprints=[], fingerprint='the page text of an older review',
+                               evidence=['Candidates must reside in Germany.', 'Senior QA Engineer'])
+        review_decisions.F.write_text(json.dumps(store))
+        state.save({self.url: dict(url=self.url, status='pending', reason=agent.AWAITING,
+                                   queued='2026-12-27T06:00:00+00:00')})
+        self.assertTrue(self.row()['agent_pending'])
+        result, call, reader = self.daily_run(job)
+        self.assertEqual((call.call_count, reader.call_count, result['pending']), (0, 0, 0))
+        self.assertEqual(self.row()['bucket'], 'luna_filtered')
+        self.assertFalse(self.row().get('agent_pending'))
+        self.assertEqual(review_decisions.load()[self.url]['scan_fingerprints'], [review_decisions.fingerprint(job)])
+
+    def test_an_exclusion_is_reviewed_again_when_a_quoted_line_leaves_the_posting(self):
+        job = self.posting(loc='Remote Germany', body=self.GERMANY)
+        self.daily_run(job)
+        store = review_decisions.load()
+        store[self.url]['evidence'] = ['Candidates must reside in Germany.', 'Senior QA Engineer']
+        review_decisions.F.write_text(json.dumps(store))
+        opened = dict(job, loc='Remote LATAM', body=self.TEXT + ' Open to candidates in Latin America.')
+        result, call, reader = self.daily_run(opened)
+        self.assertEqual((call.call_count, result['recovered']), (1, 1))
+        self.assertEqual(self.row()['bucket'], 'clean')
+
+    def test_an_exclusion_with_a_changed_line_keeps_its_result_while_the_quotes_stay(self):
+        job = self.posting(loc='Remote Germany', body=self.GERMANY)
+        self.daily_run(job)
+        store = review_decisions.load()
+        store[self.url]['evidence'] = ['Candidates must reside in Germany.', 'Senior QA Engineer']
+        review_decisions.F.write_text(json.dumps(store))
+        result, call, reader = self.daily_run(dict(job, body=self.GERMANY + ' We added a new benefit: a gym pass.'))
+        self.assertEqual((call.call_count, reader.call_count, result['pending']), (0, 0, 0))
+        self.assertEqual(self.row()['bucket'], 'luna_filtered')
+
+    def test_a_positive_review_that_no_run_saw_change_is_queued_and_not_left_flagged(self):
+        job = self.posting()
+        self.daily_run(job)
+        self.board_read(dict(job, body=job['body'] + ' New: three days each week in the Berlin office.'))
+        self.assertIn('refresh', ' '.join(self.row()['soft']))
+        agent.snapshot(self.before)
+        result, call, reader = self.run_with_page(self.page, self.by_place)
+        self.assertEqual((call.call_count, result['reviewed'], result['pending']), (1, 1, 0))
+        self.assertNotIn('refresh', ' '.join(self.row()['soft']))
+
+    def test_a_repost_with_the_same_text_takes_the_review_of_the_first_link(self):
+        first = self.posting(loc='Remote Germany', body=self.GERMANY)
+        self.daily_run(first)
+        repost = self.posting(2, loc='Remote Germany', body=self.GERMANY)
+        result, call, reader = self.daily_run(first, repost)
+        self.assertEqual((call.call_count, reader.call_count, result['pending']), (0, 0, 0))
+        self.assertEqual(self.row(repost['url'])['bucket'], 'luna_filtered')
+        self.assertEqual(marks.load()[repost['url']]['state'], 'luna_filtered')
+        self.assertEqual(review_decisions.load()[repost['url']]['same_text_as'], first['url'])
+
+    def test_a_new_link_with_another_location_gets_its_own_review(self):
+        first = self.posting(loc='Remote Germany', body=self.GERMANY)
+        self.daily_run(first)
+        other = self.posting(2, loc='Remote LATAM', body=self.GERMANY)
+        result, call, reader = self.daily_run(first, other)
+        self.assertEqual((call.call_count, result['reviewed']), (1, 1))
+
+    def test_a_new_job_is_reviewed_before_a_second_look_at_a_reviewed_job(self):
+        old = self.posting()
+        self.daily_run(old)
+        edited = dict(old, body=old['body'] + ' New: three days each week in the Berlin office.')
+        new = self.posting(2, title='Staff QA Engineer')
+        reviewed = []
+        def classify(source, *_):
+            reviewed.append(source['job']['url'])
+            return self.output(source)
+        agent.snapshot(self.before)
+        self.board_read(edited, new)
+        result, _, _ = self.run_with_page(self.page, classify, limit=1)
+        self.assertEqual((reviewed, result['pending']), ([new['url']], 1))
+
+    def test_an_exclusion_the_older_quote_check_turned_down_is_judged_again_once(self):
+        job = self.posting(loc='Remote Germany', body=self.GERMANY)
+        self.daily_run(job)
+        store = review_decisions.load()
+        store[self.url].update(bucket='check', reason=agent.NO_QUOTE + ' Check eligibility and role scope.')
+        del store[self.url]['quote_rule']
+        review_decisions.F.write_text(json.dumps(store))
+        marks.set_fields(self.url, state='')
+        result, call, reader = self.daily_run(job)
+        self.assertEqual((call.call_count, result['archived']), (1, 1))
+        self.assertEqual(review_decisions.load()[self.url]['quote_rule'], agent.QUOTE_RULE)
+        store = review_decisions.load()
+        store[self.url].update(bucket='check', reason=agent.NO_QUOTE + ' Check eligibility and role scope.')
+        review_decisions.F.write_text(json.dumps(store))
+        result, call, reader = self.daily_run(job)
+        self.assertEqual((call.call_count, result['pending']), (0, 0))
+
+    def test_the_quote_check_reads_the_words_and_not_the_spacing_case_or_punctuation(self):
+        def guard(bucket, reason, body, **fields):
+            decision = dict(bucket=bucket, location_eligible='no', arrangement='onsite', software_qa='no',
+                            legal_restriction=True, evidence=['another line of the posting'], reason=reason, **fields)
+            return agent.guard_exclusion({'title': 'Test Engineer', 'body': body}, decision)['bucket']
+        clearance = 'Security Clearance:  Active Top Secret Clearance is required,\nwith a polygraph.'
+        for bucket, reason, body, expected in [
+                ('blocked', 'It says "Active Top Secret clearance is required, with a polygraph".', clearance, 'blocked'),
+                ('blocked', 'Requires “Active TS/SCI with Polygraph,” to start.', 'Active TS/SCI with polygraph', 'blocked'),
+                ('blocked', 'It says "U.S. citizenship is required for this role."',
+                 'Note: U.S. citizenship is required for this role.', 'blocked'),
+                ('blocked', 'It says "Active Top Secret clearance is required".', 'No clearance is needed.', 'check'),
+                ('blocked', 'It says "Must know Selenium and Python".', 'Must know Selenium and Python', 'check'),
+                ('notqa', 'Hardware work: "integration of warheads ... with missile airframes".',
+                 'Leads the integration of warheads and seekers with missile airframes.', 'notqa'),
+                ('notqa', 'Hardware work: "integration of warheads ... with rocket motors".',
+                 'Leads the integration of warheads and seekers with missile airframes.', 'check'),
+                ('notqa', 'The role is "Test Engineer".', 'Test Engineer', 'check'),
+                ('onsite', 'The posting says "Hybrid".', 'Location Type: Hybrid', 'onsite'),
+                ('onsite', r'The posting states "Location Type\n\nOn-site".', 'Location Type\n\nOn-site', 'onsite'),
+                ('onsite', 'The posting says "Remote".', 'Location Type: Remote', 'check'),
+                ('country', 'It says "Our partner is looking for a QA Engineer based in India."',
+                 'Our partner is looking for a QA Engineer based in India.', 'country'),
+                ('country', 'It says "Must be physically located in Malaysia".',
+                 'Must be physically located in Malaysia and use a local connection.', 'country'),
+                ('country', 'It says "Remote United States".', 'Remote United States', 'check')]:
+            with self.subTest(reason=reason):
+                self.assertEqual(guard(bucket, reason, body), expected)
+
+    def test_a_week_of_daily_runs_reviews_each_posting_once_and_keeps_your_marks(self):
+        """The whole flow: found, reviewed, shown, marked, read again by the board, put up again."""
+        keep = self.posting(1)
+        excluded = self.posting(2, title='Lead QA Engineer', loc='Remote Germany', body=self.GERMANY)
+        passed = self.posting(3, title='QA Manager')
+        applied = self.posting(4, title='Staff QA Engineer')
+        jobs = [keep, excluded, passed, applied]
+        calls = []
+        def shown():
+            return sorted(r['url'][-1] for r in report.load() if r['bucket'] in ('clean', 'check', 'level'))
+
+        result, call, _ = self.daily_run(*jobs)
+        calls.append(call.call_count)
+        self.assertEqual(shown(), ['1', '3', '4'])
+        marks.set_fields(passed['url'], state='wont', note='Not for me')
+        marks.set_fields(applied['url'], state='applied')
+        self.assertEqual(shown(), ['1'])
+
+        for day in range(2, 8):
+            if day == 4:
+                # Three jobs are put up again under new links with the same text.
+                jobs += [self.posting(5, title='Lead QA Engineer', loc='Remote Germany', body=self.GERMANY),
+                         self.posting(6, title='QA Manager'), self.posting(7, title='Staff QA Engineer')]
+            if day == 6:
+                jobs[0] = dict(keep, body=keep['body'] + ' New: on-call duty one week each month.')
+            result, call, _ = self.daily_run(*jobs)
+            calls.append(call.call_count)
+            with self.subTest(day=day):
+                self.assertEqual(result['pending'], 0)
+                self.assertEqual(shown(), ['1'])
+        # Day 1 reviews the four jobs. Day 6 reviews the one edited job. No other day starts a review.
+        self.assertEqual(calls, [4, 0, 0, 0, 0, 1, 0])
+        rows = {r['url'][-1]: r for r in report.load()}
+        self.assertEqual({n: rows[n]['bucket'] for n in '234567'},
+                         {'2': 'luna_filtered', '5': 'luna_filtered', '3': 'handled', '6': 'handled',
+                          '4': 'handled', '7': 'handled'})
+        self.assertEqual((rows['6']['state'], rows['7']['state']), ('wont', 'applied'))
+        self.assertEqual(marks.load()[passed['url']]['note'], 'Not for me')
+        self.assertEqual(state.load(), {})
 
     def test_confirmed_exclusion_goes_to_luna_filtered_not_manual_wont(self):
         self.add(loc='Remote Germany')
