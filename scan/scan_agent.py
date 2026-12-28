@@ -69,6 +69,7 @@ AWAITING = 'Awaiting agent confirmation of the scripts’ classification.'
 NO_QUOTE = 'Exclusion lacked a verified posting quote.'
 # Raise it when guard_exclusion accepts more quotes, so the jobs the older check turned down are judged again.
 QUOTE_RULE = 2
+SAVED_TEXT = 'saved text'
 
 
 def switch_provider():
@@ -426,11 +427,32 @@ def review_conflict(job, decision):
     return ''
 
 
-def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, compatible_versions):
+def exclusion_from_saved_text(read_source, audit, shared):
+    """An exclusion that the saved text of the posting proves. Any other result needs the posting page."""
+    try:
+        source = read_source()
+        if source['access_status'] != 'live' or source.get('input_type') != 'evidence':
+            return None
+        value = classify(source, audit / 'saved-text', shared)
+    except ClassifierLimit:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+    if (value['bucket'] in review_decisions.EXCLUSIONS and value['access_status'] == 'live'
+            and not review_conflict(source['job'], value)):
+        return {'source': {**source, 'reader': SAVED_TEXT}, 'value': value}
+    return None
+
+
+def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, compatible_versions,
+                   saved_source=None):
     import hybrid_review
 
     source = {}
     try:
+        excluded = saved_source and exclusion_from_saved_text(saved_source, audit, shared)
+        if excluded:
+            return excluded
         source = read_source()
         job = source['job']
         reviewed = review_decisions.match(job)
@@ -467,9 +489,12 @@ def confirm_in_worker(request):
     row, audit = request['row'], Path(request['audit'])
     reader = browser_reader.Reader(audit / 'reader', maximum=1)
     reader.hybrid = request['hybrid']
-    assessed = assess_posting(row, audit, shared_classifier(),
+    shared = shared_classifier()
+    assessed = assess_posting(row, audit, shared,
                               lambda: browser_source(row, audit, reader=reader),
-                              **request['options'], hybrid=reader.hybrid)
+                              **request['options'], hybrid=reader.hybrid,
+                              saved_source=(lambda: prepare_source(row, bodies.load(), shared))
+                              if request.get('saved_text') else None)
     return {**assessed, 'model': MODEL, 'effort': EFFORT}
 
 
@@ -487,6 +512,7 @@ def share_with_waiting(first, waiting, share=4):
 def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browser_limit=math.inf,
         worker=None, stop_at=None):
     import browser_reader
+    import judge
     import report
     hybrid = use_browser and os.environ.get('JOBKIT_REVIEW_MODE', 'hybrid') == 'hybrid'
     baseline = json.loads(path.read_text())
@@ -508,14 +534,31 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         old_version = (item or {}).get('luna_review_version', '')
         return old_version.startswith('shared-job-classify:') and old_version not in compatible_versions
 
+    def excluded_again(item, job):
+        """The rules exclude a text of a posting that a review excluded before."""
+        return (item.get('bucket') in review_decisions.EXCLUSIONS
+                and bool(judge.judge(job, use_reviews=False)[1]))
+
     def reviewed_as_saved(key, value):
         """The saved review answers for every text on disk: it read that text, a scan saved
-        it while the review stood, or the text still holds every line an exclusion quoted."""
+        it while the review stood, the text still holds every line an exclusion quoted, or
+        the rules exclude the text of a job the review excluded."""
         # The reviewer and the scans read one posting as different text; only new text is a change.
         item, found = decisions.get(key), texts.get(key) or {}
         return bool(item and found) and all(
-            fingerprint in found and review_decisions.evidence_stands(item, found[fingerprint])
+            fingerprint in found and (review_decisions.evidence_stands(item, found[fingerprint])
+                                      or excluded_again(item, found[fingerprint]))
             for fingerprint in set(value['fingerprints']) - review_decisions.prints(item))
+
+    def excluded_before(key, row):
+        """The rules or the saved review exclude the job, so its saved text can confirm that with no page read."""
+        item = decisions.get(key) or {}
+        return bool(use_browser
+                    and (row.get('hard') or item.get('bucket') in review_decisions.EXCLUSIONS
+                         or item.get('reason', '').startswith(NO_QUOTE))
+                    and rules.strip((cache.get(row['url']) or {}).get('body') or '').strip()
+                    and not row.get('closed') and row.get('bucket') != 'failed'
+                    and not pending[key].get('fresh_required'))
 
     def unchanged_closure(key, value):
         old = baseline['jobs'].get(key)
@@ -602,7 +645,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             item['row']['sources'] = sorted(rows[key].get('sources') or {'google'})
     scan_agent_state.save(pending)
     counts = Counter({name: 0 for name in ('reviewed', 'confirmed', 'corrected', 'archived', 'recovered',
-                                         'shortlisted', 'cached', 'failed', 'timed_out', 'manual_or_missing')})
+                                         'shortlisted', 'cached', 'failed', 'timed_out', 'manual_or_missing',
+                                         'no_page_read')})
     results = []
     requested = {scan_agent_state.identity(url) for url in urls or ()}
     targets = [key for key in pending if not requested or key in requested]
@@ -643,6 +687,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         source = {}
         try:
             options = dict(force=key in forced, version=version, compatible_versions=sorted(compatible_versions))
+            saved_text = excluded_before(key, row)
+            started = time.monotonic()
             if use_browser:
                 source = {'access_status': 'unread'}
                 budget_exhausted = (browser_attempts >= browser_limit if worker is not None
@@ -657,7 +703,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 posting = {name: row[name] for name in ('url', 'title', 'company', 'loc', 'src',
                                                          'alt_url', 'closed', 'bucket') if name in row}
                 assessed = worker.request({'mode': 'confirm', 'row': posting, 'audit': str(audit),
-                                           'hybrid': hybrid, 'options': options})
+                                           'hybrid': hybrid, 'options': options, 'saved_text': saved_text})
                 model, effort = assessed['model'], assessed['effort']
             else:
                 if use_browser:
@@ -670,7 +716,9 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                     def read_source():
                         return prepare_source(row, cache, shared,
                                               require_fresh=pending[key].get('fresh_required', False))
-                assessed = assess_posting(row, audit, shared, read_source, hybrid=hybrid, **options)
+                assessed = assess_posting(row, audit, shared, read_source, hybrid=hybrid, **options,
+                                          saved_source=(lambda: prepare_source(row, cache, shared))
+                                          if saved_text else None)
                 model, effort = MODEL, EFFORT
             if 'pause' in assessed:
                 raise ClassifierLimit(assessed['pause'])
@@ -678,6 +726,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 source['access_status'] = assessed['access_status'] or source.get('access_status')
                 raise ValueError(assessed['error'])
             source, value = assessed['source'], assessed['value']
+            assessed_at = time.monotonic()
             if value is None:
                 review_decisions.accept(url, scanned.get(key, ()))
                 pending.pop(key)
@@ -707,7 +756,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                             usage=value.get('usage'), seconds=value.get('seconds'), quote_rule=QUOTE_RULE)
             if use_browser:
                 decision.update(reader=source.get('reader'), read_at=source.get('read_at'),
-                                location_page_checked=True)
+                                location_page_checked=source.get('reader') != SAVED_TEXT)
             if decision['bucket'] == 'closed':
                 decision['closure_evidence'] = source.get('closure_evidence')
             outcome = persist(url, row, job, decision, audit,
@@ -717,11 +766,14 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             counts['reviewed'] += 1
             counts['corrected' if before['bucket'] != decision['bucket'] else 'confirmed'] += 1
             counts['archived' if decision['bucket'] in ARCHIVE else 'shortlisted'] += 1
+            counts['no_page_read'] += source.get('reader') == SAVED_TEXT
             if before['previous_state'] == 'luna_filtered' and decision['bucket'] in SHORTLIST:
                 counts['recovered'] += 1
             results.append({'url': url, 'script_bucket': before['bucket'], 'bucket': decision['bucket'],
                             'category': value['category'], 'reason': value['reason'],
-                            'seconds': value['seconds'], 'usage': value.get('usage'), **outcome})
+                            'seconds': value['seconds'], 'usage': value.get('usage'), **outcome,
+                            'read_and_model_seconds': round(assessed_at - started, 1),
+                            'save_seconds': round(time.monotonic() - assessed_at, 1)})
             storage.write_json(audit / 'routing.json', results[-1], indent=2)
             print(f'{number}: {value["category"]}: {url}', flush=True)
         except ClassifierLimit as error:

@@ -308,6 +308,9 @@ class DailyConfirmationTests(unittest.TestCase):
         cache[url] = dict(cache[url], title=f"Job Application for {cache[url]['title']} at example", loc='',
                           body=self.page(row))
         bodies.save(cache)
+        board = json.loads(self.board.read_text())
+        board[url].update(title=cache[url]['title'], loc='')
+        self.board.write_text(json.dumps(board))
         self.assertEqual(review_decisions.fingerprint(bodies.as_job(url, cache[url])), item['fingerprint'])
 
     def row(self, url=None):
@@ -345,6 +348,10 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual(review_decisions.load()[self.url]['scan_fingerprints'], [review_decisions.fingerprint(job)])
         self.assertEqual(self.row()['bucket'], 'clean')
         self.assertNotIn('refresh', ' '.join(self.row()['soft']))
+        # The board read also puts the board's title and location back in the row and in the saved text.
+        row, saved = json.loads(self.board.read_text())[self.url], bodies.load()[self.url]
+        self.assertEqual((row['title'], row['loc'], saved['title'], saved['loc']),
+                         (job['title'], job['loc'], job['title'], job['loc']))
 
     def test_an_older_positive_review_takes_its_first_scan_text_when_its_quotes_are_in_it(self):
         job = self.posting()
@@ -497,6 +504,101 @@ class DailyConfirmationTests(unittest.TestCase):
                 ('country', 'It says "Remote United States".', 'Remote United States', 'check')]:
             with self.subTest(reason=reason):
                 self.assertEqual(guard(bucket, reason, body), expected)
+
+    def run_with_chrome(self, classifier=None, **options):
+        """The daily review step. Chrome reads the posting page when the saved text does not settle the job."""
+        def read(row, *_arguments, **_options):
+            return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
+                    'read_at': '2026-12-28T10:00:00+00:00',
+                    'job': dict(url=row['url'], title=f"Job Application for {row['title']} at example",
+                                company='example', loc='', country='', remote=True, body=self.page(row))}
+        with mock.patch.object(agent, 'browser_source', side_effect=read) as page, \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            result, call = self.run_check(classifier, use_browser=True, **options)
+        return result, call, page
+
+    def excluded_by_the_rules(self, number=1):
+        job = self.posting(number, loc='United States', body=self.GERMANY)
+        agent.snapshot(self.before)
+        self.board_read(job)
+        self.assertTrue(self.row(job['url'])['hard'])
+        return job
+
+    def test_a_job_the_rules_exclude_is_confirmed_from_its_saved_text_with_no_page_read(self):
+        job = self.excluded_by_the_rules()
+        result, call, page = self.run_with_chrome(self.by_place)
+        self.assertEqual((call.call_count, page.call_count), (1, 0))
+        self.assertEqual((result['reviewed'], result['archived'], result['no_page_read'], result['pending']), (1, 1, 1, 0))
+        self.assertEqual(self.row()['bucket'], 'luna_filtered')
+        review = review_decisions.load()[self.url]
+        self.assertEqual((review['reader'], review['location_page_checked']), (agent.SAVED_TEXT, False))
+        self.assertEqual(review['fingerprint'], review_decisions.fingerprint(job))
+        agent.snapshot(self.before)
+        self.board_read(job)
+        result, call, page = self.run_with_chrome(self.by_place)
+        self.assertEqual((call.call_count, page.call_count, result['pending']), (0, 0, 0))
+
+    def test_the_page_is_read_when_the_saved_text_does_not_confirm_the_exclusion(self):
+        self.excluded_by_the_rules()
+        read = []
+        def classify(source, *_):
+            read.append(source.get('reader', agent.SAVED_TEXT))
+            return self.output(source, 'clean')
+        result, call, page = self.run_with_chrome(classify)
+        self.assertEqual((read, page.call_count), ([agent.SAVED_TEXT, 'Google Chrome (isolated)'], 1))
+        self.assertEqual((result['reviewed'], result['shortlisted'], result['no_page_read']), (1, 1, 0))
+        review = review_decisions.load()[self.url]
+        self.assertEqual((review['bucket'], review['reader'], review['location_page_checked']),
+                         ('clean', 'Google Chrome (isolated)', True))
+
+    def test_the_page_is_read_when_the_review_of_the_saved_text_fails(self):
+        self.excluded_by_the_rules()
+        def classify(source, *_):
+            if 'reader' not in source:
+                raise ValueError('Posting review failed after retry: no result')
+            return self.output(source, 'country')
+        result, call, page = self.run_with_chrome(classify)
+        self.assertEqual((call.call_count, page.call_count, result['archived'], result['no_page_read']), (2, 1, 1, 0))
+
+    def test_a_job_with_no_exclusion_is_reviewed_from_the_page_only(self):
+        agent.snapshot(self.before)
+        self.board_read(self.posting())
+        self.assertFalse(self.row()['hard'])
+        result, call, page = self.run_with_chrome(self.by_place)
+        self.assertEqual((call.call_count, page.call_count, result['no_page_read']), (1, 1, 0))
+        self.assertTrue(review_decisions.load()[self.url]['location_page_checked'])
+
+    def test_a_saved_exclusion_stands_when_the_rules_exclude_the_new_text_too(self):
+        job = self.excluded_by_the_rules()
+        self.run_with_chrome(self.by_place)
+        agent.snapshot(self.before)
+        self.board_read(dict(job, body=self.TEXT + ' This role hires in Germany only. Applicants need a German address.'))
+        self.assertTrue(self.row()['hard'])
+        result, call, page = self.run_with_chrome(self.by_place)
+        self.assertEqual((call.call_count, page.call_count, result['pending']), (0, 0, 0))
+        self.assertEqual(self.row()['bucket'], 'luna_filtered')
+
+    def test_a_saved_exclusion_the_rules_do_not_repeat_is_judged_again_from_the_saved_text(self):
+        job = self.excluded_by_the_rules()
+        self.run_with_chrome(self.by_place)
+        agent.snapshot(self.before)
+        self.board_read(dict(job, loc='Remote LATAM',
+                             body=self.TEXT + ' This role hires in Germany only. Applicants need a German address.'))
+        self.assertFalse(agent.script_verdict(self.row(), bodies.load())['hard'])
+        def onsite(source, *_):
+            return dict(self.output(source), bucket='onsite', arrangement='onsite',
+                        category=agent_review.LABELS['onsite'])
+        result, call, page = self.run_with_chrome(onsite)
+        self.assertEqual((call.call_count, page.call_count, result['no_page_read']), (1, 0, 1))
+
+    def test_the_page_is_read_when_the_posting_contradicts_the_exclusion_from_the_saved_text(self):
+        job = self.excluded_by_the_rules()
+        self.run_with_chrome(self.by_place)
+        agent.snapshot(self.before)
+        self.board_read(dict(job, loc='Remote LATAM',
+                             body=self.TEXT + ' This role hires in Germany only. Applicants need a German address.'))
+        result, call, page = self.run_with_chrome(self.by_place)
+        self.assertEqual((call.call_count, page.call_count, result['no_page_read']), (2, 1, 0))
 
     def test_a_week_of_daily_runs_reviews_each_posting_once_and_keeps_your_marks(self):
         """The whole flow: found, reviewed, shown, marked, read again by the board, put up again."""
