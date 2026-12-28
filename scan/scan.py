@@ -36,6 +36,7 @@ SLICE_SECONDS = 2100
 
 import bodies
 import judge as judging
+import review_decisions
 import runlog
 import storage
 import compensation
@@ -205,7 +206,11 @@ def main():
         storage.write_json(BOARD_LOG, asked, indent=1, sort_keys=True)
         bodies.save(store)
         salary_boards.save()
+        # A review that read the posting page stays valid for the board's wording of it.
+        review_decisions.carry(replaced)
+        replaced.clear()
 
+    replaced = []
     seen = json.loads(SEEN.read_text()) if SEEN.exists() else {}
     # The text the rules read, kept so a rules change needs no new sweep.
     store = bodies.load()
@@ -266,7 +271,11 @@ def main():
             if not judging.keep(t):
                 continue
             job["country"] = job.get("country") or ""
+            before = store.get(job["url"])
             bodies.put(store, job["url"], job)
+            if before and before != store[job["url"]]:
+                replaced.append((job["url"], bodies.as_job(job["url"], before),
+                                 bodies.as_job(job["url"], store[job["url"]])))
             _, hard, soft = judging.judge(job)
             # Always re-judge: the rules change, so a stale verdict must not stick.
             prev = seen.get(job["url"])

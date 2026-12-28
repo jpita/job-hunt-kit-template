@@ -11,6 +11,10 @@ F = config.STATE / "review-decisions.json"
 PREFIX = "reviewed classification: "
 BUCKETS = {"clean", "check", "level", "country", "blocked", "notqa", "onsite"}
 KEPT = 6
+EXCLUSIONS = {"country", "blocked", "notqa", "onsite"}
+# Shorter text proves nothing: any page holds a few common words.
+READ_BEFORE_CHARS = 200
+EVIDENCE_CHARS = 40
 
 
 def identity(url):
@@ -51,13 +55,66 @@ def covers(item, job):
 def accept(url, scan_prints):
     """Record scan text that was saved while the posting still read as it did in the review."""
     store = load()
-    item = store.get(identity(url))
-    new = sorted(set(scan_prints) - prints(item)) if item else []
-    if not new:
+    if not record(store, identity(url), scan_prints):
         return False
-    item["scan_fingerprints"] = [*(item.get("scan_fingerprints") or ()), *new][-KEPT:]
     storage.write_json(F, store, indent=1)
     return True
+
+
+def squash(text):
+    """Letters and digits only, so spacing, case and punctuation do not count as a change."""
+    return re.sub(r"[\W_]+", "", rules.strip(text or "")).casefold()
+
+
+def whole(job):
+    return squash(" ".join(str(job.get(name) or "") for name in ("title", "loc", "country", "body")))
+
+
+def read_before(new, old):
+    """The new text holds nothing the old text did not: it sits whole inside it.
+
+    A board gives the description alone, and the posting page wraps the same description
+    in its own buttons and headings. An added or changed line breaks the match.
+    """
+    body, page = squash(new.get("body")), whole(old)
+    return (len(body) >= READ_BEFORE_CHARS and body in page
+            and all(squash(new.get(name)) in page for name in ("title", "loc")))
+
+
+def evidence_stands(item, job):
+    """A saved exclusion holds while every line it quoted is still in the posting.
+
+    A review saved before scan texts were recorded has no scan text to compare with. Its
+    first scan text is taken as read on the same proof, whatever the result of the review.
+    """
+    item = item or {}
+    quotes = [squash(quote) for quote in item.get("evidence") or ()]
+    text = whole(job)
+    return ((item.get("bucket") in EXCLUSIONS or "scan_fingerprints" not in item)
+            and item.get("bucket") in BUCKETS and sum(map(len, quotes)) >= EVIDENCE_CHARS
+            and all(quote and quote in text for quote in quotes))
+
+
+def record(store, key, new):
+    item = store.get(key)
+    new = sorted(set(new) - prints(item)) if item else []
+    if new:
+        item["scan_fingerprints"] = [*(item.get("scan_fingerprints") or ()), *new][-KEPT:]
+    return bool(new)
+
+
+def carry(replaced):
+    """Keep a review when a scan saves a text that the review has read in full.
+
+    replaced: (url, the text saved before, the text saved now).
+    """
+    store = load()
+    kept = [url for url, old, new in replaced
+            if covers(store.get(identity(url)), old) and read_before(new, old)
+            and record(store, identity(url), [fingerprint(new)])]
+    if kept:
+        storage.write_json(F, store, indent=1)
+    return kept
 
 
 def match(job):
