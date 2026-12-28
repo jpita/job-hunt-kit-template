@@ -197,6 +197,10 @@ class OneShotTests(unittest.TestCase):
         self.assertEqual(title(greenhouse, 'QA Engineer at Example'), 'QA Engineer at Example')
         self.assertEqual(title(ashby, 'Test Lead @ Example Labs', 'example-labs'), 'Test Lead')
         self.assertEqual(title(ashby, 'Tester @ night shift', 'example-labs'), 'Tester @ night shift')
+        for board, employer in (('base-power', 'Base Power Company'), ('rivianvw.tech', 'Rivian and Volkswagen Group'),
+                                ('g2i', 'G2i Inc.'), ('union-tech', 'Union Technologies')):
+            self.assertEqual(title(ashby, f'Test Lead @ {employer}', board), 'Test Lead')
+        self.assertEqual(title(ashby, 'Tester @ Base camp', 'union-tech'), 'Tester @ Base camp')
         self.assertEqual(title(ashby, 'Test Lead @ Example Labs'), 'Test Lead @ Example Labs')
         self.assertEqual(title(self.url, 'Job Application for QA Engineer at Example'),
                          'Job Application for QA Engineer at Example')

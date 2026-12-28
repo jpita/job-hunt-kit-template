@@ -1,3 +1,4 @@
+import os
 import re
 from urllib.parse import unquote, urlsplit
 
@@ -32,8 +33,11 @@ def posting_title(url, title, company=''):
         return match[1].strip() if match else title
     if host.endswith('.ashbyhq.com'):
         # "Tester @ night shift" is a job title. Only the employer's own name is cut.
+        # The board name is a short form of it: "base-power" for "Base Power Company".
         name, at, employer = title.rpartition(' @ ')
         plain = lambda text: re.sub(r'[\W_]+', '', text or '').casefold()
-        if at and plain(company) and plain(employer) == plain(company):
+        first = plain(re.split(r'[\W_]+', (company or '').strip())[0])
+        shared = len(os.path.commonprefix([plain(employer), plain(company)]))
+        if at and len(first) >= 3 and shared >= min(5, len(first)):
             return name.strip()
     return title
