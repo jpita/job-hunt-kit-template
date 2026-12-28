@@ -21,3 +21,19 @@ def posting_url(url):
                     query += '&' + parts.query
             return parts._replace(path=parts.path[:suffix.start()], query=query).geturl()
     return url
+
+
+def posting_title(url, title, company=''):
+    """The job title inside the tab title of a Greenhouse or Ashby posting page."""
+    title = title or ''
+    host = (urlsplit(url).hostname or '').lower()
+    if host.endswith('.greenhouse.io'):
+        match = re.fullmatch(r'Job Application for (.+) at .+', title)
+        return match[1].strip() if match else title
+    if host.endswith('.ashbyhq.com'):
+        # "Tester @ night shift" is a job title. Only the employer's own name is cut.
+        name, at, employer = title.rpartition(' @ ')
+        plain = lambda text: re.sub(r'[\W_]+', '', text or '').casefold()
+        if at and plain(company) and plain(employer) == plain(company):
+            return name.strip()
+    return title

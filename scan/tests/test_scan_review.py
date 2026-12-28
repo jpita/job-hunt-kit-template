@@ -188,6 +188,31 @@ class OneShotTests(unittest.TestCase):
         self.assertEqual((found['title'], found['loc']), (page['title'], 'Lisbon'))
         self.assertEqual(bodies.load()[self.url]['body'], self.job['body'])
 
+    def test_a_page_tab_title_is_cut_to_the_job_title(self):
+        greenhouse = 'https://job-boards.greenhouse.io/example/jobs/123'
+        ashby = 'https://jobs.ashbyhq.com/example-labs/11111111-1111-1111-1111-111111111111'
+        title = luna.posting_title
+        self.assertEqual(title(greenhouse, 'Job Application for QA Engineer at Example'), 'QA Engineer')
+        self.assertEqual(title(greenhouse, 'Job Application for Tester at Scale at Example Labs'), 'Tester at Scale')
+        self.assertEqual(title(greenhouse, 'QA Engineer at Example'), 'QA Engineer at Example')
+        self.assertEqual(title(ashby, 'Test Lead @ Example Labs', 'example-labs'), 'Test Lead')
+        self.assertEqual(title(ashby, 'Tester @ night shift', 'example-labs'), 'Tester @ night shift')
+        self.assertEqual(title(ashby, 'Test Lead @ Example Labs'), 'Test Lead @ Example Labs')
+        self.assertEqual(title(self.url, 'Job Application for QA Engineer at Example'),
+                         'Job Application for QA Engineer at Example')
+        self.assertEqual(title(greenhouse, None), '')
+
+    def test_the_report_shows_the_job_title_of_a_row_saved_with_a_page_tab_title(self):
+        greenhouse = 'https://job-boards.greenhouse.io/example/jobs/123'
+        ashby = 'https://jobs.ashbyhq.com/example-labs/11111111-1111-1111-1111-111111111111'
+        board = json.loads(self.board.read_text())
+        base = next(iter(board.values()))
+        board[greenhouse] = dict(base, src='greenhouse', title='Job Application for Senior QA Engineer at Example', loc='')
+        board[ashby] = dict(base, src='ashby', company='example-labs', title='Senior QA Engineer @ Example Labs')
+        self.board.write_text(json.dumps(board))
+        rows = {row['url']: row for row in report.load()}
+        self.assertEqual((rows[greenhouse]['title'], rows[ashby]['title']), ('Senior QA Engineer', 'Senior QA Engineer'))
+
     def test_a_first_read_with_no_scan_text_saves_the_page_text(self):
         luna.persist(self.url, self.row, self.job, self.decision('clean'), self.audit)
         self.assertEqual(bodies.load()[self.url]['body'], self.job['body'])

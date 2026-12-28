@@ -23,7 +23,7 @@ import config
 
 import judge
 import marks as feedback
-from posting_url import posting_url
+from posting_url import posting_title, posting_url
 import rank
 import review_decisions
 import rule_reports
@@ -314,7 +314,8 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             hard, soft = v.get("blocked", []), v.get("check", [])
             closed = v.get("closed", "")
             rows[url] = dict(
-                company=v.get("company", "?"), src=v.get("src", ""), title=v.get("title", ""), url=url,
+                company=v.get("company", "?"), src=v.get("src", ""), url=url,
+                title=posting_title(url, v.get("title", ""), v.get("company")),
                 hard=hard, soft=soft,
                 # The board no longer lists it. That outranks every other
                 # verdict: a role you cannot apply to is not worth reviewing.
@@ -348,7 +349,7 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
                     rows[url]["first_seen"] = r["first_seen"]
             else:
                 rows[url] = dict(
-                    company=r["company"], title=r["title"], url=url,
+                    company=r["company"], title=posting_title(url, r["title"], r["company"]), url=url,
                     hard=r["hard"], soft=r["soft"], bucket=rules.canonical_bucket(r["bucket"]),
                     first_seen=r["first_seen"], sources={"google"},
                     pay=r.get("pay", ""), posted=r.get("posted", ""),
