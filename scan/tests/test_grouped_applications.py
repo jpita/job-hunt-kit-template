@@ -31,6 +31,7 @@ _me.mkdir()
 os.environ.setdefault("JOBKIT_ME", str(_me))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import bodies
 import marks
 import report
 import review_decisions
@@ -114,6 +115,42 @@ class GroupedApplicationTests(unittest.TestCase):
     def test_regional_wont_does_not_hide_other_variants(self):
         marks.set_fields(self.urls[0], state='wont')
         self.assertNotEqual(self.rows()[self.urls[1]]['bucket'], 'handled')
+
+    def save_texts(self, texts):
+        path = pathlib.Path(self.board).parent / 'bodies.json.gz'
+        patch = mock.patch.object(bodies, 'F', path)
+        patch.start(); self.addCleanup(patch.stop)
+        cache = {}
+        for url, (loc, body) in texts.items():
+            bodies.put(cache, url, dict(title='Senior Quality Engineer', loc=loc, country='', remote=True, body=body))
+        bodies.save(cache)
+
+    def test_a_wont_covers_a_repost_with_the_same_text_and_no_other_link_of_the_role(self):
+        repost, regional, edited = self.urls[1], self.urls[2], 'https://jobs.ashbyhq.com/circle/edited'
+        self.data[edited] = self.data[self.urls[0]].copy()
+        self.write_board()
+        text = 'Test the payments platform. Candidates must reside in Canada.'
+        self.save_texts({self.urls[0]: ('Canada', text), repost: ('Canada', text), regional: ('Brazil', text),
+                         edited: ('Canada', text + ' Now open to Latin America.'),
+                         self.other: ('Canada', text)})
+        marks.set_fields(self.urls[0], state='wont', note='Not for me')
+        rows = self.rows()
+        self.assertEqual((rows[repost]['state'], rows[repost]['bucket']), ('wont', 'handled'))
+        for url in (regional, edited, self.other, self.different):
+            with self.subTest(url=url):
+                self.assertNotEqual(rows[url]['bucket'], 'handled')
+        self.assertEqual(marks.load().get(repost), None)
+
+    def test_reopening_a_repost_covered_by_a_wont_reopens_it(self):
+        repost = self.urls[1]
+        text = 'Test the payments platform. Candidates must reside in Canada.'
+        self.save_texts({self.urls[0]: ('Canada', text), repost: ('Canada', text)})
+        marks.set_fields(self.urls[0], state='wont', note='Not for me')
+        row = self.rows()[repost]
+        serve.set_mark(repost, state='', context=dict(company=row['company'], title=row['title'], state=row['state'],
+                                                      urls=[self.urls[0], repost]))
+        self.assertNotEqual(self.rows()[repost]['bucket'], 'handled')
+        self.assertEqual(marks.load()[self.urls[0]]['note'], 'Not for me')
 
     def test_duplicate_click_preserves_original_application_date(self):
         marks.set_fields(self.urls[0], state='applied', note='Original submission')

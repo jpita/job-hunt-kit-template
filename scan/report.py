@@ -518,6 +518,22 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             if r["bucket"] == "clean":
                 r["bucket"] = "check"
             r["soft"].append("Check application history: previously applied at this company")
+    # A posting you passed on, put up again under a new link with the same text, is the
+    # same decision. A link for another place has another location, so it stays open.
+    def text_print(url):
+        saved = cache.get(url) or {}
+        return (review_decisions.fingerprint(bodies.as_job(url, saved))
+                if (saved.get("body") or "").strip() else "")
+
+    passed = {}
+    for url, mark in marks.items():
+        row = by_job.get(job_identity(url))
+        if mark["state"] == "wont" and row and text_print(url):
+            passed.setdefault(role_identity(row), set()).add(text_print(url))
+    for r in rows.values():
+        same_role = passed.get(role_identity(r))
+        if same_role and not r["state"] and text_print(r["url"]) in same_role:
+            r.update(state="wont", bucket="handled")
     if not salary and not dashboard:
         return list(rows.values())
     rates = salary_rates.load()
