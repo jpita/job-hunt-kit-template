@@ -600,6 +600,26 @@ class DailyConfirmationTests(unittest.TestCase):
         result, call, page = self.run_with_chrome(self.by_place)
         self.assertEqual((call.call_count, page.call_count, result['no_page_read']), (2, 1, 0))
 
+    def test_the_review_step_fails_when_failed_reviews_outnumber_finished_ones(self):
+        jobs = [self.posting(number, title=f'QA Engineer {number}') for number in range(1, 6)]
+        def broken_after(finished):
+            done = []
+            def classify(source, *_):
+                if len(done) >= finished:
+                    raise ValueError('Posting review failed after retry: CLI exit 1')
+                done.append(source['job']['url'])
+                return self.output(source)
+            return classify
+        agent.snapshot(self.before)
+        self.board_read(*jobs)
+        result, _, _ = self.run_with_page(self.page, broken_after(1))
+        self.assertEqual((result['reviewed'], result['failed'], result['step_failed']), (1, 4, True))
+        # The failed jobs stay queued. A run with more finished reviews than failures is not a failed step.
+        result, _, _ = self.run_with_page(self.page, broken_after(2))
+        self.assertEqual((result['reviewed'], result['failed'], result['step_failed'], result['pending']), (2, 2, False, 2))
+        result, _, _ = self.run_with_page(self.page, broken_after(2))
+        self.assertEqual((result['reviewed'], result['failed'], result['pending']), (2, 0, 0))
+
     def test_a_week_of_daily_runs_reviews_each_posting_once_and_keeps_your_marks(self):
         """The whole flow: found, reviewed, shown, marked, read again by the board, put up again."""
         keep = self.posting(1)

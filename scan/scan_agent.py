@@ -802,7 +802,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             storage.write_json(audit / 'failure.json', pending[key], indent=2)
             print(f'{number}: pending: {url}: {str(error)[:160]}', flush=True)
     through = counts['reviewed'] + counts['cached'] + counts['manual_or_missing']
-    step_failed = bool(paused_reason) or (not through and counts['failed'] >= 3)
+    step_failed = bool(paused_reason) or counts['failed'] >= max(3, through + 1)
     summary = {'model': model, 'reasoning_effort': effort, 'signature': version,
                **counts, 'pending': len(pending), 'step_failed': step_failed,
                'audit': str(audit_root), 'results': results}
