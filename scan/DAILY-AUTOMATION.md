@@ -29,6 +29,10 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - A review never replaces the text, title or location that a scan saved.
 - A board read that saves text the review already read in full keeps the review. One added or changed line starts a new review.
 - A saved exclusion stands while every line it quoted is in the saved text. No page is read.
+- A saved exclusion also stands when the rules exclude the new text.
+- A job that the rules or a saved review exclude is reviewed from its saved text first. The page is read only when that text does not confirm the exclusion.
+- The run summary counts these reviews as `no_page_read`. Each result records `read_and_model_seconds` and `save_seconds`.
+- The report shows the job title when a row holds the tab title of a Greenhouse or Ashby page.
 - A review saved before 23 Dec 2026 has no scan text. It takes its first scan text on the same proof. Without that proof, one review settles it.
 - A positive review whose saved text changed is queued for a new review.
 - A new link at the same company with the same text takes the saved review. A Won't mark also covers that link.
