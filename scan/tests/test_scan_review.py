@@ -172,6 +172,26 @@ class OneShotTests(unittest.TestCase):
         self.assertEqual(row['bucket'], 'check')
         self.assertIn('refresh Agent review', ' '.join(row['soft']))
 
+    def test_a_review_keeps_the_title_and_location_the_scan_saved_and_fills_an_empty_one(self):
+        board = json.loads(self.board.read_text())
+        board[self.url].update(title='QA Engineer', loc='Remote Europe')
+        self.board.write_text(json.dumps(board))
+        self.google.write_text(json.dumps([dict(url=self.url, company='example', title='', loc='', hard=[], soft=[],
+                                                bucket='check', first_seen='2026-10-07')]))
+        self.scan_saves()
+        page = {**self.job, 'title': 'Job Application for QA Engineer at example', 'loc': 'Lisbon',
+                'body': 'Back to jobs QA Engineer Apply Build automated software tests. Submit application'}
+        luna.persist(self.url, self.row, page, self.decision('clean'), self.audit)
+        saved = json.loads(self.board.read_text())[self.url]
+        self.assertEqual((saved['title'], saved['loc']), ('QA Engineer', 'Remote Europe'))
+        found = json.loads(self.google.read_text())[0]
+        self.assertEqual((found['title'], found['loc']), (page['title'], 'Lisbon'))
+        self.assertEqual(bodies.load()[self.url]['body'], self.job['body'])
+
+    def test_a_first_read_with_no_scan_text_saves_the_page_text(self):
+        luna.persist(self.url, self.row, self.job, self.decision('clean'), self.audit)
+        self.assertEqual(bodies.load()[self.url]['body'], self.job['body'])
+
     def test_a_first_read_with_no_scan_text_records_no_scan_text(self):
         luna.persist(self.url, self.row, self.job, self.decision('clean'), self.audit)
         self.assertEqual(review_decisions.load()[self.url]['scan_fingerprints'], [])

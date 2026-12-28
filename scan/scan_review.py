@@ -212,6 +212,11 @@ def classify(job, access, audit):
     raise ValueError('Review failed validation: '+'; '.join(failures))
 
 
+def own_text(item, job):
+    """A scan's own title and location stay; the page a review read words them another way."""
+    return dict(title=item.get('title') or job['title'], loc=item.get('loc') or job.get('loc', ''))
+
+
 def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERSION):
     """Write only this posting/its URL aliases; preserve manual decisions."""
     if decision.get('access_status') in ('unread', 'partial'):
@@ -237,7 +242,7 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
     for key, item in board.items():
         if key not in aliases:
             continue
-        item.update(title=job['title'], loc=job.get('loc',''), blocked=[], check=soft)
+        item.update(**own_text(item, job), blocked=[], check=soft)
         if bucket == 'closed':
             item['closed'] = today
             if decision.get('closure_evidence'):
@@ -248,7 +253,7 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
     for item in google:
         if item['url'] not in aliases:
             continue
-        item.update(title=job['title'], loc=job.get('loc',''), hard=[], soft=soft, bucket=bucket)
+        item.update(**own_text(item, job), hard=[], soft=soft, bucket=bucket)
         if bucket == 'closed':
             item['closed'] = today
             if decision.get('closure_evidence'):
@@ -263,8 +268,8 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
     if bucket != 'closed':
         store = review_decisions.load()
         cache = bodies.load()
-        scanned = {review_decisions.fingerprint(bodies.as_job(key, cache[key])) for key in aliases
-                   if ((cache.get(key) or {}).get('body') or '').strip()}
+        scan_text = {key for key in aliases if ((cache.get(key) or {}).get('body') or '').strip()}
+        scanned = {review_decisions.fingerprint(bodies.as_job(key, cache[key])) for key in scan_text}
         for key in aliases:
             reviewed_job = {**job, 'url':key}
             reviewed = review_decisions.fingerprint(reviewed_job)
@@ -272,7 +277,8 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
                 scan_fingerprints=sorted(scanned - {reviewed})[-review_decisions.KEPT:],
                 bucket=bucket, hard=[], soft=soft, geography_policy=GEOGRAPHY_POLICY,
                 luna_review_version=review_version, date=today, **{k:v for k,v in decision.items() if k != 'bucket'})
-            bodies.put(cache, key, reviewed_job)
+            if key not in scan_text:
+                bodies.put(cache, key, reviewed_job)
         storage.write_json(review_decisions.F, store, indent=1)
         bodies.save(cache)
     storage.write_json(report.BOARD, board, indent=1)
