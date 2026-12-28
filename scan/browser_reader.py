@@ -370,6 +370,11 @@ class Reader:
             destination = re.match(r'^/(?:[a-z]{2}(?:-[a-z0-9]{2,4})?/)?([^/]+)/jobs(?:/|$)',
                                    resolved.path, re.I)
             missing = re.search(r'This job post is no longer available', body)
+            # The link of a removed job can also open the employer's job list with no notice.
+            job_id = r'/jobs/[0-9a-f-]{16,40}(?:/|$)'
+            if (not missing and re.search(job_id, requested.path, re.I)
+                    and not re.search(job_id, resolved.path, re.I)):
+                missing = re.search(r'Here are our current job openings\.', body)
             explicit_removal = bool(missing and company and destination
                                     and company[1].casefold() == destination[1].casefold())
         # Some boards retain the entire description after applications close.

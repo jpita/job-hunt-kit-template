@@ -303,6 +303,55 @@ class RemovalProofTests(unittest.TestCase):
         self.assertEqual(self.check(board, gone), ('unknown', '', None))
 
 
+class RipplingJobListTests(unittest.TestCase):
+    """A Rippling job link that opens the employer's job list is a removed posting."""
+    JOB = 'https://ats.rippling.com/example-careers/jobs/885d1896-3610-428a-b008-9dcadfbbcc48'
+    LIST = ('Job openings\n\nHere are our current job openings. Please click on the job title for more '
+            'information, and apply from that page if you are interested.\n\n4 roles across all departments\n'
+            + 'Senior Manager, Finance\nAtlanta, GA (Hybrid)\nView job\n' * 30)
+
+    def read(self, resolved, body, title='Job openings | Example, Inc.'):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        reader = browser_reader.Reader(root / 'reader')
+        page = dict(id=0, url=self.JOB, resolved_url=resolved, http_status=200, page_title=title, body=body,
+                    read_at='2026-12-28T10:00:00+00:00', verified_navigation=True, connected=True)
+        reader.cache[self.JOB] = dict(page=page, metadata=dict(id=0, readable=True, title=title, loc=''),
+                                      audit=str(root))
+        (root / 'audit').mkdir()
+        return reader.source(dict(url=self.JOB, company='example-careers', title='QA Manager'), root / 'audit')
+
+    def test_a_job_link_that_opens_the_job_list_is_a_removed_posting(self):
+        source = self.read('https://ats.rippling.com/example-careers/jobs', self.LIST)
+        self.assertEqual(source['access_status'], 'closed')
+        self.assertEqual(source['closure_evidence']['quote'], 'Here are our current job openings.')
+        self.assertEqual(source['job']['title'], 'QA Manager')
+
+    def test_a_job_page_and_the_list_of_another_employer_stay_live(self):
+        posting = 'QA Manager\nExample, Inc.\n' + 'Test the product and report the defects you find. ' * 30
+        self.assertEqual(self.read(self.JOB, posting, 'QA Manager')['access_status'], 'live')
+        self.assertEqual(self.read(self.JOB, self.LIST)['access_status'], 'live')
+        self.assertEqual(self.read('https://ats.rippling.com/another-employer/jobs', self.LIST)['access_status'], 'live')
+
+    def test_the_daily_link_check_closes_a_job_link_that_opens_the_job_list(self):
+        row = dict(url=self.JOB, company='example-careers', title='QA Manager')
+        def check(final, body):
+            with mock.patch.object(verify.g, 'fetch_page', return_value=(200, final, body)):
+                return verify.closure_evidence(row)
+        proof = check('https://ats.rippling.com/example-careers/jobs', self.LIST)
+        self.assertEqual((proof['posting_removed'], proof['quote']), (True, 'Here are our current job openings.'))
+        self.assertIsNone(check(self.JOB, self.LIST))
+        self.assertIsNone(check('https://ats.rippling.com/another-employer/jobs', self.LIST))
+        self.assertIsNone(check('https://ats.rippling.com/example-careers/jobs', 'QA Manager. Test the product.'))
+
+    def test_the_removal_notice_still_closes_the_posting(self):
+        source = self.read('https://ats.rippling.com/example-careers/jobs',
+                           'This job post is no longer available\n' + self.LIST)
+        self.assertEqual((source['access_status'], source['closure_evidence']['quote']),
+                         ('closed', 'This job post is no longer available'))
+
+
 class DeadlineTests(unittest.TestCase):
     def test_one_review_request_outlasts_every_limit_inside_it(self):
         tmp = tempfile.TemporaryDirectory()

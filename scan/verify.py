@@ -162,6 +162,14 @@ def closure_evidence(row, page=None):
                     and 'There are no open positions at this time.' in body):
                 return dict(current_board_url=final, current_board_read=True, target_absent=True,
                             posting_removed=True, quote='There are no open positions at this time.')
+            # The link of a removed job opens the employer's own job list.
+            listed = re.match(r'^/(?:[a-z]{2}(?:-[a-z0-9]{2,4})?/)?([^/]+)/jobs/?$', destination.path, re.I)
+            sentence = 'Here are our current job openings.'
+            if (status == 200 and company and listed and destination.hostname == 'ats.rippling.com'
+                    and listed[1].casefold() == company[1].casefold()
+                    and re.search(r'/jobs/[0-9a-f-]{16,40}(?:/|$)', parts.path, re.I) and sentence in body):
+                return dict(current_board_url=final, current_board_read=True, target_absent=True,
+                            posting_removed=True, quote=sentence)
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         pass
     return None
