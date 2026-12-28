@@ -58,6 +58,7 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - With no earlier result, the page is saved as unknown with the reason. It is never saved as a broken link.
 - Verify records a failed run when more than half of its rows were unread.
 - The posting review starts no new review after 3000 s. One review has 330 s.
+- The daily scan job runs at standard priority. At background priority the save of one review takes 4 times as long (3.9 s and 16.3 s, measured 28-12-2026). An agent installed before that date keeps background priority until `scan/install-launchd.sh` is run again.
 - Session log: `me/scan/chrome-pump.log`. One trace per session: `me/scan/chrome-pump-*.jsonl`, kept 7 days.
 
 ## Harvest checkpoints
@@ -83,6 +84,6 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 ## Failed steps
 
 - LinkedIn fails when a search or the feed fails, or when it finds under half of the best run of the last 7 days.
-- The posting review fails on an error, a paused provider, or 3 failures with no review done. A backlog alone does not fail the daily run.
+- The posting review fails on an error, a paused provider, or 3 or more failed reviews that outnumber the finished ones. A backlog alone does not fail the daily run.
 - The health banner and the failure notification list every source that recorded a run. More than 50 jobs waiting for review is a warning.
 - The run lock holds the process id and when that process started.
