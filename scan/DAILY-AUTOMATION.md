@@ -26,7 +26,13 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - Google `/sorry/` stops the Google queries and records `google served /sorry/`. Listing pages still run. Known Google jobs are rechecked from saved history.
 - If the review model hits a limit, the other CLI is tried. If both are limited, remaining jobs stay pending with `Review paused`.
 - A saved review stands for the page text that was reviewed and for the text the scans saved at that time. A job is queued again only when a scan saves new text.
-- A review saved before 23 Dec 2026 has no scan text. One page read with the same page text settles it, with no model call.
+- A review never replaces the text, title or location that a scan saved.
+- A board read that saves text the review already read in full keeps the review. One added or changed line starts a new review.
+- A saved exclusion stands while every line it quoted is in the saved text. No page is read.
+- A review saved before 23 Dec 2026 has no scan text. It takes its first scan text on the same proof. Without that proof, one review settles it.
+- A positive review whose saved text changed is queued for a new review.
+- A new link at the same company with the same text takes the saved review. A Won't mark also covers that link.
+- An exclusion needs a quote that is in the posting. The check ignores case, spacing and punctuation. An exclusion the older check turned down is judged again once.
 
 ## Chrome sessions and tabs
 
@@ -68,7 +74,7 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - A closed link check stays until a later check reads the job as live. A live check expires after 7 days.
 - `scan.py --slice` also reads boards not read for over 7 days. It starts no new board after 2100 s.
 - The posting review also queues every open, unmarked job with no saved review.
-- Every fourth review goes to the job that waited longest. A conflicting review is saved as Worth a glance.
+- Jobs with no review go first, newest first. Every fourth review goes to the job that waited longest. A conflicting review is saved as Worth a glance.
 
 ## Failed steps
 
