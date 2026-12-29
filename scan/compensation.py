@@ -8,7 +8,7 @@ THRESHOLD = getattr(config.S, "SALARY_THRESHOLD_USD", 90_000)
 CUR = r'(?:US\$|USD|CA\$|C\$|CAD|AU\$|A\$|AUD|R\$|BRL|EUR|€|GBP|£|\$)'
 NUM = r'(?:\d{1,3}(?:[, .]\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d+)?)[kK]?'
 MONEY = re.compile(rf'(?P<currency>{CUR})\s*(?P<low>{NUM})'
-                   rf'(?:\s*(?:[-–—]|to|through|a|até)\s*(?:{CUR})?\s*(?P<high>{NUM}))?'
+                   rf'(?:\s*(?:[-–—]|to|through|a|até)\s*(?P<high_currency>{CUR})?\s*(?P<high>{NUM}))?'
                    rf'(?:\s*(?P<suffix>USD|CAD|AUD|BRL|EUR|GBP))?', re.I)
 AFTER = re.compile(rf'(?P<low>{NUM})\s*(?:[-–—]|to)\s*(?P<high>{NUM})\s*(?P<currency>USD|CAD|AUD|BRL|EUR|GBP)\b', re.I)
 PAY = re.compile(r'\b(?:salary|salaries|base pay|base salary|pay range|pay band|annual pay|compensation|remunera\w*|salário)\b', re.I)
@@ -131,7 +131,14 @@ def extract(pay='', body='', ranges=None):
                 high = number(match['high']) if match['high'] else low
                 if low < 1000 and not structured:
                     continue
-                symbol = match.groupdict().get('suffix') or match['currency']
+                # AFTER can rediscover the tail of a range rejected by MONEY.
+                if pattern is AFTER and re.search(rf'{CUR}\s*$', text[:match.start()], re.I):
+                    continue
+                labels = (match['currency'], match.groupdict().get('high_currency'), match.groupdict().get('suffix'))
+                codes = {currency(label, '') for label in labels if label and label != '$'}
+                if len(codes) > 1:
+                    continue
+                symbol = next(iter(codes), match['currency'])
                 # A formatted ATS dollar range can be qualified by the body.
                 code = currency(symbol, context + (' ' + body if structured else ''))
                 scope = ('US range; pay may be adjusted by location'
