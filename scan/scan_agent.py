@@ -14,6 +14,7 @@ from collections import Counter
 import fcntl
 import hashlib
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -524,6 +525,19 @@ def share_with_waiting(first, waiting, share=4):
     return order
 
 
+def fill_page_gaps(targets, no_page, share=4):
+    """The order of targets, with `share` jobs that need no page after each job that needs one.
+
+    Chrome keeps a pause between two page loads. Reviews from saved text use that pause."""
+    pages = iter([key for key in targets if key not in no_page])
+    quick = iter([key for key in targets if key in no_page])
+    order = []
+    while len(order) < len(targets):
+        order.extend(itertools.islice(pages, 1))
+        order.extend(itertools.islice(quick, share))
+    return order
+
+
 def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browser_limit=math.inf,
         worker=None, stop_at=None):
     import browser_reader
@@ -675,6 +689,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                                   bool((rows.get(key) or {}).get('closed'))))
     waiting = sorted(targets, key=lambda key: pending[key].get('last_browser_attempt') or pending[key].get('queued', ''))
     targets = share_with_waiting(targets, waiting)
+    targets = fill_page_gaps(targets, {key for key in targets if key in rows and excluded_before(key, rows[key])})
     if worker is None:
         reader = browser_reader.Reader(audit_root / "browser-reader", maximum=browser_limit)
         reader.hybrid = hybrid

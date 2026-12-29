@@ -559,6 +559,24 @@ class DailyConfirmationTests(unittest.TestCase):
         reviews = review_decisions.load()
         self.assertEqual([reviews[job['url']]['bucket'] for job in jobs], ['country'] * 4)
 
+    def test_saved_text_reviews_fill_the_pause_between_two_page_reads(self):
+        self.assertEqual(agent.fill_page_gaps(list('abcdefgh'), set('cdefgh'), share=2), list('acdbefgh'))
+        self.assertEqual(agent.fill_page_gaps(list('abcd'), set()), list('abcd'))
+        self.assertEqual(agent.fill_page_gaps(list('abcd'), set('abcd')), list('abcd'))
+        self.assertEqual(agent.fill_page_gaps(list('abcd'), set('d')), list('adbc'))
+        open_jobs = [self.posting(number, title=f'Senior QA Engineer, group {number}',
+                                  body=self.TEXT + f'\nYou join group {number}.') for number in (1, 2)]
+        excluded = [self.posting(number, title=f'Senior QA Engineer, team {number}', loc='United States',
+                                 body=self.GERMANY + f'\nYou join team {number}.') for number in range(3, 8)]
+        agent.snapshot(self.before)
+        self.board_read(*open_jobs, *excluded)
+        with mock.patch.object(agent, 'persist', wraps=agent.persist) as saved:
+            result, call, page = self.run_with_chrome(self.by_place)
+        self.assertEqual((result['reviewed'], result['no_page_read'], page.call_count), (7, 5, 2))
+        pages = {job['url'] for job in open_jobs}
+        order = ['page' if call.args[0] in pages else 'saved' for call in saved.call_args_list]
+        self.assertEqual(order, ['page', 'saved', 'saved', 'saved', 'saved', 'page', 'saved'])
+
     def test_a_usage_limit_in_a_review_in_flight_pauses_the_run(self):
         self.excluded_jobs(3)
         def classify(*_):
