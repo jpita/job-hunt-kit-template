@@ -136,7 +136,7 @@ def extract(pay='', body='', ranges=None):
                     continue
                 labels = (match['currency'], match.groupdict().get('high_currency'), match.groupdict().get('suffix'))
                 codes = {currency(label, '') for label in labels if label and label != '$'}
-                if len(codes) > 1:
+                if len(codes) > 1 or ('$' in labels and codes.intersection({'EUR', 'GBP'})):
                     continue
                 symbol = next(iter(codes), match['currency'])
                 # A formatted ATS dollar range can be qualified by the body.
