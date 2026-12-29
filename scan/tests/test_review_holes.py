@@ -352,6 +352,36 @@ class RipplingJobListTests(unittest.TestCase):
                          ('closed', 'This job post is no longer available'))
 
 
+class CodexLimitTests(unittest.TestCase):
+    """The run of 25-12-2026: Codex hit its usage limit, and 93 reviews were recorded as failed."""
+    STDERR = ('WARNING: This thread is configured to ask a human for approval. `codex exec` runs '
+              'non-interactively and immediately rejects approval requests it receives.\n')
+
+    def attempt(self, events):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        audit = Path(tmp.name)
+        def launcher(*_arguments, **_options):
+            (audit / 'stdout.jsonl').write_text('\n'.join(json.dumps(event) for event in events))
+            return mock.Mock(returncode=1, stderr='', stdout=json.dumps(
+                {'status': 'error', 'changed': False, 'error': 'CLI exit 1: ' + self.STDERR}))
+        with mock.patch.object(agent.subprocess, 'run', side_effect=launcher), mock.patch.object(agent, 'AGENT', 'luna'):
+            return agent.classify_attempt(dict(access_status='live', job={}), audit, None, timeout=45)
+
+    def test_a_codex_usage_limit_is_a_limit_and_not_a_failed_review(self):
+        limit = 'You\u2019ve hit your usage limit. Upgrade to Pro or try again at Dec 26th, 2026 7:07 PM.'
+        for events in ([{'type': 'turn.started'}, {'type': 'error', 'message': limit}],
+                       [{'type': 'turn.failed', 'error': {'message': limit}}]):
+            with self.subTest(events=events), self.assertRaises(agent.ClassifierLimit) as raised:
+                self.attempt(events)
+            self.assertIn('usage limit', str(raised.exception))
+
+    def test_another_codex_error_is_a_failed_review(self):
+        with self.assertRaises(ValueError) as raised:
+            self.attempt([{'type': 'error', 'message': 'stream disconnected before completion'}])
+        self.assertNotIsInstance(raised.exception, agent.ClassifierLimit)
+
+
 class DeadlineTests(unittest.TestCase):
     def test_one_review_request_outlasts_every_limit_inside_it(self):
         tmp = tempfile.TemporaryDirectory()

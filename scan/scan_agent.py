@@ -70,6 +70,7 @@ NO_QUOTE = 'Exclusion lacked a verified posting quote.'
 # Raise it when guard_exclusion accepts more quotes, so the jobs the older check turned down are judged again.
 QUOTE_RULE = 2
 SAVED_TEXT = 'saved text'
+LIMIT = re.compile(r"you.ve hit your .*limit|usage limit|rate limit", re.I)
 
 
 def switch_provider():
@@ -333,17 +334,21 @@ def classify_attempt(source, audit, shared, timeout):
     value = json.loads(result.stdout)
     if result.returncode not in (0, 2) or value.get('status') == 'error':
         transcript = audit / 'stdout.jsonl'
-        if agent != 'luna' and transcript.exists():
+        if transcript.exists():
             for line in transcript.read_text().splitlines():
                 if not line.startswith('{'):
                     continue
                 event = json.loads(line)
-                message = event.get('result')
-                if event.get('is_error') and isinstance(message, str) and re.search(
-                        r"you've hit your .*limit|usage limit|rate limit", message, re.I):
+                # Claude reports a failed turn as a result. Codex reports it as an error event,
+                # and its launcher error holds only the text of stderr.
+                failure = event.get('error') if isinstance(event.get('error'), dict) else {}
+                message = (event.get('result') if event.get('is_error')
+                           else event.get('message') or failure.get('message')
+                           if event.get('type') in ('error', 'turn.failed') else None)
+                if isinstance(message, str) and LIMIT.search(message):
                     raise ClassifierLimit(message)
         blob = ' '.join((str(value.get('error') or ''), result.stderr or '', result.stdout or ''))
-        if re.search(r"you've hit your .*limit|usage limit|rate limit", blob, re.I):
+        if LIMIT.search(blob):
             raise ClassifierLimit(blob[:400])
         raise ValueError(value.get('error') or f'{agent} CLI failed')
     if value.get('model') not in (model, 'not_run') or value.get('effort') != effort:
