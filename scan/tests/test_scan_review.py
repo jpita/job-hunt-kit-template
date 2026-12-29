@@ -206,6 +206,28 @@ class OneShotTests(unittest.TestCase):
                          'Job Application for QA Engineer at Example')
         self.assertEqual(title(greenhouse, None), '')
 
+    def test_a_gupy_workday_or_rippling_tab_title_is_cut_to_the_job_title(self):
+        title = luna.posting_title
+        gupy = 'https://example.gupy.io/jobs/123'
+        self.assertEqual(title(gupy, 'Job Page | Analista de QA - Especialista'), 'Analista de QA - Especialista')
+        self.assertEqual(title(gupy, 'Analista de Teste | QA'), 'Analista de Teste | QA')
+        self.assertEqual(title(gupy, 'Job Page | '), 'Job Page | ')
+        workday = 'https://example.wd1.myworkdayjobs.com/example/job/remote/qa-engineer_JR1'
+        self.assertEqual(title(workday, 'Associate Quality Engineer - Example Careers'), 'Associate Quality Engineer')
+        self.assertEqual(title(workday, 'Careers'), 'Careers')
+        self.assertEqual(title(workday, 'Manager - Early Careers Program'), 'Manager - Early Careers Program')
+        rippling = 'https://ats.rippling.com/example-careers/jobs/885d1896-3610-428a-b008-9dcadfbbcc48'
+        job_first = ' QA Engineer \n Example Careers\n\nQA Engineer\n\nQA Engineer\nAt Example we test.'
+        board_first = 'Careers at Example\nQuality Engineer\nQuality Engineer\nAbout the role'
+        self.assertEqual(title(rippling, 'Example Careers | Example Inc', 'example-careers', job_first), 'QA Engineer')
+        self.assertEqual(title(rippling, 'Careers at Example | Example llc', '', board_first), 'Quality Engineer')
+        self.assertEqual(title(rippling, 'QA Engineer | Example Careers', '', 'Example Careers\nQA Engineer\nQA Engineer'),
+                         'QA Engineer')
+        self.assertEqual(title(rippling, 'Example Careers | Example Inc'), 'Example Careers | Example Inc')
+        job_list = 'Job openings\nHere are our current job openings.\n4 roles across'
+        self.assertEqual(title(rippling, 'Job openings | Example, Inc.', '', job_list), 'Job openings | Example, Inc.')
+        self.assertEqual(title(rippling, 'QA Engineer', '', job_first.replace('QA Engineer', 'Tester')), 'QA Engineer')
+
     def test_the_report_shows_the_job_title_of_a_row_saved_with_a_page_tab_title(self):
         greenhouse = 'https://job-boards.greenhouse.io/example/jobs/123'
         ashby = 'https://jobs.ashbyhq.com/example-labs/11111111-1111-1111-1111-111111111111'

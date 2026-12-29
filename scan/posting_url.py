@@ -24,8 +24,8 @@ def posting_url(url):
     return url
 
 
-def posting_title(url, title, company=''):
-    """The job title inside the tab title of a Greenhouse or Ashby posting page."""
+def posting_title(url, title, company='', body=''):
+    """The job title inside the tab title of a posting page."""
     title = title or ''
     host = (urlsplit(url).hostname or '').lower()
     if host.endswith('.greenhouse.io'):
@@ -40,4 +40,15 @@ def posting_title(url, title, company=''):
         shared = len(os.path.commonprefix([plain(employer), plain(company)]))
         if at and len(first) >= 3 and shared >= min(5, len(first)):
             return name.strip()
+    if host.endswith('.gupy.io'):
+        return title.removeprefix('Job Page | ').strip() or title
+    if host.endswith('.myworkdayjobs.com'):
+        match = re.fullmatch(r'(.+\S) - (?:\S+ ){0,3}Careers', title)
+        return match[1] if match else title
+    if host == 'ats.rippling.com' and ' | ' in title:
+        # The page text opens with the job title twice and the board name once, in any order.
+        lines = [line.strip() for line in (body or '').splitlines() if line.strip()][:3]
+        repeated = [line for line in lines if lines.count(line) > 1]
+        if repeated and title.split(' | ')[0].strip() in lines:
+            return repeated[0]
     return title

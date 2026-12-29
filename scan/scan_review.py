@@ -215,7 +215,7 @@ def classify(job, access, audit):
 
 def own_text(item, job):
     """A scan's own title and location stay; the page a review read words them another way."""
-    return dict(title=item.get('title') or posting_title(job.get('url') or '', job['title'], item.get('company')),
+    return dict(title=item.get('title') or posting_title(job.get('url') or '', job['title'], item.get('company'), job.get('body')),
                 loc=item.get('loc') or job.get('loc', ''))
 
 
@@ -236,7 +236,7 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
     aliases.update(item['url'] for item in google if report.job_identity(item['url']) == identity)
     if not aliases:
         google.append(dict(url=url, company=job.get('company') or row.get('company') or '?',
-            title=posting_title(url, job['title'], job.get('company') or row.get('company')),
+            title=posting_title(url, job['title'], job.get('company') or row.get('company'), job.get('body')),
             hard=[], soft=soft, bucket=bucket,
             first_seen=row.get('first_seen') or today, posted=job.get('posted') or row.get('posted', ''),
             pay=job.get('pay') or row.get('pay', ''), loc=job.get('loc', ''),

@@ -33,6 +33,7 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - A job that the rules or a saved review exclude is reviewed from its saved text first. The page is read only when that text does not confirm the exclusion.
 - The run summary counts these reviews as `no_page_read`. Each result records `read_and_model_seconds` and `save_seconds`.
 - The report shows the job title when a row holds the tab title of a Greenhouse or Ashby page.
+- The same rule cuts `Job Page | ` from a Gupy title and ` - <employer> Careers` from a Workday title. A Rippling title with the board name takes the job title from the first lines of the saved text.
 - A Rippling job link that opens the employer's job list is a removed posting, with or without the removal notice.
 - A review saved before 23 Dec 2026 has no scan text. It takes its first scan text on the same proof. Without that proof, one review settles it.
 - A positive review whose saved text changed is queued for a new review.

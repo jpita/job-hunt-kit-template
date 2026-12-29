@@ -426,6 +426,7 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             job = bodies.as_job(url, cache.get(url) or {})
             if not r["title"].strip() and job.get("title"):
                 r["title"] = job["title"]
+            r["title"] = posting_title(url, r["title"], r["company"], job.get("body"))
             if r["company"].strip() in ("", "?"):
                 host = urlsplit(url).hostname or ""
                 if host.endswith(".gupy.io"):
