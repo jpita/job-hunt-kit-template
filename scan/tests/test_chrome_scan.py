@@ -397,6 +397,29 @@ class VerificationOrderTests(unittest.TestCase):
              mock.patch.object(verify.chrome_bridge, "ensure_pages"):
             return [row["url"] for row, _ in verify.check_rows(self.rows(10), stop_at)]
 
+    def test_the_link_check_stops_when_the_chrome_session_is_gone(self):
+        failing = set()
+
+        class Worker(self.Worker):
+            def request(_self, value):
+                if value["url"] in failing:
+                    raise OSError("link not checked: " + verify.chrome_bridge.NO_CALLS)
+                return "live", value["url"], None
+
+        def checked():
+            with mock.patch.object(verify, "LinkWorker", Worker), \
+                 mock.patch.object(verify.chrome_bridge, "ensure_pages"):
+                return list(verify.check_rows(self.rows(60), None))
+
+        failing.update(row["url"] for row in self.rows(60)[10:])
+        results = checked()
+        self.assertEqual(sum(result[0] == "live" for _, result in results), 10)
+        self.assertLessEqual(len(results), 10 + verify.CHROME_GONE_ROWS + 4)
+        self.assertLess(len(results), 60)
+        failing.clear()
+        failing.update(row["url"] for row in self.rows(60)[10:20])
+        self.assertEqual(len(checked()), 60)
+
     def test_no_new_row_starts_after_the_time_budget(self):
         self.assertEqual(len(self.checked(None)), 10)
         started = self.checked(verify.time.monotonic() - 1)

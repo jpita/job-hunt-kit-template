@@ -261,6 +261,22 @@ class VerificationResultTests(unittest.TestCase):
 
     TIMEOUT = ('unknown', '', None, 'link check timed out after 120 seconds', True)
 
+    def test_a_run_that_lost_chrome_is_reported_and_leaves_its_rows_for_the_next_run(self):
+        gone = ('unknown', '', None, 'link not checked: ' + verify.chrome_bridge.NO_CALLS, False)
+        live = ('live', 'https://jobs.example/0', None, '', False)
+        earlier = dict(status='live', link='https://jobs.example/25', date='2026-10-02')
+        verify.RESULTS.write_text(json.dumps({'https://jobs.example/25': earlier}))
+        saved = self.verify([live] * 20 + [gone] * verify.CHROME_GONE_ROWS)
+        self.assertEqual(len(saved), 21)
+        self.assertEqual(saved['https://jobs.example/25'], earlier)
+        self.assertNotIn('https://jobs.example/26', saved)
+        record = [entry for entry in json.loads(runlog.F.read_text()) if entry['kind'] == 'verification'][-1]
+        self.assertFalse(record['ok'])
+        self.assertIn('Chrome stopped reading pages', record['why'])
+        saved = self.verify([live] * 20 + [gone] * 3)
+        record = [entry for entry in json.loads(runlog.F.read_text()) if entry['kind'] == 'verification'][-1]
+        self.assertTrue(record['ok'])
+
     def test_an_unread_row_keeps_its_earlier_result(self):
         closed = dict(status='closed', link='', date='2026-10-01', closure_evidence={'posting_removed': True})
         moved = dict(status='live', link='https://jobs.example/moved', date='2026-10-02')

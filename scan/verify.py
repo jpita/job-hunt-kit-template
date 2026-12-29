@@ -246,6 +246,14 @@ def oldest_first(rows, saved):
     return sorted(rows, key=last_attempt)
 
 
+# This many rows in a row with no Chrome session end the link check. The rest wait for the next run.
+CHROME_GONE_ROWS = 12
+
+
+def chrome_gone(reason):
+    return chrome_bridge.NO_CALLS in reason or chrome_bridge.GONE in reason
+
+
 def check_rows(rows, stop_at=None):
     # Reuse Chrome sessions and let an available worker take the next posting.
     available = SimpleQueue()
@@ -274,14 +282,18 @@ def check_rows(rows, stop_at=None):
         executor = stack.enter_context(cf.ThreadPoolExecutor(workers))
         pending = {executor.submit(read, row): row for row in rows[:workers]}
         remaining = iter(rows[workers:])
+        gone = 0
         while pending:
             done, _ = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
             for future in done:
                 row = pending.pop(future)
-                next_row = None if stop_at and time.monotonic() >= stop_at else next(remaining, None)
+                result = future.result()
+                gone = gone + 1 if chrome_gone(result[3]) else 0
+                halted = gone >= CHROME_GONE_ROWS or (stop_at and time.monotonic() >= stop_at)
+                next_row = None if halted else next(remaining, None)
                 if next_row is not None:
                     pending[executor.submit(read, next_row)] = next_row
-                yield row, future.result()
+                yield row, result
 
 
 def main():
@@ -310,9 +322,11 @@ def main():
     rows = oldest_first(rows, saved)
     stop_at = time.monotonic() + args.budget if args.budget else None
     done = 0
+    gone = 0
     for number, (row, result) in enumerate(check_rows(rows, stop_at), 1):
         done = number
         status, link, evidence, reason, expired = result
+        gone = gone + 1 if chrome_gone(reason) else 0
         url = row["url"]
         counts[status] += 1
         timed_out += expired
@@ -335,7 +349,9 @@ def main():
         if status == "unknown" and previous.get("status") in ("live", "closed"):
             entry = {**{k: v for k, v in previous.items() if k != "reason"}, "tried": today,
                      **({"reason": reason} if reason else {})}
-        saved[url] = entry
+        # A row that Chrome could not open keeps its place at the front of the next run.
+        if not chrome_gone(reason):
+            saved[url] = entry
         if number % 25 == 0:
             if not args.dry_run:
                 storage.write_json(RESULTS, saved, indent=1)
@@ -346,9 +362,12 @@ def main():
     else:
         storage.write_json(RESULTS, saved, indent=1)
         mostly_unread = counts["unknown"] * 2 > done
-        why = {"why": f"{counts['unknown']} of {done} rows could not be checked ({timed_out} timed out)"}
-        runlog.record("verification", ok=not mostly_unread, checked=done, left=len(rows) - done, relinked=relinked,
-                      no_link=no_link, timed_out=timed_out, **counts, **(why if mostly_unread else {}))
+        no_chrome = gone >= CHROME_GONE_ROWS
+        why = {"why": f"Chrome stopped reading pages. {len(rows) - done} rows wait for the next run" if no_chrome
+               else f"{counts['unknown']} of {done} rows could not be checked ({timed_out} timed out)"}
+        runlog.record("verification", ok=not (mostly_unread or no_chrome), checked=done, left=len(rows) - done,
+                      relinked=relinked, no_link=no_link, timed_out=timed_out, **counts,
+                      **(why if mostly_unread or no_chrome else {}))
     print(json.dumps(counts))
     print(f"\n  {counts['closed']} closed, {relinked} link fixes, {no_link} with no link, "
           f"{counts['unknown']} still unknown ({timed_out} timed out), "
