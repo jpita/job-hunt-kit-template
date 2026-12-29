@@ -538,6 +538,36 @@ class DailyConfirmationTests(unittest.TestCase):
         result, call, page = self.run_with_chrome(self.by_place)
         self.assertEqual((call.call_count, page.call_count, result['pending']), (0, 0, 0))
 
+    def excluded_jobs(self, count):
+        jobs = [self.posting(number, title=f'Senior QA Engineer, team {number}', loc='United States',
+                             body=self.GERMANY + f'\nYou join team {number}.') for number in range(1, count + 1)]
+        agent.snapshot(self.before)
+        self.board_read(*jobs)
+        self.assertTrue(all(self.row(job['url'])['hard'] for job in jobs))
+        return jobs
+
+    def test_saved_text_reviews_of_the_next_jobs_run_at_the_same_time(self):
+        import threading
+        jobs = self.excluded_jobs(4)
+        two_in_flight = threading.Barrier(2, timeout=10)
+        def classify(source, *_):
+            two_in_flight.wait()
+            return self.by_place(source)
+        result, call, page = self.run_with_chrome(classify)
+        self.assertEqual((call.call_count, page.call_count), (4, 0))
+        self.assertEqual((result['reviewed'], result['no_page_read'], result['pending']), (4, 4, 0))
+        reviews = review_decisions.load()
+        self.assertEqual([reviews[job['url']]['bucket'] for job in jobs], ['country'] * 4)
+
+    def test_a_usage_limit_in_a_review_in_flight_pauses_the_run(self):
+        self.excluded_jobs(3)
+        def classify(*_):
+            raise agent.ClassifierLimit('usage limit')
+        result, call, page = self.run_with_chrome(classify)
+        self.assertEqual((result['reviewed'], result['pending'], page.call_count), (0, 3, 0))
+        self.assertTrue(result['step_failed'])
+        self.assertEqual({item['status'] for item in state.load().values()}, {'paused'})
+
     def test_the_page_is_read_when_the_saved_text_does_not_confirm_the_exclusion(self):
         self.excluded_by_the_rules()
         read = []

@@ -376,6 +376,27 @@ class CodexLimitTests(unittest.TestCase):
                 self.attempt(events)
             self.assertIn('usage limit', str(raised.exception))
 
+    def test_two_reviews_that_hit_the_limit_together_switch_the_model_once(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        together = threading.Barrier(2, timeout=10)
+        def attempt(*_arguments, **_options):
+            if agent.PROVIDER == 'codex':
+                together.wait()
+                raise agent.ClassifierLimit('usage limit')
+            return {'bucket': 'clean'}
+        def review(number):
+            return agent.classify(dict(access_status='live', job={}), Path(tmp.name) / str(number), None)
+        with mock.patch.multiple(agent, PROVIDER='codex', MODEL=agent.CODEX_MODEL, AGENT='luna', EFFORT=agent.EFFORT,
+                                 CLAUDE_SHORT=agent.CLAUDE_SHORT, fallback_used=False, limit_reached=''), \
+                mock.patch.object(agent, 'classify_attempt', side_effect=attempt), \
+                mock.patch.object(agent.shutil, 'which', return_value='/usr/bin/claude'), \
+                contextlib.redirect_stdout(io.StringIO()), ThreadPoolExecutor(2) as pool:
+            values = list(pool.map(review, range(2)))
+            self.assertEqual((values, agent.PROVIDER, agent.limit_reached), ([{'bucket': 'clean'}] * 2, 'claude', ''))
+
     def test_another_codex_error_is_a_failed_review(self):
         with self.assertRaises(ValueError) as raised:
             self.attempt([{'type': 'error', 'message': 'stream disconnected before completion'}])

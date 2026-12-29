@@ -8,6 +8,7 @@ Commands:
   scan_agent.py job URL [--dry-run] [--force] [--evidence FILE]   review one job
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from collections import Counter
 import fcntl
@@ -22,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from zoneinfo import ZoneInfo
 
@@ -65,6 +67,9 @@ REVIEW_TIMEOUT_SECONDS = 330
 LEGACY_SIGNATURES = set(getattr(config.S, 'LEGACY_REVIEW_SIGNATURES', ()))
 limit_reached = ''
 fallback_used = False
+SWITCH = threading.Lock()
+# Saved-text reviews read no page, so the next ones run while the current job is saved.
+AHEAD = max(1, int(os.environ.get('JOBKIT_REVIEW_AHEAD', '4')))
 AWAITING = 'Awaiting agent confirmation of the scripts’ classification.'
 NO_QUOTE = 'Exclusion lacked a verified posting quote.'
 # Raise it when guard_exclusion accepts more quotes, so the jobs the older check turned down are judged again.
@@ -305,15 +310,20 @@ def classify(source, audit, shared):
     for attempt in range(2):
         attempt_dir = audit / f'attempt-{attempt + 1}'
         attempt_dir.mkdir(parents=True, exist_ok=True)
+        provider = PROVIDER
         try:
             retry_source = {**source, 'previous_validation_error': errors[-1]} if errors else source
             return classify_attempt(retry_source, attempt_dir, shared, timeout=45 + 15 * attempt)
         except ClassifierLimit as error:
             storage.write_text(attempt_dir / 'error.txt', str(error))
-            if switch_provider():
+            with SWITCH:
+                # Another review in flight can make the switch first.
+                switched = PROVIDER != provider or switch_provider()
+                if not switched:
+                    limit_reached = str(error)
+            if switched:
                 print(f'Review model hit a limit; falling back to {PROVIDER} {MODEL}', flush=True)
                 continue
-            limit_reached = str(error)
             raise
         except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
             errors.append(str(error))
@@ -670,6 +680,18 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         reader.hybrid = hybrid
     browser_attempts = 0
     model, effort, paused_reason = MODEL, EFFORT, ''
+    ahead, pool = {}, ThreadPoolExecutor(max_workers=AHEAD)
+
+    def review_ahead(position):
+        for later in targets[position:limit][:AHEAD]:
+            later_row = rows.get(later)
+            if (later not in ahead and later_row and later_row.get('state') not in ('applied', 'wont')
+                    and excluded_before(later, later_row)):
+                folder = audit_root / hashlib.sha256(later.encode()).hexdigest()[:16]
+                folder.mkdir(parents=True, exist_ok=True)
+                ahead[later] = pool.submit(exclusion_from_saved_text,
+                                           lambda row=later_row: prepare_source(row, cache, shared), folder, shared)
+
     for number, key in enumerate(targets[:limit], 1):
         if stop_at and time.monotonic() >= stop_at:
             break
@@ -704,7 +726,13 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 pending[key]['browser_attempts'] = pending[key].get('browser_attempts', 0) + 1
                 pending[key]['last_browser_attempt'] = runlog.now()
                 scan_agent_state.save(pending)
-            if worker is not None:
+            excluded = None
+            review_ahead(number - 1)
+            if saved_text:
+                excluded, saved_text = ahead.pop(key).result(), False
+            if excluded:
+                assessed, model, effort = excluded, MODEL, EFFORT
+            elif worker is not None:
                 posting = {name: row[name] for name in ('url', 'title', 'company', 'loc', 'src',
                                                          'alt_url', 'closed', 'bucket') if name in row}
                 assessed = worker.request({'mode': 'confirm', 'row': posting, 'audit': str(audit),
@@ -806,6 +834,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             counts['failed'] += 1
             storage.write_json(audit / 'failure.json', pending[key], indent=2)
             print(f'{number}: pending: {url}: {str(error)[:160]}', flush=True)
+    pool.shutdown(wait=False, cancel_futures=True)
     through = counts['reviewed'] + counts['cached'] + counts['manual_or_missing']
     step_failed = bool(paused_reason) or counts['failed'] >= max(3, through + 1)
     summary = {'model': model, 'reasoning_effort': effort, 'signature': version,
