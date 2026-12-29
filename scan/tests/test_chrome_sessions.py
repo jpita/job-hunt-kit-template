@@ -318,6 +318,65 @@ class RelayTests(Profile):
         self.assertEqual(trace[-1]['closed'], ['7001'])
 
 
+class AskAheadTests(unittest.TestCase):
+    """A page asked ahead is loaded before a reader waits for it."""
+    FIRST, NEXT = 'https://jobs.lever.co/example/1', 'https://boards.example/jobs/2'
+
+    def session(self, mode='pages'):
+        directory = tempfile.mkdtemp(prefix='jobkit-ask-')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        env = mock.patch.dict(os.environ, {chrome_bridge.DIRECTORY: directory, chrome_bridge.MODE: mode})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('JOBKIT_PAGE_FIXTURE', None)
+        return pathlib.Path(directory)
+
+    def request(self, path, url):
+        return json.loads(next(file for file in path.glob('*.request')
+                               if json.loads(file.read_text())['url'] == url).read_text())
+
+    def test_a_page_is_queued_once_and_only_in_an_open_page_session(self):
+        path = self.session()
+        self.assertTrue(chrome_bridge.ask(self.FIRST))
+        self.assertFalse(chrome_bridge.ask(self.FIRST))
+        self.assertFalse(chrome_bridge.ask('file:///etc/hosts'))
+        self.assertEqual(len(list(path.glob('*.request'))), 1)
+        (path / 'stopped').write_text('The scan step was stopped.')
+        self.assertFalse(chrome_bridge.ask(self.NEXT))
+        self.assertFalse(chrome_bridge.ask(self.NEXT) or list(self.session('discovery').glob('*.request')))
+        with mock.patch.dict(os.environ, {'JOBKIT_PAGE_FIXTURE': 'fixture.json'}):
+            self.assertFalse(chrome_bridge.ask(self.NEXT))
+        os.environ.pop(chrome_bridge.DIRECTORY)
+        self.assertFalse(chrome_bridge.ask(self.NEXT))
+
+    def test_the_pages_load_in_the_order_they_were_asked(self):
+        path = self.session()
+        chrome_bridge.ask(self.FIRST)
+        time.sleep(0.01)
+        chrome_bridge.ask(self.NEXT)
+        queued = self.request(path, self.FIRST)
+        reader = threading.Thread(target=lambda: chrome_bridge.read(self.FIRST), daemon=True)
+        reader.start()
+        time.sleep(0.5)
+        self.assertEqual(self.request(path, self.FIRST), queued)
+        queue = chrome_bridge.Queue(path)
+        kind, item = queue.take()
+        self.assertEqual((kind, item['url']), ('go', self.FIRST))
+        queue.answer(item['id'], {'id': item['id'], 'url': self.FIRST, 'resolved_url': self.FIRST, 'body': 'page'})
+        reader.join(timeout=5)
+        self.assertFalse(reader.is_alive())
+
+    def test_a_reader_takes_the_result_of_a_page_that_was_asked_ahead(self):
+        path = self.session()
+        chrome_bridge.ask(self.NEXT)
+        queue = chrome_bridge.Queue(path)
+        item = queue.take()[1]
+        queue.answer(item['id'], {'id': item['id'], 'url': self.NEXT, 'resolved_url': self.NEXT, 'body': 'page'})
+        started = time.monotonic()
+        self.assertEqual(chrome_bridge.read(self.NEXT)['body'], 'page')
+        self.assertLess(time.monotonic() - started, 1)
+
+
 class QueueTests(unittest.TestCase):
     def queue(self, url='https://jobs.lever.co/example/1'):
         directory = tempfile.mkdtemp(prefix='jobkit-queue-')

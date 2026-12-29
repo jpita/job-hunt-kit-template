@@ -253,7 +253,8 @@ def read(url):
     deadline = time.monotonic() + TIMEOUT
     if not path.is_dir():
         raise Unavailable(GONE)
-    if not response.exists() and not stopped.exists():
+    # A request that ask() queued keeps its place in the queue.
+    if not response.exists() and not stopped.exists() and not request.exists():
         storage.write_json(request, {'id': key, 'url': url, 'queued': time.time()})
     while True:
         if response.exists():
@@ -276,6 +277,30 @@ def read(url):
             storage.write_text(stopped, reason)
             raise Unavailable(reason)
         time.sleep(0.3)
+
+
+def ask(url):
+    """Queue a page in the open page session and return at once. A later read(url) takes the result."""
+    directory = os.environ.get(DIRECTORY)
+    if os.environ.get('JOBKIT_PAGE_FIXTURE') or not directory or os.environ.get(MODE) != 'pages':
+        return False
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None:
+            return False
+    except ValueError:
+        return False
+    path = Path(directory)
+    key = hashlib.sha256(url.encode()).hexdigest()
+    request = path / f'{key}.request'
+    try:
+        if (not path.is_dir() or (path / 'stopped').exists() or request.exists()
+                or (path / f'{key}.response').exists()):
+            return False
+        storage.write_json(request, {'id': key, 'url': url, 'queued': time.time()})
+    except OSError:
+        return False
+    return True
 
 
 def status(page):

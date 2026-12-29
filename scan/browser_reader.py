@@ -44,6 +44,15 @@ class UnreadPage(ValueError):
     """A page-specific failure which must not disable the rest of a batch."""
 
 
+def page_url(row):
+    return posting_url(row.get('alt_url') or row['url'])
+
+
+def ask_ahead(row):
+    """Queue the posting page of a job that a later review reads."""
+    return chrome_bridge.ask(page_url(row))
+
+
 def read_url(url):
     try:
         chrome_bridge.ensure_pages()
@@ -57,7 +66,7 @@ class DesktopChrome:
         self.audit = audit
 
     def read(self, row, index):
-        url = posting_url(row.get('alt_url') or row['url'])
+        url = page_url(row)
         if not url.startswith(('https://', 'http://')):
             raise UnreadPage('Posting URL must be HTTP(S)')
         value = read_url(url)

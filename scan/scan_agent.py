@@ -689,7 +689,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                                   bool((rows.get(key) or {}).get('closed'))))
     waiting = sorted(targets, key=lambda key: pending[key].get('last_browser_attempt') or pending[key].get('queued', ''))
     targets = share_with_waiting(targets, waiting)
-    targets = fill_page_gaps(targets, {key for key in targets if key in rows and excluded_before(key, rows[key])})
+    no_page = {key for key in targets if key in rows and excluded_before(key, rows[key])}
+    targets = fill_page_gaps(targets, no_page)
     if worker is None:
         reader = browser_reader.Reader(audit_root / "browser-reader", maximum=browser_limit)
         reader.hybrid = hybrid
@@ -697,15 +698,31 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     model, effort, paused_reason = MODEL, EFFORT, ''
     ahead, pool = {}, ThreadPoolExecutor(max_workers=AHEAD)
 
+    def open_row(key):
+        row = rows.get(key)
+        return row if row and row.get('state') not in ('applied', 'wont') else None
+
+    def page_ahead(position):
+        """Chrome loads the page of this job, then of the next job that needs one, while other steps run."""
+        if not use_browser or browser_limit != math.inf:
+            return
+        pages = (key for key in targets[position:limit] if open_row(key) and key not in no_page)
+        for key in itertools.islice(pages, 1 if targets[position] in no_page else 2):
+            browser_reader.ask_ahead(rows[key])
+
+    def saved_text_review(row, folder):
+        excluded = exclusion_from_saved_text(lambda: prepare_source(row, cache, shared), folder, shared)
+        if not excluded and browser_limit == math.inf:
+            browser_reader.ask_ahead(row)
+        return excluded
+
     def review_ahead(position):
         for later in targets[position:limit][:AHEAD]:
-            later_row = rows.get(later)
-            if (later not in ahead and later_row and later_row.get('state') not in ('applied', 'wont')
-                    and excluded_before(later, later_row)):
+            later_row = open_row(later)
+            if later not in ahead and later_row and excluded_before(later, later_row):
                 folder = audit_root / hashlib.sha256(later.encode()).hexdigest()[:16]
                 folder.mkdir(parents=True, exist_ok=True)
-                ahead[later] = pool.submit(exclusion_from_saved_text,
-                                           lambda row=later_row: prepare_source(row, cache, shared), folder, shared)
+                ahead[later] = pool.submit(saved_text_review, later_row, folder)
 
     for number, key in enumerate(targets[:limit], 1):
         if stop_at and time.monotonic() >= stop_at:
@@ -743,6 +760,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 scan_agent_state.save(pending)
             excluded = None
             review_ahead(number - 1)
+            page_ahead(number - 1)
             if saved_text:
                 excluded, saved_text = ahead.pop(key).result(), False
             if excluded:

@@ -577,6 +577,46 @@ class DailyConfirmationTests(unittest.TestCase):
         order = ['page' if call.args[0] in pages else 'saved' for call in saved.call_args_list]
         self.assertEqual(order, ['page', 'saved', 'saved', 'saved', 'saved', 'page', 'saved'])
 
+    def test_chrome_gets_the_next_page_while_the_job_in_hand_is_reviewed(self):
+        import browser_reader
+        open_jobs = [self.posting(number, title=f'Senior QA Engineer, group {number}',
+                                  body=self.TEXT + f'\nYou join group {number}.') for number in (1, 2, 3)]
+        excluded = self.posting(4, title='Senior QA Engineer, team 4', loc='United States', body=self.GERMANY)
+        disputed = self.posting(5, title='Senior QA Engineer, team 5', loc='United States',
+                                body=self.TEXT + '\nYou join team 5.')
+        agent.snapshot(self.before)
+        self.board_read(*open_jobs, excluded, disputed)
+        events = []
+        def read(row, *_arguments, **_options):
+            events.append(('read', row['url'][-1]))
+            return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
+                    'read_at': '2026-12-28T10:00:00+00:00',
+                    'job': dict(url=row['url'], title=row['title'], company='example', loc='', country='',
+                                remote=True, body=self.page(row))}
+        with mock.patch.object(browser_reader, 'ask_ahead',
+                               side_effect=lambda row: events.append(('ask', row['url'][-1]))), \
+                mock.patch.object(agent, 'browser_source', side_effect=read), \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            result, call = self.run_check(self.by_place, use_browser=True)
+        self.assertEqual((result['reviewed'], result['no_page_read']), (5, 1))
+        place = {event: events.index(event) for event in events}
+        for number in '123':
+            self.assertLess(place[('ask', number)], place[('read', number)])
+        self.assertLess(place[('ask', '2')], place[('read', '1')])
+        self.assertLess(place[('ask', '3')], place[('read', '2')])
+        self.assertLess(place[('ask', '1')], place[('ask', '2')])
+        self.assertNotIn(('ask', '4'), events)
+        self.assertLess(place[('ask', '5')], place[('read', '5')])
+        events.clear()
+        agent.snapshot(self.before)
+        self.board_read(*[dict(job, body=job['body'] + '\nNew team lead.') for job in open_jobs])
+        with mock.patch.object(browser_reader, 'ask_ahead',
+                               side_effect=lambda row: events.append(('ask', row['url'][-1]))), \
+                mock.patch.object(agent, 'browser_source', side_effect=read), \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            self.run_check(self.by_place, use_browser=True, browser_limit=2)
+        self.assertEqual([event for event in events if event[0] == 'ask'], [])
+
     def test_a_usage_limit_in_a_review_in_flight_pauses_the_run(self):
         self.excluded_jobs(3)
         def classify(*_):
