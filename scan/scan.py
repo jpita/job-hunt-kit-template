@@ -73,7 +73,7 @@ def ashby(slug):
         out.append(dict(title=j["title"], url=j["jobUrl"],
                    loc=" / ".join(x for x in locs if x), country="",
                    remote=j.get("isRemote"), body=strip(j.get("descriptionHtml")),
-                   pay=j.get("compensation", {}).get("compensationTierSummary") or "",
+                   pay=(j.get("compensation") or {}).get("compensationTierSummary") or "",
                    pay_ranges=compensation.ashby(j.get('compensation')),
                    posted=posted_date(j.get("publishedAt"))))
     return out
@@ -84,7 +84,7 @@ def greenhouse(slug):
         return None
     return [dict(title=j["title"], url=j["absolute_url"],
                  loc=(j.get("location") or {}).get("name", ""),
-                 country="", remote=None, body=strip(j.get("content")), pay="",
+                 country="", remote=None, body=rules.strip_greenhouse(j.get("content")), pay="",
                  posted=posted_date(j.get("first_published")))
             for j in d.get("jobs", [])]
 
