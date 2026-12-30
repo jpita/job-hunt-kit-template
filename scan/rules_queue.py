@@ -23,9 +23,7 @@ def show(items, show_all):
     for it in open_items:
         # A report with no reason at all is its own group: the row landed
         # somewhere with nothing said against it.
-        check = it.get("last_check") or {}
-        reasons = check.get("issues") or it.get("reasons") or ["(no reason recorded)"]
-        for r in reasons:
+        for r in rule_reports.shown_reasons(it):
             by_reason[r].append(it)
 
     print(f"  {len(open_items)} report(s), {len(by_reason)} distinct reason(s)\n")

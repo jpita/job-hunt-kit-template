@@ -36,5 +36,22 @@ class RuleWordTests(unittest.TestCase):
         self.assertEqual([(i["min"], i["max"]) for i in compensation.extract(pay="$400-2k")], [(400.0, 2000.0)])
 
 
+class RulesQueueTests(unittest.TestCase):
+    def test_done_closes_the_reports_under_the_reason_that_the_queue_shows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(rule_reports, "F", pathlib.Path(directory) / "rule-reports.json"):
+                item = dict(url="https://jobs.example/1", company="example", title="Role", bucket_now="clean",
+                            expected="", note="", date="2026-12-01", open=True)
+                rule_reports.save([dict(item, reasons=["old reason"], last_check={"issues": ["wrong role"]}),
+                                   dict(item, reasons=[]), dict(item, reasons=["other"])])
+                with contextlib.redirect_stdout(io.StringIO()) as shown:
+                    rules_queue.show(rule_reports.load(), False)
+                for reason in ("wrong role", rule_reports.NO_REASON, "other"):
+                    self.assertIn(f"1x  {reason}", shown.getvalue())
+                self.assertEqual(rule_reports.resolve("wrong role"), 1)
+                self.assertEqual(rule_reports.resolve(rule_reports.NO_REASON), 1)
+                self.assertEqual([entry["open"] for entry in rule_reports.load()], [False, False, True])
+
+
 if __name__ == "__main__":
     unittest.main()
