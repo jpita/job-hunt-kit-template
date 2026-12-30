@@ -8,6 +8,7 @@ Commands:
   scan_agent.py job URL [--dry-run] [--force] [--evidence FILE]   review one job
 """
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from collections import Counter
@@ -31,6 +32,7 @@ from zoneinfo import ZoneInfo
 import bodies
 import chrome_bridge
 import config
+import failure_list
 import posting_url
 import review_decisions
 import rules
@@ -525,6 +527,29 @@ def share_with_waiting(first, waiting, share=4):
     return order
 
 
+def save_shots(shots, each=45, most=180):
+    """Save the screenshot Chrome took of each failed page. Wait a short time for the last ones."""
+    deadline = time.monotonic() + min(most, each * len(shots))
+    while shots:
+        late = time.monotonic() >= deadline
+        for audit, key in list(shots.items()):
+            answer = chrome_bridge.shot(key) or (late and {'error': 'Chrome did not take the screenshot in time'})
+            if not answer:
+                continue
+            del shots[audit]
+            note = {'taken_at': runlog.now(), 'url': answer.get('url', ''),
+                    'resolved_url': answer.get('resolved_url', ''), 'page_title': answer.get('page_title', '')}
+            try:
+                picture = base64.b64decode(answer['screenshot'], validate=True)
+                note['file'] = 'screenshot.png' if answer.get('media_type') == 'image/png' else 'screenshot.jpg'
+                (audit / note['file']).write_bytes(picture)
+            except (KeyError, TypeError, ValueError, OSError):
+                note['error'] = str(answer.get('error') or 'Chrome returned no picture')[:160]
+            storage.write_json(audit / 'screenshot.json', note, indent=2)
+        if shots:
+            time.sleep(0.5)
+
+
 def fill_page_gaps(targets, no_page, share=4):
     """The order of targets, with `share` jobs that need no page after each job that needs one.
 
@@ -697,6 +722,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     browser_attempts = 0
     model, effort, paused_reason = MODEL, EFFORT, ''
     ahead, pool = {}, ThreadPoolExecutor(max_workers=AHEAD)
+    shots = {}
 
     def open_row(key):
         row = rows.get(key)
@@ -715,6 +741,13 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         if not excluded and browser_limit == math.inf:
             browser_reader.ask_ahead(row)
         return excluded
+
+    def keep_failure(key, audit):
+        storage.write_json(audit / 'failure.json', pending[key], indent=2)
+        row = use_browser and browser_limit == math.inf and rows.get(key)
+        shot = row and browser_reader.ask_shot(row)
+        if shot:
+            shots[audit] = shot
 
     def review_ahead(position):
         for later in targets[position:limit][:AHEAD]:
@@ -858,21 +891,27 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             scan_agent_state.save(pending)
             counts['failed'] += 1
             counts['timed_out'] += 1
-            storage.write_json(audit / 'failure.json', pending[key], indent=2)
+            keep_failure(key, audit)
             print(f'{number}: pending: {url}: {reason}', flush=True)
         except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.SubprocessError) as error:
             pending[key].update(url=url, status='needs_browser' if source.get('access_status') in ('unread', 'partial')
                                 else 'failed', reason=str(error)[:400], audit=str(audit))
             scan_agent_state.save(pending)
             counts['failed'] += 1
-            storage.write_json(audit / 'failure.json', pending[key], indent=2)
+            keep_failure(key, audit)
             print(f'{number}: pending: {url}: {str(error)[:160]}', flush=True)
     pool.shutdown(wait=False, cancel_futures=True)
+    save_shots(shots)
+    try:
+        failure_page = failure_list.write(path.parent)
+    except OSError as error:
+        failure_page = None
+        print(f'Could not write the failure list: {error}', file=sys.stderr, flush=True)
     through = counts['reviewed'] + counts['cached'] + counts['manual_or_missing']
     step_failed = bool(paused_reason) or counts['failed'] >= max(3, through + 1)
     summary = {'model': model, 'reasoning_effort': effort, 'signature': version,
                **counts, 'pending': len(pending), 'step_failed': step_failed,
-               'audit': str(audit_root), 'results': results}
+               'audit': str(audit_root), 'failure_list': str(failure_page or ''), 'results': results}
     storage.write_json(path.parent / 'summary.json', summary, indent=2)
     runlog.record('agent_check', ok=not step_failed, **{k: v for k, v in summary.items() if k != 'results'},
                   why=paused_reason or (f'{len(pending)} job(s) awaiting agent review' if pending else ''))

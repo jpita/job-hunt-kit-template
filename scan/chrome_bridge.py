@@ -53,6 +53,8 @@ NO_PAGE = 'The Chrome session did not return a page it was sent to.'
 NO_CALLS = 'The Chrome session stopped asking for pages.'
 NO_REPLY = 'The connected Chrome session did not return the page within 120 seconds.'
 GONE = 'The Chrome session was replaced.'
+SHOT = 'SCREENSHOT'
+SHOT_HEADER = 'X-Jobkit-Screenshot'
 # Pause before any page load, and before a load on a site read recently.
 GAP_ANY = (6, 10)
 GAP_SITE = (15, 22)
@@ -279,8 +281,7 @@ def read(url):
         time.sleep(0.3)
 
 
-def ask(url):
-    """Queue a page in the open page session and return at once. A later read(url) takes the result."""
+def _ask(url, key, **extra):
     directory = os.environ.get(DIRECTORY)
     if os.environ.get('JOBKIT_PAGE_FIXTURE') or not directory or os.environ.get(MODE) != 'pages':
         return False
@@ -291,16 +292,42 @@ def ask(url):
     except ValueError:
         return False
     path = Path(directory)
-    key = hashlib.sha256(url.encode()).hexdigest()
     request = path / f'{key}.request'
     try:
         if (not path.is_dir() or (path / 'stopped').exists() or request.exists()
                 or (path / f'{key}.response').exists()):
             return False
-        storage.write_json(request, {'id': key, 'url': url, 'queued': time.time()})
+        storage.write_json(request, {'id': key, 'url': url, 'queued': time.time(), **extra})
     except OSError:
         return False
     return True
+
+
+def ask(url):
+    """Queue a page in the open page session and return at once. A later read(url) takes the result."""
+    return _ask(url, hashlib.sha256(url.encode()).hexdigest())
+
+
+def ask_shot(url):
+    """Queue one screenshot of a page in the open page session. Return the key for shot(), or None."""
+    key = hashlib.sha256(('shot ' + url).encode()).hexdigest()
+    return key if _ask(url, key, shot=True) else None
+
+
+def shot(key):
+    """The answer to ask_shot(): a picture or an error. None while Chrome has not answered."""
+    directory = os.environ.get(DIRECTORY)
+    if not directory:
+        return {'error': GONE}
+    path = Path(directory)
+    try:
+        return json.loads((path / f'{key}.response').read_text())
+    except (OSError, ValueError):
+        pass
+    try:
+        return {'error': (path / 'stopped').read_text().strip()[:160]}
+    except OSError:
+        return None if path.is_dir() else {'error': GONE}
 
 
 def status(page):
@@ -348,6 +375,7 @@ class Queue:
         self.blocked = set()
         self.current = None
         self.reply_due = None
+        self.shot_page = {}
 
     def answer(self, key, evidence):
         storage.write_json(self.path / f'{key}.response', evidence)
@@ -387,6 +415,7 @@ class Queue:
                     self.fail(self.current, 'Chrome returned no result for this page')
                 self.current = None
                 self.reply_due = None
+                self.shot_page = {}
             items = self.pending()
             now = time.time()
             ready = []
@@ -419,6 +448,21 @@ class Queue:
             # The relay says which page the session had open. A late result of an earlier page is not this one.
             opened = evidence.pop('requested_url', None)
             if opened and not same_page(opened, request['url']):
+                return False
+            picture = evidence.get('screenshot')
+            if request.get('shot'):
+                if not picture:
+                    # The page text came first. The picture of the same page ends this request.
+                    self.shot_page.update({name: evidence[name] for name in ('resolved_url', 'page_title', 'http_status')
+                                           if evidence.get(name)})
+                    return True
+                self.current = None
+                self.reply_due = None
+                self.answer(key, {'id': key, 'url': request['url'], 'screenshot': picture,
+                                  'media_type': evidence.get('media_type', 'image/jpeg'), **self.shot_page})
+                self.shot_page = {}
+                return True
+            if picture:
                 return False
             failure = evidence.get('discovery_error') or evidence.get('relay_error')
             if failure:
@@ -489,10 +533,12 @@ def serve(discovery=False):
             def log_message(self, *_args):
                 pass
 
-            def reply(self, code, body=b'', location=None):
+            def reply(self, code, body=b'', location=None, shot=False):
                 self.send_response(code)
                 if location:
                     self.send_header('Location', location)
+                if shot:
+                    self.send_header(SHOT_HEADER, '1')
                 self.send_header('Content-Type', 'text/html; charset=utf-8')
                 self.send_header('Content-Length', str(len(body)))
                 self.send_header('Cache-Control', 'no-store')
@@ -516,7 +562,7 @@ def serve(discovery=False):
                         return
                     kind, value = queue.take()
                     if kind == 'go':
-                        self.reply(302, location=value['url'])
+                        self.reply(302, location=value['url'], shot=bool(value.get('shot')))
                         return
                     if (path / 'finished').exists() and kind == 'idle':
                         self.reply(200, page('DONE', 'finished'))
@@ -900,6 +946,14 @@ def relay_chrome_output(next_url, trace_path):
                 for part in block.get('content') or []:
                     if not isinstance(part, dict):
                         continue
+                    picture = part.get('source') if part.get('type') == 'image' else None
+                    if picture:
+                        if picture.get('type') == 'base64' and picture.get('data'):
+                            state = post({'screenshot': picture['data'],
+                                          'media_type': picture.get('media_type', 'image/jpeg')})
+                            trace.write(json.dumps({'type': 'screenshot_relay', 'status': state}) + '\n')
+                            forwarded = forwarded or state == 'saved'
+                        continue
                     # One browser_batch call labels each result. Read its script result like a single call.
                     body, batched = re.subn(r'^\[javascript_tool(?::\w+)?\]\s*', '', part.get('text', ''))
                     scripted = batched or call in javascript_calls
@@ -1011,7 +1065,8 @@ def next_page(next_url):
             response = conn.getresponse()
             body = response.read().decode()
             if response.status == 302:
-                return urljoin(endpoint.geturl(), response.getheader('Location'))
+                url = urljoin(endpoint.geturl(), response.getheader('Location'))
+                return f'{url}\n{SHOT}' if response.getheader(SHOT_HEADER) else url
             if response.status != 200:
                 raise RuntimeError(f'Queue returned HTTP {response.status}')
             for state in ('DONE', 'IDLE'):

@@ -20,6 +20,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import contextlib
 import io
+import itertools
 import json
 from pathlib import Path
 import tempfile
@@ -576,6 +577,77 @@ class DailyConfirmationTests(unittest.TestCase):
         pages = {job['url'] for job in open_jobs}
         order = ['page' if call.args[0] in pages else 'saved' for call in saved.call_args_list]
         self.assertEqual(order, ['page', 'saved', 'saved', 'saved', 'saved', 'page', 'saved'])
+
+    def failed_reviews(self, shot, **options):
+        """Two jobs, and the review of job 2 fails after Chrome read its page."""
+        import browser_reader
+        jobs = [self.posting(number, title=f'Senior QA Engineer, group {number}',
+                             body=self.TEXT + f'\nYou join group {number}.') for number in (1, 2)]
+        agent.snapshot(self.before)
+        self.board_read(*jobs)
+        def read(row, *_arguments, **_options):
+            return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
+                    'read_at': '2026-12-28T10:00:00+00:00',
+                    'job': dict(url=row['url'], title=row['title'], company='example', loc='', country='',
+                                remote=True, body=self.page(row))}
+        def review(source, *_):
+            if source['job']['url'].endswith('2'):
+                raise ValueError('Could not read the full posting; retained for browser review and retry.')
+            return self.output(source)
+        with mock.patch.object(browser_reader, 'ask_ahead'), \
+                mock.patch.object(browser_reader, 'ask_shot', side_effect=lambda row: 'shot-' + row['url'][-1]) as asked, \
+                mock.patch.object(agent.chrome_bridge, 'shot', side_effect=shot) as taken, \
+                mock.patch.object(agent.time, 'sleep'), \
+                mock.patch.object(agent, 'browser_source', side_effect=read), \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            result, _ = self.run_check(review, use_browser=True, **options)
+        return result, asked, taken, jobs[1]['url']
+
+    def test_a_failed_review_keeps_a_screenshot_of_its_page_and_a_list_entry(self):
+        answers = iter([None, {'url': 'asked', 'resolved_url': 'https://jobs.lever.co/example', 'page_title': 'All jobs',
+                               'screenshot': 'QUJD', 'media_type': 'image/jpeg'}])
+        result, asked, taken, url = self.failed_reviews(lambda key: next(answers))
+        self.assertEqual((result['reviewed'], result['failed']), (1, 1))
+        self.assertEqual([call.args[0]['url'] for call in asked.call_args_list], [url])
+        self.assertEqual([call.args[0] for call in taken.call_args_list], ['shot-2', 'shot-2'])
+        page = pathlib.Path(result['failure_list'])
+        self.assertEqual(page, self.before.parent / 'failures.html')
+        listed = json.loads((self.before.parent / 'failures.json').read_text())
+        self.assertEqual(len(listed), 1)
+        entry = listed[0]
+        self.assertEqual((entry['url'], entry['status'], entry['screenshot_url']),
+                         (url, 'failed', 'https://jobs.lever.co/example'))
+        self.assertIn('Could not read the full posting', entry['reason'])
+        self.assertEqual((self.before.parent / entry['screenshot']).read_bytes(), b'ABC')
+        text = page.read_text()
+        for part in (url, entry['screenshot'], 'Could not read the full posting', 'Failed reviews: 1'):
+            self.assertIn(part, text)
+
+    def test_a_failure_with_no_screenshot_is_listed_with_the_reason(self):
+        result, asked, _, url = self.failed_reviews(lambda key: {'error': 'Chrome returned no result for this page'})
+        entry = json.loads((self.before.parent / 'failures.json').read_text())[0]
+        self.assertEqual((entry['url'], entry['screenshot'], entry['screenshot_note']),
+                         (url, '', 'Chrome returned no result for this page'))
+        self.assertIn('No screenshot. Chrome returned no result for this page', pathlib.Path(result['failure_list']).read_text())
+
+    def test_a_late_screenshot_does_not_hold_the_step(self):
+        with mock.patch.object(agent.time, 'monotonic', side_effect=itertools.count(0, 100)):
+            folder = self.root / 'late'
+            folder.mkdir()
+            with mock.patch.object(agent.chrome_bridge, 'shot', return_value=None), mock.patch.object(agent.time, 'sleep'):
+                agent.save_shots({folder: 'key'})
+        self.assertEqual(json.loads((folder / 'screenshot.json').read_text())['error'],
+                         'Chrome did not take the screenshot in time')
+
+    def test_a_run_with_a_page_limit_asks_for_no_screenshot_and_a_clean_run_writes_no_list(self):
+        result, asked, _, url = self.failed_reviews(lambda key: None, browser_limit=5)
+        self.assertEqual((result['failed'], asked.call_count), (1, 0))
+        self.assertIn('Chrome was not asked for one', pathlib.Path(result['failure_list']).read_text())
+        import failure_list
+        empty = self.root / 'clean-step'
+        (empty / 'reviews').mkdir(parents=True)
+        self.assertIsNone(failure_list.write(empty))
+        self.assertFalse((empty / 'failures.html').exists())
 
     def test_chrome_gets_the_next_page_while_the_job_in_hand_is_reviewed(self):
         import browser_reader
