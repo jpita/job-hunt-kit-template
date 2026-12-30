@@ -411,6 +411,11 @@ def strip(h):
     return html.unescape(re.sub(r"<[^>]+>", " ", h or ""))
 
 
+def strip_greenhouse(content):
+    """Plain text out of a Greenhouse description. Its API sends the HTML with every tag escaped."""
+    return strip(html.unescape(content or "")).replace("\xa0", " ")
+
+
 # ---------------------------------------------------------------- pay
 # Ashby hands back a formatted string. Greenhouse and Lever usually do not, so
 # the range has to come out of the body text when it is there at all.

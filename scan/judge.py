@@ -156,7 +156,7 @@ def fetch(url):
         return dict(
             title=d.get("title", ""), url=url, company=slug,
             loc=(d.get("location") or {}).get("name", ""), country="",
-            body=rules.strip(d.get("content")), remote=None, pay="")
+            body=rules.strip_greenhouse(d.get("content")), remote=None, pay="")
 
     if slug not in _ashby_boards:
         d = _get("https://api.ashbyhq.com/posting-api/job-board/"
