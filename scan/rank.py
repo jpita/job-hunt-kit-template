@@ -96,5 +96,5 @@ def score(row, today=None):
 def sort_key(row, today=None):
     """Best first, then the newest sighting, then the company, so the order
     never depends on dict insertion."""
-    return (-score(row, today)[0], row.get("first_seen") or "",
+    return (-score(row, today)[0], -int(re.sub(r"\D", "", (row.get("first_seen") or "")[:10]) or 0),
             row.get("company") or "")

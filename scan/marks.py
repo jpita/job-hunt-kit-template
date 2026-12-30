@@ -49,7 +49,18 @@ def load():
 
 
 def save(marks):
-    """Write the whole store atomically, so a crash cannot truncate it."""
+    """Write the whole store atomically, so a crash cannot truncate it.
+
+    load() reads a damaged file as empty, so that file is set aside, never overwritten.
+    """
+    try:
+        json.loads(F.read_text()).items()
+    except FileNotFoundError:
+        pass
+    except (ValueError, AttributeError):
+        kept = F.with_name(f"feedback-damaged-{datetime.datetime.now():%Y%m%d-%H%M%S}.json")
+        os.replace(F, kept)
+        print(f"  {F.name} could not be read. Its old content is in {kept.name}", flush=True)
     fd, tmp = tempfile.mkstemp(dir=str(F.parent), prefix=".feedback-")
     try:
         with os.fdopen(fd, "w") as fh:
