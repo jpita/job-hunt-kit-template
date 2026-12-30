@@ -51,6 +51,7 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 | `python3 scan/notify.py --dry` | Show what the notification would say |
 | `python3 scan/chrome_tabs.py --stop-all` | Stop every scan session in Chrome and close its tab |
 | `scan/daily-agent.sh --check tabs` | Confirm that the scan may list and close Chrome tabs |
+| `scan/daily-agent.sh --check login` | Confirm that the Claude CLI is logged in, and see the day the login ends |
 
 ## Choose the scanner agent
 
