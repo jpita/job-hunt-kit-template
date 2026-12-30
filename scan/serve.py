@@ -43,8 +43,8 @@ WATCH = [HERE / n for n in (
         "scan_agent_state.py", "gmail_check.py", "salary_boards.py",
         "compensation.py", "salary_rates.py")] + [config.FILE]
 SERVE_HOST = getattr(config.S, "SERVE_HOST", "127.0.0.1")
-ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]",
-                 *(h.lower() for h in getattr(config.S, "SERVE_EXTRA_HOSTS", ())))
+EXTRA_HOSTS = tuple(h.lower() for h in getattr(config.S, "SERVE_EXTRA_HOSTS", ()))
+ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]", *EXTRA_HOSTS)
 
 
 def watched():
@@ -186,6 +186,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(403, "this server only answers on local names")
         return False
 
+    def _own_page(self):
+        """Browsers name the page that sent a POST. Another website must not change your marks."""
+        origin = (self.headers.get("Origin") or "").lower()
+        source = origin.partition("://")[2]
+        if (not origin or source == (self.headers.get("Host") or "").lower()
+                or source.rsplit(":", 1)[0] in EXTRA_HOSTS):
+            return True
+        self.send_error(403, "this server only takes changes from its own page")
+        return False
+
     def _send(self, code, body, ctype="application/json"):
         if isinstance(body, (dict, list)):
             body = json.dumps(body).encode()
@@ -215,7 +225,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
-        if not self._local_only():
+        if not self._local_only() or not self._own_page():
             return
         path = self.path.split("?")[0]
         try:
