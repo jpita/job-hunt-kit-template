@@ -251,6 +251,45 @@ class HarvestFailureTests(unittest.TestCase):
         self.assertFalse(record.call_args.kwargs["ok"])
         self.assertIn("7", record.call_args.kwargs["why"])
 
+    def test_a_listing_with_unread_cards_is_read_again_and_fails_the_run(self):
+        listing = "https://cards.example/jobs"
+        pages = {listing: {"url": listing, "links": [{"href": f"https://cards.example/job/{n}", "text": ""}
+                                                       for n in (1, 2)]}}
+
+        def read(url):
+            if str(url).endswith("/job/2"):
+                raise ValueError("Chrome did not read it")
+            return pages.get(url) or {"url": url, "links": [{"href": lever(1), "text": "Apply"}]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            folder = root / "1700000000"
+            folder.mkdir()
+            with mock.patch.object(harvest, "queries", return_value=[1]), \
+                 mock.patch.object(harvest, "folder_for_today", return_value=folder), \
+                 mock.patch.object(harvest.config, "STATE", root), \
+                 mock.patch.object(harvest, "LISTINGS", [(listing, "cards.example", r"/job/\d+", "cards")]), \
+                 mock.patch.object(harvest.chrome_bridge, "enabled", return_value=True), \
+                 mock.patch.object(harvest, "read", side_effect=read), \
+                 mock.patch.object(harvest, "apply_url", side_effect=lambda page, _host: page["links"][0]["href"]), \
+                 mock.patch.object(harvest, "google_jobs", return_value=[lever(3)]), \
+                 mock.patch.object(harvest.runlog, "record") as record, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                code = harvest.main()
+            saved, = [json.loads(p.read_text()) for p in root.glob("harvest-*.json")]
+            self.assertFalse((folder / "cards.json").exists())
+        self.assertEqual(code, 4)
+        self.assertEqual(saved, {"jobs": [lever(3), lever(1)], "failed_listings": ["cards"]})
+        self.assertFalse(record.call_args.args[1])
+        self.assertEqual(record.call_args.kwargs["why"], "listing pages not read: cards")
+
+    def test_unread_listing_pages_are_not_a_google_success(self):
+        _code, _rows, record, _pending = scan_google(
+            [], {"jobs": [lever(1)], "failed_listings": ["cards"]},
+            lambda request: ("live", dict(JOB)))
+        self.assertFalse(record.call_args.kwargs["ok"])
+        self.assertEqual(record.call_args.kwargs["why"], "listing pages not read: cards")
+
     def test_the_refresh_after_a_block_reads_the_saved_links_first(self):
         read = []
         scan_google([saved(lever(1))], [lever(2)],

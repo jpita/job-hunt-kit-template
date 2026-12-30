@@ -521,6 +521,7 @@ def main(read_link=read_posting):
         sys.exit(__doc__)
     fallback = sys.argv[1] == "--all-known"
     failed_searches = []
+    failed_listings = []
     if fallback:
         if not SEEN.exists():
             sys.exit("No Google history to refresh.")
@@ -535,6 +536,7 @@ def main(read_link=read_posting):
         urls = d.get("jobs", d) if isinstance(d, dict) else d
         if isinstance(d, dict):
             failed_searches = d.get("failed_searches") or []
+            failed_listings = d.get("failed_listings") or []
     urls = list(dict.fromkeys(urls))
     today = str(datetime.date.today())
     print(f"{len(urls)} job pages from Google", file=sys.stderr)
@@ -701,6 +703,8 @@ def main(read_link=read_posting):
     why = 'Google search was blocked. Only known jobs were refreshed.' if fallback else ''
     if failed_searches:
         why = f'Google search incomplete: searches {", ".join(map(str, failed_searches))} failed'
+    if failed_listings:
+        why += ('; ' if why else '') + 'listing pages not read: ' + ', '.join(failed_listings)
     runlog.record("google", ok=not why, why=why,
                   urls_in=len(urls), judged=len(rows), read_ok=read_ok, timed_out=timed_out,
                   new=n_new, carried=len(carried), left=left)
