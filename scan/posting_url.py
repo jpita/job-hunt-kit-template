@@ -9,6 +9,12 @@ def posting_url(url):
     if host.endswith('.myworkdayjobs.com') and '/job/' in parts.path:
         parts = parts._replace(path=re.sub(r'/apply(?:/useMyLastApplication)?/?$', '', parts.path))
         url = parts.geturl()
+    # A link to the application form of a job. The job text is on the page above it.
+    form = (r'/[^/]+/[0-9a-f-]{36}' if host == 'jobs.lever.co' else r'/[^/]+/j/[0-9A-Za-z]+'
+            if host == 'apply.workable.com' else r'/p/[^/]+' if host.endswith('.breezy.hr') else None)
+    if form and re.fullmatch(form + r'/apply/?', parts.path):
+        parts = parts._replace(path=re.sub(r'/apply/?$', '', parts.path))
+        url = parts.geturl()
     if (host.endswith(('.myworkdayjobs.com', '.recruitee.com', '.breezy.hr',
                        '.teamtailor.com', '.greenhouse.io', '.ashbyhq.com'))
             or host in ('ats.rippling.com', 'jobs.smartrecruiters.com')):

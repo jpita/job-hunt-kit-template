@@ -33,6 +33,7 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - A job that the rules or a saved review exclude is reviewed from its saved text first. The page is read only when that text does not confirm the exclusion.
 - The queue puts 4 saved-text reviews after each review that needs a page, so they do not wait behind the page reviews. Measured on 29-12-2026: a saved-text review takes 4.3 s, a page review 34 s. The page wait itself did not get shorter (18 s).
 - The review step asks Chrome for the page of the job in hand and of the next job that needs one. Chrome loads the next page while the model reviews the job in hand. A run with `--browser-limit` asks for no page ahead.
+- A Lever, Workable or Breezy link that ends in `/apply` is the application form. Chrome opens the job page above it.
 - A failed review asks Chrome for one screenshot of the job page. Chrome opens the page again and the review step saves the picture as `screenshot.jpg` in the audit folder of the job, with `screenshot.json`.
 - The review step saves each screenshot when Chrome answers, during the step. `screenshot.json` has the time Chrome took it. Two failed jobs on one page share one request.
 - The review step waits at most 45 s for each screenshot not yet answered at the end, and at most 180 s in all. A run with `--browser-limit` asks for no screenshot.

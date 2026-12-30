@@ -184,6 +184,20 @@ class PostingUrlTests(unittest.TestCase):
         url = "https://acme.recruitee.com/o/qa-engineer%3Fsource%3Dx"
         self.assertEqual(posting_url.posting_url(url), "https://acme.recruitee.com/o/qa-engineer?source=x")
 
+    def test_a_link_to_the_application_form_opens_the_job_page(self):
+        for form, job in [
+                ('https://jobs.lever.co/acme/82c0eee5-2073-4529-b0d7-4bf6860db9b1/apply',
+                 'https://jobs.lever.co/acme/82c0eee5-2073-4529-b0d7-4bf6860db9b1'),
+                ('https://apply.workable.com/acme/j/F26A6BC676/apply/', 'https://apply.workable.com/acme/j/F26A6BC676'),
+                ('https://acme.breezy.hr/p/f5076aeea7a4-test-lead/apply', 'https://acme.breezy.hr/p/f5076aeea7a4-test-lead'),
+                ('https://acme.breezy.hr/p/f5076aeea7a4-test-lead/apply?source=x',
+                 'https://acme.breezy.hr/p/f5076aeea7a4-test-lead?source=x')]:
+            self.assertEqual(posting_url.posting_url(form), job)
+            self.assertEqual(posting_url.posting_url(job), job)
+        for kept in ('https://jobs.lever.co/apply', 'https://jobs.lever.co/acme/apply',
+                     'https://apply.workable.com/acme/apply/', 'https://boards.example/jobs/1/apply'):
+            self.assertEqual(posting_url.posting_url(kept), kept)
+
 
 class LinkedInTests(unittest.TestCase):
     def test_off_by_default(self):
