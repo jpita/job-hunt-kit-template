@@ -463,6 +463,31 @@ class RipplingJobListTests(unittest.TestCase):
                          ('closed', 'This job post is no longer available'))
 
 
+class WholePageTests(unittest.TestCase):
+    """29-12-2026: the model called a full posting with no stated location a partial page."""
+
+    def review(self, answers, access='live'):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        seen = []
+        def attempt(source, *_arguments, **_options):
+            seen.append(source.get('previous_validation_error'))
+            return dict(access_status=answers[len(seen) - 1], bucket='check')
+        with mock.patch.object(agent, 'classify_attempt', side_effect=attempt), mock.patch.object(agent, 'limit_reached', ''):
+            value = agent.classify(dict(access_status=access, job={}), Path(tmp.name), None)
+        return value['access_status'], seen, sorted(path.name for path in Path(tmp.name).rglob('error.txt'))
+
+    def test_the_model_is_asked_once_more_when_it_calls_a_whole_page_partial(self):
+        self.assertEqual(self.review(['partial', 'live']), ('live', [None, agent.WHOLE_PAGE], ['error.txt']))
+
+    def test_a_page_that_is_not_one_posting_stays_partial_after_the_question(self):
+        self.assertEqual(self.review(['partial', 'partial'])[:2], ('partial', [None, agent.WHOLE_PAGE]))
+
+    def test_a_live_answer_and_a_partial_source_get_no_second_question(self):
+        self.assertEqual(self.review(['live'])[:2], ('live', [None]))
+        self.assertEqual(self.review(['partial'], access='partial')[:2], ('partial', [None]))
+
+
 class CodexLimitTests(unittest.TestCase):
     """The run of 25-12-2026: Codex hit its usage limit, and 93 reviews were recorded as failed."""
     STDERR = ('WARNING: This thread is configured to ask a human for approval. `codex exec` runs '

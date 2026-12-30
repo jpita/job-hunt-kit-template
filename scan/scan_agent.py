@@ -74,6 +74,9 @@ SWITCH = threading.Lock()
 # Saved-text reviews read no page, so the next ones run while the current job is saved.
 AHEAD = max(1, int(os.environ.get('JOBKIT_REVIEW_AHEAD', '4')))
 READ_TRIES = 3
+WHOLE_PAGE = ('This is the whole page. Answer partial only when the page is not the full posting of one job: a job list, '
+              'an application form, a sign-in page or a snippet. When the page is the full posting and it does not state '
+              'the location or the work arrangement, answer live and set those fields to unclear.')
 NO_FULL_POSTING = f'The page did not show the full posting in {READ_TRIES} reads. Open the link to check it.'
 AWAITING = 'Awaiting agent confirmation of the scripts’ classification.'
 NO_QUOTE = 'Exclusion lacked a verified posting quote.'
@@ -318,7 +321,13 @@ def classify(source, audit, shared):
         provider = PROVIDER
         try:
             retry_source = {**source, 'previous_validation_error': errors[-1]} if errors else source
-            return classify_attempt(retry_source, attempt_dir, shared, timeout=45 + 15 * attempt)
+            value = classify_attempt(retry_source, attempt_dir, shared, timeout=45 + 15 * attempt)
+            if value.get('access_status') == 'partial' and source['access_status'] == 'live' and not attempt:
+                # A full posting with no stated location is not a partial page. The model gets one question back.
+                errors.append(WHOLE_PAGE)
+                storage.write_text(attempt_dir / 'error.txt', WHOLE_PAGE)
+                continue
+            return value
         except ClassifierLimit as error:
             storage.write_text(attempt_dir / 'error.txt', str(error))
             with SWITCH:
@@ -543,6 +552,15 @@ def share_with_waiting(first, waiting, share=4):
     return order
 
 
+def request_shot(row, audit, shots, asked):
+    """Ask Chrome for one screenshot of the page of a failed job. Failed jobs on one page share the request."""
+    import browser_reader
+    page = browser_reader.page_url(row)
+    asked[page] = asked.get(page) or browser_reader.ask_shot(row)
+    if asked[page]:
+        shots[audit] = asked[page]
+
+
 def save_shots(shots, each=45, most=180, wait=True):
     """Save the screenshot Chrome took of each failed page. With wait, give the last ones a short time."""
     deadline = time.monotonic() + min(most, each * len(shots))
@@ -763,12 +781,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     def keep_failure(key, audit):
         storage.write_json(audit / 'failure.json', pending[key], indent=2)
         row = use_browser and browser_limit == math.inf and rows.get(key)
-        if not row:
-            return
-        page = browser_reader.page_url(row)
-        shot_keys[page] = shot_keys.get(page) or browser_reader.ask_shot(row)
-        if shot_keys[page]:
-            shots[audit] = shot_keys[page]
+        if row:
+            request_shot(row, audit, shots, shot_keys)
 
     def review_ahead(position):
         for later in targets[position:limit][:AHEAD]:
