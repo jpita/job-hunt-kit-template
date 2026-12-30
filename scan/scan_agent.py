@@ -955,6 +955,9 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     return summary
 
 
+USAGE_LIMIT = re.compile(r"\bhit your .{0,40}limit|usage limit|rate.limit(?:ed| reached| exceeded)", re.I)
+
+
 def invoke(choice, prompt, *, usage=None):
     provider = choice["provider"]
     binary = os.environ.get(provider.upper() + "_BIN") or provider
@@ -974,7 +977,7 @@ def invoke(choice, prompt, *, usage=None):
                        "--mcp-config", '{"mcpServers":{}}']
             if usage is not None:
                 command += ["--output-format", "json"]
-        result = subprocess.run(command, input=prompt, cwd=scratch, text=True,
+        result = subprocess.run(command, input=prompt, cwd=scratch, text=True, stderr=subprocess.PIPE,
                                 stdout=subprocess.PIPE, timeout=200, check=True)
         if provider == "codex":
             if usage is not None:
@@ -1006,6 +1009,33 @@ def read_object(text):
     return result
 
 
+def ask(choice, prompt, invoke_agent):
+    """One JSON answer from the review model. A usage limit raises ClassifierLimit."""
+    try:
+        text = invoke_agent(choice, prompt)
+    except subprocess.CalledProcessError as error:
+        # The Codex log repeats the posting, so only its last lines name the failure.
+        said = f'{(error.stdout or "")[-500:]}\n{(error.stderr or "")[-500:]}'
+        if USAGE_LIMIT.search(said):
+            raise ClassifierLimit(f'{choice["provider"]} reached its usage limit') from error
+        print(said.strip(), file=sys.stderr)
+        raise
+    try:
+        return read_object(text)
+    except ValueError as error:
+        if len(text) < 300 and USAGE_LIMIT.search(text):
+            raise ClassifierLimit(f'{choice["provider"]} reached its usage limit') from error
+        raise
+
+
+def other_choice(choice):
+    """The other review CLI, or None when it is not installed."""
+    other, model = (('codex', CODEX_MODEL) if choice['provider'] == 'claude'
+                    else ('claude', CLAUDE_MODELS['haiku']))
+    installed = shutil.which(os.environ.get(other.upper() + '_BIN') or other)
+    return {'provider': other, 'model': model} if installed else None
+
+
 def fallback_posting(request, invoke_agent=invoke):
     from page_read import read, Unavailable
 
@@ -1016,8 +1046,8 @@ def fallback_posting(request, invoke_agent=invoke):
             if page.get('error') or not (page.get('body') or '').strip():
                 raise ValueError('No readable posting')
             job['body'] = page['body']
-        answer = read_object(invoke_agent(request['choice'], INSTRUCTIONS + json.dumps(
-            {'search': request['context'], 'posting': job}, ensure_ascii=False)))
+        answer = ask(request['choice'], INSTRUCTIONS + json.dumps(
+            {'search': request['context'], 'posting': job}, ensure_ascii=False), invoke_agent)
         bucket, reason, quote = (answer[k] for k in ('bucket', 'reason', 'quote'))
         if bucket not in BUCKETS or not isinstance(reason, str) or not reason.strip():
             raise ValueError('Unsupported classification')
@@ -1030,6 +1060,8 @@ def fallback_posting(request, invoke_agent=invoke):
         return {'decision': dict(bucket=bucket, reason=reason, quote=quote)}
     except chrome_bridge.Unavailable as error:
         return {'pause': f'Chrome stopped. Remaining reviews stay pending: {error}'}
+    except ClassifierLimit as error:
+        return {'limit': True, 'pause': f'Review paused. Remaining reviews stay pending: {error}'}
     except (FileNotFoundError, subprocess.CalledProcessError) as error:
         return {'pause': f'Provider failed. Remaining reviews stay pending: {error}'}
     except (Unavailable, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as error:
@@ -1038,12 +1070,13 @@ def fallback_posting(request, invoke_agent=invoke):
 
 def review(*, invoke_agent=None):
     if invoke_agent is not None:
-        return review_queue(lambda request: fallback_posting(request, invoke_agent))
+        return review_queue(lambda request: fallback_posting(request, invoke_agent), switch=False)
     with LinkWorker(Path(__file__).resolve(), seconds=REVIEW_TIMEOUT_SECONDS) as worker:
         return review_queue(worker.request)
 
 
-def review_queue(assess):
+def review_queue(assess, *, switch=True):
+    """Review every open posting. With switch, a usage limit moves the run to the other CLI once."""
     import report
     choice = settings()
     preferences = (config.ME / "preferences.md").read_text()
@@ -1053,6 +1086,7 @@ def review_queue(assess):
     results = json.loads(REVIEWS.read_text()) if REVIEWS.exists() else {}
     queue = []
     pending = reviewed = timed_out = 0
+    paused = ''
     for row in report.load(include_reviews=False):
         url = row["url"]
         if row["bucket"] in ("handled", "closed", "reported"):
@@ -1068,13 +1102,21 @@ def review_queue(assess):
         results[url] = {"pending": True, "fingerprint": fingerprint}
     if queue:
         storage.write_json(REVIEWS, results)
+    agent = choice
     for number, (url, read_url, job, fingerprint) in enumerate(queue):
         try:
-            reply = assess({'mode': 'fallback', 'read_url': read_url, 'job': job,
-                            'choice': choice, 'context': context})
+            request = {'mode': 'fallback', 'read_url': read_url, 'job': job, 'context': context}
+            reply = assess({**request, 'choice': agent})
+            other = other_choice(agent) if switch and reply.get('limit') else None
+            if other:
+                print(f'{agent["provider"]} reached its usage limit. Reviewing with {other["provider"]}.',
+                      file=sys.stderr)
+                agent, switch = other, False
+                reply = assess({**request, 'choice': agent})
             if 'pause' in reply:
                 pending += len(queue) - number
-                print(reply['pause'], file=sys.stderr)
+                paused = reply['pause']
+                print(paused, file=sys.stderr)
                 break
             if 'error' in reply:
                 if 'failure' in reply:
@@ -1092,7 +1134,8 @@ def review_queue(assess):
             pending += 1
             print(f"Review pending for {url}: {type(exc).__name__}", file=sys.stderr)
         storage.write_json(REVIEWS, results)
-    runlog.record("review", ok=not pending, reviewed=reviewed, pending=pending, timed_out=timed_out)
+    runlog.record("review", ok=not pending, reviewed=reviewed, pending=pending, timed_out=timed_out,
+                  **({"why": paused} if paused else {}))
     return int(bool(pending))
 
 

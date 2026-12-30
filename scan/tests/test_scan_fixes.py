@@ -1,0 +1,244 @@
+"""Regressions for posting text, pending reviews, the report server and empty settings."""
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from unittest import mock
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import scan_fixture
+
+(agent, bodies, chrome_bridge, config, google_scan, judge, marks, notify, page_read, rank, report,
+ review_decisions, rules, runlog, scan, serve, storage, verify) = scan_fixture.load(
+    "scan_agent", "bodies", "chrome_bridge", "config", "google_scan", "judge", "marks", "notify",
+    "page_read", "rank", "report", "review_decisions", "rules", "runlog", "scan", "serve", "storage", "verify")
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+URL = "https://jobs.lever.co/example/00000000-0000-0000-0000-00000000000"
+# Greenhouse sends the HTML of a description with every tag escaped.
+ESCAPED = ("&lt;p&gt;You must be located in the&amp;nbsp;&lt;strong&gt;United States&lt;/strong&gt;"
+           " &amp;amp; work remotely.&lt;/p&gt;")
+PLAIN = "You must be located in the United States & work remotely."
+
+
+class PostingTextTests(unittest.TestCase):
+    def test_every_greenhouse_reader_returns_plain_text(self):
+        posting = {"title": "Senior QA Engineer", "content": ESCAPED, "location": {"name": "Remote"},
+                   "absolute_url": "https://boards.greenhouse.io/example/jobs/1001"}
+        with mock.patch.object(scan, "get", return_value={"jobs": [posting]}), \
+             mock.patch.object(google_scan, "get", return_value=posting), \
+             mock.patch.object(judge, "_get", return_value=posting):
+            jobs = [scan.greenhouse("example")[0],
+                    google_scan.fetch_greenhouse("example", "1001", posting["absolute_url"]),
+                    judge.fetch(posting["absolute_url"])]
+        for job in jobs:
+            self.assertEqual(" ".join(job["body"].split()), PLAIN)
+            self.assertNotIn("\xa0", job["body"])
+            self.assertIn(judge.judge(job)[0], ("country", "blocked"))
+
+    def test_a_review_of_the_older_greenhouse_text_still_counts(self):
+        job = {"title": "Senior QA Engineer", "loc": "Remote", "country": "", "remote": None}
+        self.assertEqual(review_decisions.fingerprint({**job, "body": rules.strip(ESCAPED)}),
+                         review_decisions.fingerprint({**job, "body": rules.strip_greenhouse(ESCAPED)}))
+
+    def test_an_ashby_job_without_compensation_does_not_fail_the_board(self):
+        with mock.patch.object(scan, "get", return_value={"jobs": [
+                {"title": "Senior QA Engineer", "jobUrl": URL + "1", "compensation": None}]}):
+            self.assertEqual(scan.ashby("example")[0]["pay"], "")
+
+
+class LinkTests(unittest.TestCase):
+    def test_the_page_script_keeps_only_the_greenhouse_job_id(self):
+        suffix = re.search(r"resolved_url:scrubUrl\(location\.href\)\+(\(.+?\?\?''\)),page_title", chrome_bridge.PUMP_JS)
+        self.assertIsNotNone(suffix)
+        self.assertIn(r"gh_jid=\d+", suffix[1])
+
+    def test_a_careers_page_link_is_verified_by_its_job_id(self):
+        for final, works in (("https://example.com/careers?gh_jid=1234567", True),
+                             ("https://example.com/careers", False)):
+            with self.subTest(final=final), \
+                 mock.patch.object(google_scan, "page_state", return_value=(200, final, "<title>Role</title>", "")):
+                self.assertEqual(verify.link_works("https://example.com/careers?gh_jid=1234567", "1234567"), works)
+
+
+class StateTests(unittest.TestCase):
+    """Tests that read and write a scan state folder of their own."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = pathlib.Path(folder.name)
+        for obj, name, path in (
+                (report, "HERE", ""), (report, "BOARD", "board.json"), (report, "GOOGLE", "google.json"),
+                (agent, "REVIEWS", "posting-reviews.json"), (agent, "SETTINGS", "agent.json"),
+                (bodies, "F", "bodies.gz"), (marks, "F", "feedback.json"), (notify, "STATE", "notified.json"),
+                (review_decisions, "F", "reviews.json"), (runlog, "F", "runs.json"), (runlog, "LOCK", ".runs.lock"),
+                (config, "ME", "")):
+            patch = mock.patch.object(obj, name, self.root / path)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def board(self, **rows):
+        storage.write_json(report.BOARD, {URL + str(n): {
+            "company": "example", "title": f"Senior QA Engineer {n}", "date": "2026-12-01", "loc": "Remote - Brazil",
+            **row} for n, row in enumerate(rows.values())})
+
+    def buckets(self):
+        return {row["title"][-1]: row["bucket"] for row in report.load(dashboard=True)}
+
+
+class PendingReviewTests(StateTests):
+    def test_a_pending_review_keeps_an_excluded_job_out_of_the_shortlist(self):
+        self.board(clean={}, country={"blocked": ["location: Berlin, Germany"]},
+                   blocked={"blocked": ["US citizenship"]}, notqa={"check": [rules.NOT_QA_REASON]})
+        before = self.buckets()
+        self.assertEqual(before, {"0": "clean", "1": "country", "2": "blocked", "3": "notqa"})
+        storage.write_json(agent.REVIEWS, {URL + str(n): {"pending": True} for n in range(4)})
+        self.assertEqual(self.buckets(), {**before, "0": "check"})
+        for row in report.load(dashboard=True):
+            self.assertIn("Posting review pending", row["soft"])
+
+    def test_the_notification_leaves_out_excluded_jobs(self):
+        self.board(clean={}, country={"blocked": ["location: Berlin, Germany"]})
+        storage.write_json(agent.REVIEWS, {URL + "0": {"pending": True}, URL + "1": {"pending": True}})
+        with mock.patch.object(sys, "argv", ["notify.py"]), mock.patch("builtins.print"), \
+             mock.patch.object(notify, "notify", return_value=True) as sent:
+            notify.main()
+        self.assertIn("Senior QA Engineer 0", str(sent.call_args))
+        self.assertNotIn("Senior QA Engineer 1", str(sent.call_args))
+
+
+class ReviewLimitTests(StateTests):
+    def setUp(self):
+        super().setUp()
+        self.board(first={}, second={})
+        storage.write_json(agent.SETTINGS, {"provider": "claude", "model": "example-model"})
+        (self.root / "preferences.md").write_text("Remote only.")
+        cache = {}
+        for n in range(2):
+            bodies.put(cache, URL + str(n), {"title": f"Senior QA Engineer {n}", "body": "Remote from Brazil."})
+        bodies.save(cache)
+        self.calls = []
+
+    def run_review(self, limited, installed=True):
+        def invoke(choice, _prompt):
+            self.calls.append(choice["provider"])
+            if choice["provider"] in limited:
+                raise subprocess.CalledProcessError(1, choice["provider"], "", "ERROR: You've hit your usage limit.")
+            return json.dumps({"bucket": "clean", "reason": "Fits", "quote": "Remote from Brazil."})
+
+        # The reviewer imports these two when it runs.
+        with mock.patch.dict(sys.modules, report=report, page_read=page_read), mock.patch("sys.stderr"), \
+             mock.patch.object(agent.shutil, "which", return_value="/bin/other" if installed else None):
+            return agent.review_queue(lambda request: agent.fallback_posting(request, invoke))
+
+    def test_a_limit_moves_the_rest_of_the_run_to_the_other_cli(self):
+        self.assertEqual(self.run_review({"claude"}), 0)
+        self.assertEqual(self.calls, ["claude", "codex", "codex"])
+        self.assertEqual({item["bucket"] for item in json.loads(agent.REVIEWS.read_text()).values()}, {"clean"})
+        # The reviews stand under the chosen CLI, so the next run does not repeat them.
+        self.assertEqual(self.run_review(set()), 0)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_two_limits_pause_the_run_and_say_why(self):
+        self.assertEqual(self.run_review({"claude", "codex"}), 1)
+        self.assertEqual(self.calls, ["claude", "codex"])
+        last = runlog.last("review", ok_only=False)
+        self.assertEqual((last["ok"], last["pending"]), (False, 2))
+        self.assertIn("codex reached its usage limit", last["why"])
+
+    def test_a_limit_without_another_cli_pauses_the_run(self):
+        self.assertEqual(self.run_review({"claude"}, installed=False), 1)
+        self.assertEqual(self.calls, ["claude"])
+
+    def test_another_failure_does_not_change_the_cli(self):
+        def invoke(choice, _prompt):
+            raise subprocess.CalledProcessError(1, choice["provider"], "", "unknown model")
+        with mock.patch.dict(sys.modules, page_read=page_read), mock.patch("sys.stderr"):
+            reply = agent.fallback_posting({"job": {"body": "Tests of a rate limiter."}, "read_url": URL,
+                                            "choice": {"provider": "claude", "model": ""}, "context": {}}, invoke)
+        self.assertIn("Provider failed", reply["pause"])
+        self.assertNotIn("limit", reply)
+
+
+class MarksTests(StateTests):
+    def test_a_damaged_marks_file_is_kept_when_a_new_mark_is_saved(self):
+        marks.F.write_text('{"https://example.com/1": {"verdict": "good"')
+        with mock.patch("builtins.print"):
+            marks.set_fields("https://example.com/2", verdict="good")
+        self.assertEqual(list(marks.load()), ["https://example.com/2"])
+        kept, = self.root.glob("feedback-damaged-*.json")
+        self.assertIn("https://example.com/1", kept.read_text())
+
+
+class RankTests(unittest.TestCase):
+    def test_the_newer_of_two_equal_jobs_comes_first(self):
+        rows = [{"title": "Role", "company": "a", "first_seen": day} for day in ("", "2026-01-01", "2026-12-01")]
+        self.assertEqual([row["first_seen"] for row in sorted(rows, key=rank.sort_key)],
+                         ["2026-12-01", "2026-01-01", ""])
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def post(self, **headers):
+        port = self.server.server_port
+        connection = HTTPConnection("127.0.0.1", port, timeout=10)
+        self.addCleanup(connection.close)
+        with mock.patch.object(serve, "set_mark") as saved, mock.patch.object(serve, "schedule_rebuild"), \
+             mock.patch("builtins.print"):
+            connection.request("POST", "/mark", json.dumps({"url": URL + "1", "verdict": "good"}),
+                               {name: value.format(port=port) for name, value in headers.items()})
+            return connection.getresponse().status, saved.called
+
+    def test_another_website_cannot_save_a_mark(self):
+        for origin in ("https://example.com", "null", "http://127.0.0.1:1", "http://localhost.example.com:{port}"):
+            with self.subTest(origin=origin):
+                self.assertEqual(self.post(Origin=origin), (403, False))
+
+    def test_the_report_page_and_local_tools_can_save_a_mark(self):
+        self.assertEqual(self.post(Origin="http://127.0.0.1:{port}"), (200, True))
+        self.assertEqual(self.post(), (200, True))
+
+    def test_an_extra_host_can_save_a_mark(self):
+        with mock.patch.object(serve, "EXTRA_HOSTS", ("mac.example",)), \
+             mock.patch.object(serve, "ALLOWED_HOSTS", ("127.0.0.1", "mac.example")):
+            self.assertEqual(self.post(Host="mac.example:8777", Origin="http://mac.example:8777"), (200, True))
+            self.assertEqual(self.post(Origin="https://mac.example"), (200, True))
+
+
+class EmptySettingsTests(unittest.TestCase):
+    def check(self, **values):
+        """What the rules say about a plain remote job and a foreign one under these settings."""
+        with tempfile.TemporaryDirectory() as folder:
+            me = pathlib.Path(folder)
+            settings = (ROOT / "templates/me/search.py").read_text()
+            (me / "search.py").write_text(settings + "".join(f"\n{k} = {v!r}" for k, v in values.items()))
+            code = ("import json, judge\n"
+                    "job = dict(title='Senior QA Engineer', body='', country='', remote=True)\n"
+                    "print(json.dumps([judge.judge(dict(job, loc=loc), use_reviews=False)[0]"
+                    " for loc in ('Remote - Worldwide', 'Remote - Germany')]))")
+            result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                                    env={**os.environ, "JOBKIT_ME": folder, "PYTHONPATH": str(ROOT / "scan")})
+        return json.loads(result.stdout)
+
+    def test_the_template_matches_no_job(self):
+        self.assertEqual(self.check(), ["notqa", "notqa"])
+
+    def test_empty_exclusions_and_places_match_nothing(self):
+        self.assertEqual(self.check(ROLE_GATE="qa", TARGET_TITLE="senior"), ["clean", "country"])
+
+
+if __name__ == "__main__":
+    unittest.main()

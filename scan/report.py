@@ -476,7 +476,9 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             if not row or row["bucket"] in ("handled", "luna_filtered", "closed", "reported"):
                 continue
             if item.get("pending"):
-                row["bucket"] = "check"
+                # Waiting is not a recommendation, so an excluded job stays in its own list.
+                if row["bucket"] == "clean":
+                    row["bucket"] = "check"
                 row["soft"].append("Posting review pending")
             else:
                 row.update(bucket=rules.canonical_bucket(item["bucket"]), hard=[], soft=[

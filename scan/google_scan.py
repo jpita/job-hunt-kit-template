@@ -130,7 +130,7 @@ def fetch_greenhouse(slug, jid, url):
     return dict(
         title=d.get("title", ""), url=url, company=slug,
         loc=(d.get("location") or {}).get("name", ""), country="",
-        body=rules.strip(d.get("content")), pay="",
+        body=rules.strip_greenhouse(d.get("content")), pay="",
         posted=posted_date(d.get("first_published")))
 
 
