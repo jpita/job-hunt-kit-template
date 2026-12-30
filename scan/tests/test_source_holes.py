@@ -244,6 +244,14 @@ class HarvestFailureTests(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertEqual(files, [{"jobs": [lever(1)]}])
 
+    def test_a_job_that_closed_keeps_its_place_pay_and_other_link(self):
+        apply = "https://apply.example/1"
+        _code, rows, _record, _pending = scan_google(
+            [saved(lever(1), alt_url=apply, home=True)], {"jobs": [lever(1)]}, lambda request: ("closed", ""))
+        row = rows[lever(1)]
+        self.assertEqual((row["bucket"], row["title"], row["loc"], row["pay"], row["alt_url"], row["home"]),
+                         ("closed", "Saved role", "Exampleland", "$1", apply, True))
+
     def test_an_incomplete_search_is_not_a_google_success(self):
         _code, _rows, record, _pending = scan_google(
             [], {"jobs": [lever(1)], "failed_searches": [7]},

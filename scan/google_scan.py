@@ -618,10 +618,12 @@ def main(read_link=read_posting):
                 kept_unread.add(url)
                 continue
             rows.append(dict(
-                company=slug, title=found, url=url,
+                company=slug, title=found or previous.get("title", ""), url=url,
                 bucket="closed" if state == "closed" else "failed",
                 hard=[], soft=["the board no longer serves this posting" if state == "closed" else reason],
-                first_seen=first, posted=posted, pay="", closed=today if state == "closed" else ""))
+                first_seen=first, posted=posted, pay=previous.get("pay", ""),
+                closed=today if state == "closed" else "",
+                **{field: previous[field] for field in ("loc", "home", "alt_url") if previous.get(field)}))
             if state == "closed":
                 rows[-1]["closure_evidence"] = {"posting_removed": True, "verified_navigation": True}
             continue
