@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 import bodies
+import claude_login
 import compensation
 import salary_boards
 import salary_rates
@@ -109,7 +110,8 @@ def stale_boards(today):
     return len([g for g in gaps if g > BOARD_STALE]), max(gaps)
 
 
-SOURCE_LABELS = {"boards": "Direct board scan", "google": "Google scan", "discovery": "Board discovery",
+SOURCE_LABELS = {"login": "Claude login",
+                 "boards": "Direct board scan", "google": "Google scan", "discovery": "Board discovery",
                  "linkedin": "LinkedIn scan", "agent_check": "Agent review", "review": "Posting review",
                  "verification": "Job link verification", "reported": "Reported job check"}
 # A longer queue of unreviewed jobs is shown as a warning.
@@ -124,7 +126,9 @@ def health_kinds():
     if not REPORTED_CHECK:
         off.add("reported")
     ran = [r.get("kind") for r in runlog.load()]
-    kinds = dict.fromkeys(["boards", "google", *(k for k in SOURCE_LABELS if k in ran), *ran])
+    # The Claude login goes first: with no login, every Chrome step below it fails.
+    kinds = dict.fromkeys([*(["login"] if "login" in ran else []), "boards", "google",
+                           *(k for k in SOURCE_LABELS if k in ran), *ran])
     return [(k, SOURCE_LABELS.get(k) or k.replace("_", " ").capitalize())
             for k in kinds if k and k not in off]
 
@@ -175,6 +179,10 @@ def health(today):
         elif kind == "google" and ok_run.get("read_ok") is not None:
             note = (f'{ok_run["read_ok"]} of {ok_run.get("urls_in", 0)} '
                     f'job pages could be read')
+        elif kind == "login":
+            note = ok_run.get("why") or ""
+            if state == "ok" and ok_run.get("days_left", claude_login.WARN_DAYS) < claude_login.WARN_DAYS:
+                state = "warn"
         elif kind == "agent_check" and ok_run.get("pending"):
             note = f'{ok_run["pending"]} job(s) awaiting review'
             if state == "ok" and ok_run["pending"] > BACKLOG_WARN:

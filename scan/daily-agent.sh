@@ -129,6 +129,9 @@ if ! step 2700 scan.py --slice >>"$STATE/board-slice.log" 2>>"$STATE/board-slice
   runlog boards --failure-since "$STARTED" || runlog boards --failed >>"$STATE/board-slice.err.log" 2>&1
 fi
 
+# The Chrome steps start Claude sessions. A login that ended is recorded here, once, with what to do.
+step 60 claude_login.py >>"$PUMP_LOG" 2>&1 || fail
+
 # Page reads use the signed-in Chrome profile.
 if on LINKEDIN_SCAN; then
   step 1800 linkedin_scan.py >>"$STATE/linkedin.log" 2>&1 || fail

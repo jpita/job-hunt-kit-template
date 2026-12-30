@@ -170,6 +170,20 @@ class HealthCoverageTests(HolesCase):
         for kind in kinds:
             self.assertIn(kind + " broke", said)
 
+    def test_the_claude_login_is_first_and_warns_before_it_ends(self):
+        gone = "Claude is not logged in. Run `claude auth login` in a terminal."
+        self.write_runs(dict(kind="linkedin", ok=False, why="LinkedIn incomplete"),
+                        dict(kind="login", ok=False, why=gone))
+        items = report.health("2026-10-09")[0]
+        self.assertEqual((items[0]["label"], items[0]["state"]), ("Claude login", "bad"))
+        self.assertIn(gone, items[0]["note"])
+        self.assertTrue(notify.failures()[0].startswith("Claude login: " + gone))
+        self.write_runs(dict(kind="login", ok=True, why="The Claude login ends on 11 Oct 2026.", days_left=2))
+        item = report.health("2026-10-09")[0][0]
+        self.assertEqual((item["state"], item["note"]), ("warn", "The Claude login ends on 11 Oct 2026."))
+        self.write_runs(dict(kind="login", ok=True, why="The Claude login ends on 06 Nov 2026.", days_left=28))
+        self.assertEqual(report.health("2026-10-09")[0][0]["state"], "ok")
+
     def test_a_large_review_backlog_is_a_warning(self):
         self.write_runs(dict(kind="agent_check", ok=True, pending=400))
         item = next(i for i in report.health("2026-10-09")[0] if i["label"] == "Agent review")

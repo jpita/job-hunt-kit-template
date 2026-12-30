@@ -271,6 +271,17 @@ def cleanup():
     return 'identified a completed work folder in preview mode'
 
 
+def login():
+    import claude_login
+
+    logged_in, text, _days = claude_login.state()
+    if logged_in is False:
+        raise ValueError(text)
+    if logged_in is None:
+        raise Skipped(text)
+    return text or 'Claude is logged in'
+
+
 def tabs():
     import chrome_tabs
 
@@ -296,7 +307,7 @@ CHECKS = {
     'reported': (60, reported), 'review': (120, review),
     'report': (20, report_build), 'notify': (15, notification), 'runlog': (15, run_history),
     'share-email': (15, share_email), 'cleanup': (15, cleanup), 'report-server': (10, report_server),
-    'tabs': (30, tabs),
+    'tabs': (30, tabs), 'login': (40, login),
 }
 
 
