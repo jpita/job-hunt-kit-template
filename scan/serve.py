@@ -15,11 +15,12 @@ By default it binds 127.0.0.1 and refuses a request whose Host header is not
 local, so another site cannot reach it. Set SERVE_HOST = "0.0.0.0" and
 SERVE_EXTRA_HOSTS in me/search.py to reach it from a phone on your Wi-Fi.
 
-A launchd agent keeps it running, so editing this file changes nothing until:
+A launchd agent keeps it running. It starts itself again when one of its code
+files or me/search.py changes. To start it again by hand:
 
   launchctl kickstart -k gui/$(id -u)/com.$(whoami).job-scan-server
 """
-import argparse, datetime, json, pathlib, threading, time, traceback, webbrowser
+import argparse, datetime, json, os, pathlib, sys, threading, time, traceback, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import config
@@ -28,7 +29,7 @@ import report
 import rule_reports
 
 HERE = config.STATE
-CODE = pathlib.Path(__file__).parent
+CODE = pathlib.Path(__file__).resolve().parent
 PAGE = HERE / "report.html"
 ASIDE = HERE / "report-rejected.html"
 SALARY = HERE / "salary-boards.html"
@@ -137,6 +138,62 @@ def version():
     """Refresh clients only when a completed page is available."""
     build_if_stale()
     return page_version()
+
+
+STARTED = time.time_ns()
+CODE_CHECK_SECONDS = 5
+# A file that changed less than this long ago can be one of many that an edit or a checkout still writes.
+CODE_SETTLE_SECONDS = 2
+_code_refused = set()
+
+
+def loaded_code():
+    """The files of this program that this process holds in memory, and the settings file."""
+    files = {pathlib.Path(module.__file__).resolve() for module in list(sys.modules.values())
+             if getattr(module, "__file__", None)}
+    return sorted({f for f in files if f.parent == CODE} | {pathlib.Path(config.FILE).resolve()})
+
+
+def changed_code(since=None):
+    since = STARTED if since is None else since
+    return [f for f in loaded_code() if f.exists() and f.stat().st_mtime_ns > since]
+
+
+def restart_on_new_code(now=None):
+    """Start the server again when its code changed. A process keeps the code that it imported."""
+    changed = changed_code()
+    if not changed:
+        return False
+    now = time.time_ns() if now is None else now
+    stamp = f"{datetime.datetime.now():%H:%M:%S}"
+    if max(f.stat().st_mtime_ns for f in changed) > now - CODE_SETTLE_SECONDS * 10**9:
+        return False
+    for file in changed:
+        try:
+            compile(file.read_text(), str(file), "exec")
+        except (SyntaxError, ValueError, OSError) as error:
+            key = (file, file.stat().st_mtime_ns if file.exists() else 0)
+            if key not in _code_refused:
+                _code_refused.add(key)
+                print(f"{stamp} {file.name} changed and does not compile, no restart: {error}", flush=True)
+            return False
+    args = list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])
+    if "--no-open" not in args:
+        args.append("--no-open")
+    # No mark and no report is half written when the process is replaced.
+    with _mark_lock, _build_lock:
+        print(f"{stamp} code changed ({', '.join(f.name for f in changed)}). Starting again.", flush=True)
+        os.execv(sys.executable, [sys.executable, *args[1:]])
+    return True
+
+
+def watch_code():
+    while True:
+        time.sleep(CODE_CHECK_SECONDS)
+        try:
+            restart_on_new_code()
+        except Exception:
+            traceback.print_exc()
 
 
 def page_version():
@@ -315,7 +372,8 @@ def main():
     a = ap.parse_args()
     where = f"http://127.0.0.1:{a.port}"
     httpd = ThreadingHTTPServer((SERVE_HOST, a.port), Handler)
-    print(f"job scan report on {where}", flush=True)
+    threading.Thread(target=watch_code, daemon=True).start()
+    print(f"{datetime.datetime.now():%F %T} job scan report on {where}, process {os.getpid()}", flush=True)
     print("  marks go to feedback.json, wrong-bucket reports to "
           "rule-reports.json", flush=True)
     if not a.no_open:

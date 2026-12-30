@@ -245,6 +245,54 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(self.post(Origin="https://mac.example"), (200, True))
 
 
+class ServerCodeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+
+    def restart(self, text, age):
+        """Check for new code where one loaded file has `text`, saved `age` seconds ago."""
+        file = self.root / "rules.py"
+        file.write_text(text)
+        saved = file.stat().st_mtime_ns
+        with mock.patch.object(serve, "loaded_code", return_value=[file, self.root / "gone.py"]), \
+             mock.patch.object(serve, "STARTED", saved - 1), \
+             mock.patch.object(serve.sys, "argv", ["/kit/scan/serve.py", "--port", "8777"]), \
+             mock.patch.object(serve.os, "execv") as start, mock.patch("builtins.print") as said:
+            result = serve.restart_on_new_code(now=saved + age * 10**9)
+            with mock.patch.object(serve, "STARTED", saved):
+                self.assertFalse(serve.restart_on_new_code(now=saved + age * 10**9))
+        return result, start, said
+
+    def test_the_server_starts_again_when_its_code_changed(self):
+        result, start, said = self.restart("VALUE = 1\n", age=10)
+        self.assertTrue(result)
+        program, args = start.call_args.args
+        self.assertEqual(program, sys.executable)
+        self.assertEqual(args[-4:], ["/kit/scan/serve.py", "--port", "8777", "--no-open"])
+        self.assertIn("rules.py", said.call_args.args[0])
+
+    def test_a_file_that_is_still_written_or_does_not_compile_starts_nothing(self):
+        result, start, _said = self.restart("VALUE = 1\n", age=1)
+        self.assertFalse(result)
+        start.assert_not_called()
+        serve._code_refused.clear()
+        result, start, said = self.restart("def broken(:\n", age=10)
+        self.assertFalse(result)
+        start.assert_not_called()
+        self.assertIn("does not compile", said.call_args.args[0])
+
+    def test_the_watched_code_is_what_the_process_imported(self):
+        # The test profile takes these modules out of sys.modules. The server process has them there.
+        with mock.patch.dict(sys.modules, serve=serve, report=report, rules=rules, judge=judge, runlog=runlog):
+            files = serve.loaded_code()
+            self.assertEqual(serve.changed_code(), [])
+        names = {file.name for file in files}
+        self.assertLessEqual({"serve.py", "report.py", "rules.py", "judge.py", "runlog.py", "search.py"}, names)
+        self.assertEqual({file.parent for file in files if file.name != "search.py"}, {serve.CODE})
+
+
 class EmptySettingsTests(unittest.TestCase):
     def check(self, **values):
         """What the rules say about a plain remote job and a foreign one under these settings."""
