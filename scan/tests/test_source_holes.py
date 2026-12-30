@@ -351,6 +351,14 @@ class LinkedInResultTests(unittest.TestCase):
         self.assertFalse(record.call_args.kwargs["ok"])
         self.assertIn("linkedin_feed: LinkedIn login required", record.call_args.kwargs["why"])
 
+    def test_the_run_record_is_in_english_on_one_line(self):
+        words = {"unknown": "Não informada", "partial_feed": "Leitura parcial do feed",
+                 "failed": "Falha na leitura", "bad_link": "Leitura parcial, link inválido"}
+        with mock.patch.object(linkedin_scan, "TEXT", words):
+            _code, record = run_linkedin([linkedin_job(1)], feed_status="Falha na leitura (ValueError)\n")
+        self.assertEqual(record.call_args.kwargs["why"],
+                         "LinkedIn incomplete. linkedin_feed: Read failed (ValueError)")
+
     def test_a_large_drop_in_found_jobs_fails_the_run(self):
         runs = [dict(kind="linkedin", ok=True, found=58, when=datetime.date.today().isoformat())]
         code, record = run_linkedin([linkedin_job(n) for n in (1, 2, 3)], runs=runs)

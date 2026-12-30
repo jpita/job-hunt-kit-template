@@ -134,7 +134,10 @@ step 60 claude_login.py >>"$PUMP_LOG" 2>&1 || fail
 
 # Page reads use the signed-in Chrome profile.
 if on LINKEDIN_SCAN; then
-  step 1800 linkedin_scan.py >>"$STATE/linkedin.log" 2>&1 || fail
+  if ! step 1800 linkedin_scan.py >>"$STATE/linkedin.log" 2>&1; then
+    fail
+    runlog linkedin --failure-since "$STARTED" || runlog linkedin --failed >>"$STATE/linkedin.log" 2>&1
+  fi
 fi
 TODAY=$(TZ="$TIMEZONE" /bin/date +%F)
 step 2700 harvest.py >>"$STATE/harvest.log" 2>&1
