@@ -43,14 +43,17 @@ CHROME_PROFILE_EMAIL = getattr(S, "CHROME_PROFILE_EMAIL", "")
 CHROME_DEVICE = getattr(S, "CHROME_DEVICE", "")
 
 TARGET_TITLE = re.compile(S.TARGET_TITLE, re.I)
-ROLE_GATE = re.compile(S.ROLE_GATE, re.I)
-EXCLUDE_TITLES = re.compile(S.EXCLUDE_TITLES, re.I)
-LOWER_LEVEL = re.compile(S.LOWER_LEVEL, re.I)
+# An empty pattern matches every text. An empty list must match none.
+NOTHING = r"(?!)"
+HOME_PLACES = S.HOME_PLACES or NOTHING
+ROLE_GATE = re.compile(S.ROLE_GATE or NOTHING, re.I)
+EXCLUDE_TITLES = re.compile(S.EXCLUDE_TITLES or NOTHING, re.I)
+LOWER_LEVEL = re.compile(S.LOWER_LEVEL or NOTHING, re.I)
 # Places you can work from, plus the words that mean "anywhere".
 ANYWHERE = (r"worldwide|global|globally|anywhere|any country|any location|"
             r"international|multiple countries")
-GEO_OK = re.compile(r"\b(" + S.HOME_PLACES + "|" + ANYWHERE + r")\b", re.I)
-HOME = re.compile(r"\b(" + S.HOME_PLACES + r")\b", re.I)
+GEO_OK = re.compile(r"\b(" + HOME_PLACES + "|" + ANYWHERE + r")\b", re.I)
+HOME = re.compile(r"\b(" + HOME_PLACES + r")\b", re.I)
 HOME_OR_ANYWHERE = re.compile(
-    r"\b(" + S.HOME_PLACES + "|" + ANYWHERE + r")\b", re.I)
+    r"\b(" + HOME_PLACES + "|" + ANYWHERE + r")\b", re.I)
 ISO_OK = {c.upper() for c in S.HOME_COUNTRY_CODES}

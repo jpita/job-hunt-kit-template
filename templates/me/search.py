@@ -3,7 +3,7 @@
 # Filled in during setup, from the interview in SETUP.md, based on the role
 # you want and where you can legally work from. Nothing here is role-specific
 # by default: this file matches nothing until you (or Claude, during setup)
-# fill it in.
+# fill it in. An empty pattern matches no job, except TARGET_TITLE.
 #
 # Regexes are plain strings. The scanner compiles them case-insensitive.
 # Test a change with:  python3 scan/rejudge.py --dry
@@ -33,7 +33,7 @@ HOME_LABEL = ""
 ROLE_GATE = r""
 
 # The right job at the right level. A title that passes ROLE_GATE but not
-# this one goes to "One level down".
+# this one goes to "One level down". Empty accepts every level.
 TARGET_TITLE = r""
 
 # Titles that match the gate words but are the wrong kind of work: adjacent
