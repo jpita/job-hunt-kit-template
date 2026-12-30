@@ -319,6 +319,42 @@ class RemovalProofTests(unittest.TestCase):
         self.assertEqual(self.check(board, gone), ('unknown', '', None))
 
 
+class GreenhouseNoPageTests(unittest.TestCase):
+    """A Greenhouse link that gives Chrome no page is closed only when the company board says so."""
+    JOB = 'https://boards.greenhouse.io/example/jobs/8055870'
+
+    def read(self, closure, url=None, company='example'):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        url = url or self.JOB
+        reader = browser_reader.Reader(root / 'reader')
+        page = dict(id=0, url=url, page_title='', body='', verified_navigation=False,
+                    read_at='2026-12-29T22:31:36-0300', error='Chrome returned no result for this page')
+        reader.cache[url] = dict(page=page, metadata=dict(id=0, readable=False, title='', loc=''), audit=str(root))
+        (root / 'audit').mkdir()
+        with mock.patch.object(verify, 'closure_evidence', return_value=closure) as asked:
+            try:
+                return reader.source(dict(url=url, company=company, title='QA Engineer'), root / 'audit'), asked
+            except browser_reader.UnreadPage as error:
+                return error, asked
+
+    def test_a_job_that_the_board_no_longer_lists_is_closed(self):
+        proof = dict(current_board_read=True, target_absent=True, posting_removed=True, posting_status=404)
+        source, asked = self.read(dict(proof))
+        self.assertEqual((source['access_status'], source['job']['title'], asked.call_count), ('closed', 'QA Engineer', 1))
+        self.assertEqual(source['closure_evidence']['posting_status'], 404)
+        self.assertIn('company board', source['reader'])
+
+    def test_a_job_still_on_the_board_and_a_job_of_another_board_stay_unread(self):
+        error, asked = self.read(None)
+        self.assertIsInstance(error, browser_reader.UnreadPage)
+        self.assertEqual((str(error), asked.call_count), ('Chrome returned no result for this page', 1))
+        error, asked = self.read({'posting_removed': True}, url='https://jobs.lever.co/example/1')
+        self.assertIsInstance(error, browser_reader.UnreadPage)
+        self.assertEqual(asked.call_count, 0)
+
+
 class RipplingJobListTests(unittest.TestCase):
     """A Rippling job link that opens the employer's job list is a removed posting."""
     JOB = 'https://ats.rippling.com/example-careers/jobs/885d1896-3610-428a-b008-9dcadfbbcc48'

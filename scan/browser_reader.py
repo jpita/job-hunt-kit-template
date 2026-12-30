@@ -337,7 +337,18 @@ class Reader:
         storage.write_json(audit / 'browser-evidence.json', saved, indent=2)
         body = page['body']
         if not page.get('verified_navigation'):
-            raise UnreadPage(page.get('error') or 'Chrome navigation failed')
+            import verify
+            # The link of a closed Greenhouse job can open the employer's own site, where Chrome returns no page.
+            board = verify.board_of(row)
+            closure = verify.closure_evidence(row) if board and board[0] == 'greenhouse' else None
+            if not closure:
+                raise UnreadPage(page.get('error') or 'Chrome navigation failed')
+            closure['browser_evidence'] = str((audit / 'browser-evidence.json').resolve())
+            return {'input_type': 'evidence', 'access_status': 'closed',
+                    'reader': 'Current company board: the job is absent and its record is removed',
+                    'read_at': page['read_at'], 'closure_evidence': closure,
+                    'job': {'url': url, 'company': row.get('company', ''),
+                            'title': row.get('title') or page['page_title'], 'loc': row.get('loc', ''), 'body': body}}
         if not value['readable'] and page.get('verified_navigation'):
             import verify
             closure = saved.get('closure_evidence') or verify.closure_evidence(row, page=page)
