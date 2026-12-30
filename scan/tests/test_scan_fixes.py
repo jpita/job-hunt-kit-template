@@ -292,6 +292,40 @@ class ServerCodeTests(unittest.TestCase):
         self.assertLessEqual({"serve.py", "report.py", "rules.py", "judge.py", "runlog.py", "search.py"}, names)
         self.assertEqual({file.parent for file in files if file.name != "search.py"}, {serve.CODE})
 
+    def rebuild(self, during):
+        """Build the page where `during` runs in place of the report build. Return the calls for one more build."""
+        state = self.root
+        for name in ("report.html", "board-seen.json"):
+            (state / name).write_text("{}")
+
+        class Now:
+            def __init__(self, target, daemon):
+                self.start = target
+
+        with mock.patch.object(serve, "WATCH", [state / "board-seen.json", state / "runs.json"]), \
+             mock.patch.object(serve, "HERE", state), mock.patch.object(serve, "PAGE", state / "report.html"), \
+             mock.patch.object(serve, "ASIDE", state / "aside.html"), \
+             mock.patch.object(serve, "SALARY", state / "salary.html"), \
+             mock.patch.object(serve.runlog, "F", state / "runs.json"), \
+             mock.patch.object(serve.runlog, "LOCK", state / ".runs.lock"), \
+             mock.patch.object(serve.threading, "Thread", Now), \
+             mock.patch.object(serve.report, "main", side_effect=during), \
+             mock.patch.object(serve, "schedule_rebuild") as again:
+            serve.build_if_stale(force=True)
+            self.assertFalse(serve._build_lock.locked())
+        return again
+
+    def test_an_input_saved_during_a_build_starts_one_more_build(self):
+        def new_time(file):
+            later = file.stat().st_mtime_ns + 5 * 10**9
+            os.utime(file, ns=(later, later))
+
+        self.rebuild(lambda: new_time(self.root / "board-seen.json")).assert_called_once()
+        self.rebuild(lambda: serve.runlog.record("boards", True)).assert_called_once()
+        # The build records its own run. That record alone starts no build.
+        self.rebuild(lambda: serve.runlog.record("report", True)).assert_not_called()
+        self.rebuild(lambda: None).assert_not_called()
+
 
 class EmptySettingsTests(unittest.TestCase):
     def check(self, **values):

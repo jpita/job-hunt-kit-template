@@ -27,6 +27,7 @@ import config
 import marks
 import report
 import rule_reports
+import runlog
 
 HERE = config.STATE
 CODE = pathlib.Path(__file__).resolve().parent
@@ -196,6 +197,12 @@ def watch_code():
             traceback.print_exc()
 
 
+def inputs_version():
+    """The state of everything the page is built from. A build records its own run, so those records are left out."""
+    files = [f.stat().st_mtime_ns if f.exists() else 0 for f in watched() if f.name != runlog.F.name]
+    return files, [run for run in runlog.load() if run.get("kind") != "report"][-1:]
+
+
 def page_version():
     return "-".join(str(f.stat().st_mtime_ns if f.exists() else 0)
                     for f in (PAGE, ASIDE, SALARY))
@@ -227,8 +234,7 @@ def build_if_stale(which=None, *, force=False):
 
     def rebuild():
         global _last_build
-        inputs = (marks.F, rule_reports.F)
-        saved_versions = [f.stat().st_mtime_ns if f.exists() else 0 for f in inputs]
+        before = inputs_version()
         try:
             report.main()
         except Exception:
@@ -236,7 +242,8 @@ def build_if_stale(which=None, *, force=False):
         finally:
             _last_build = time.monotonic()
             _build_lock.release()
-            if [f.stat().st_mtime_ns if f.exists() else 0 for f in inputs] != saved_versions:
+            # The page that was just built does not have what was saved during the build.
+            if inputs_version() != before:
                 schedule_rebuild()
 
     threading.Thread(target=rebuild, daemon=True).start()
