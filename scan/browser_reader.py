@@ -99,6 +99,14 @@ class DesktopChrome:
             api = read_url(endpoint)
             storage.write_json(self.audit / f'{index}-board.json', api, indent=2)
             page = greenhouse_description(page, api)
+        embedded = embedded_greenhouse(url, value, dest)
+        if embedded and page.get('http_status') == 200:
+            api = read_url(f'https://boards-api.greenhouse.io/v1/boards/{embedded[0]}/jobs/{embedded[1]}')
+            storage.write_json(self.audit / f'{index}-board.json', api, indent=2)
+            try:
+                page = greenhouse_description(page, api, job_id=embedded[1])
+            except UnreadPage:
+                pass
         page.update(id=index, url=row['url'], verified_navigation=True, connected=True,
                     read_at=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
         storage.write_json(self.audit / f'{index}-page.json', page, indent=2)
@@ -108,7 +116,18 @@ class DesktopChrome:
         pass
 
 
-def greenhouse_description(page, api):
+def embedded_greenhouse(url, value, dest):
+    """(board, job id) when a company page shows a Greenhouse job in a frame. The page text has no job text."""
+    frame = value.get('greenhouse_embed')
+    if not isinstance(frame, dict) or (dest.hostname or '').endswith('greenhouse.io'):
+        return None
+    board = str(frame.get('board') or '')
+    link = re.search(r'[?&]gh_jid=(\d+)', url)
+    job = link[1] if link else str(frame.get('token') or '')
+    return (board, job) if re.fullmatch(r'[\w-]+', board) and re.fullmatch(r'\d+', job) else None
+
+
+def greenhouse_description(page, api, job_id=None):
     """A live application form can omit the role description."""
     import rules
     if api.get('error') or api.get('truncated') or not api.get('body'):
@@ -120,8 +139,8 @@ def greenhouse_description(page, api):
     if not isinstance(job, dict):
         raise UnreadPage('Board record is not a posting')
     if (api.get('http_status') != 200 or not job.get('title') or not job.get('content')
-            or str(job.get('id')) != urlsplit(page['resolved_url']).path.rstrip('/').split('/')[-1]
-            or job['title'].casefold() not in page['page_title'].casefold()):
+            or str(job.get('id')) != (job_id or urlsplit(page['resolved_url']).path.rstrip('/').split('/')[-1])
+            or not job_id and job['title'].casefold() not in page['page_title'].casefold()):
         raise UnreadPage('Board record does not match the application form')
     description = rules.strip(html.unescape(job['content'])).strip()
     if len(description) < 600:
