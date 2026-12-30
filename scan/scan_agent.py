@@ -73,6 +73,8 @@ fallback_used = False
 SWITCH = threading.Lock()
 # Saved-text reviews read no page, so the next ones run while the current job is saved.
 AHEAD = max(1, int(os.environ.get('JOBKIT_REVIEW_AHEAD', '4')))
+READ_TRIES = 3
+NO_FULL_POSTING = f'The page did not show the full posting in {READ_TRIES} reads. Open the link to check it.'
 AWAITING = 'Awaiting agent confirmation of the scripts’ classification.'
 NO_QUOTE = 'Exclusion lacked a verified posting quote.'
 # Raise it when guard_exclusion accepts more quotes, so the jobs the older check turned down are judged again.
@@ -463,7 +465,7 @@ def exclusion_from_saved_text(read_source, audit, shared):
 
 
 def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, compatible_versions,
-                   saved_source=None):
+                   saved_source=None, tries=0):
     import hybrid_review
 
     source = {}
@@ -488,10 +490,18 @@ def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, c
             import verify
             # The link of a removed job can open a page with no job text. The company board says if the job is gone.
             closure = verify.closure_evidence(row)
-            if not closure:
+            if closure:
+                source.update(access_status='closed', closure_evidence=closure)
+                value = classify(source, audit, shared)
+            elif tries >= READ_TRIES and source['access_status'] == 'live' and value['access_status'] == 'partial':
+                # Chrome read the page on each try and it never had the full posting. A person looks at it now.
+                value = dict(value, access_status='live', bucket='check', category='Worth a glance',
+                             reason=NO_FULL_POSTING, legal_restriction=False, evidence_ids=[], evidence=[],
+                             location_eligible='unclear' if value['location_eligible'] == 'no' else value['location_eligible'],
+                             software_qa='unclear' if value['software_qa'] == 'no' else value['software_qa'],
+                             arrangement='unclear' if value['arrangement'] == 'onsite' else value['arrangement'])
+            else:
                 raise ValueError('Could not read the full posting; retained for browser review and retry.')
-            source.update(access_status='closed', closure_evidence=closure)
-            value = classify(source, audit, shared)
         if value['bucket'] == 'closed' and not source.get('closure_evidence'):
             raise ValueError('No confirmed closure. Keep for Chrome review.')
         conflict = review_conflict(job, value)
@@ -802,6 +812,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 pending[key]['browser_attempts'] = pending[key].get('browser_attempts', 0) + 1
                 pending[key]['last_browser_attempt'] = runlog.now()
                 scan_agent_state.save(pending)
+                options['tries'] = pending[key]['browser_attempts']
             excluded = None
             save_shots(shots, wait=False)
             review_ahead(number - 1)

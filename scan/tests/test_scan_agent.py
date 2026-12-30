@@ -632,6 +632,38 @@ class DailyConfirmationTests(unittest.TestCase):
             buckets = sorted(item['bucket'] for item in result['results'])
             self.assertEqual('closed' in buckets, bool(closure))
 
+    def test_a_page_with_no_full_posting_goes_to_a_person_after_three_reads(self):
+        import browser_reader
+        import verify
+        jobs = [self.posting(2, title='Senior QA Engineer, group 2', body=self.TEXT + '\nYou join group 2.')]
+        agent.snapshot(self.before)
+        self.board_read(*jobs)
+        def read(row, *_arguments, **_options):
+            return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
+                    'read_at': '2026-12-28T10:00:00+00:00',
+                    'job': dict(url=row['url'], title=row['title'], company='example', loc='', country='',
+                                remote=True, body=self.page(row))}
+        def review(source, *_):
+            return dict(self.output(source), access_status='partial', bucket='check')
+        outcomes = []
+        for _ in range(agent.READ_TRIES):
+            with mock.patch.object(browser_reader, 'ask_ahead'), mock.patch.object(browser_reader, 'ask_shot', return_value=None), \
+                    mock.patch.object(verify, 'closure_evidence', return_value=None), \
+                    mock.patch.object(agent, 'browser_source', side_effect=read), \
+                    mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+                result, _ = self.run_check(review, use_browser=True)
+            outcomes.append((result['reviewed'], result['failed'], result['pending']))
+        self.assertEqual(outcomes, [(0, 1, 1), (0, 1, 1), (1, 0, 0)])
+        self.assertEqual((result['results'][0]['bucket'], result['results'][0]['reason']), ('check', agent.NO_FULL_POSTING))
+        self.assertLessEqual(len(agent.NO_FULL_POSTING.split()), 40)
+        self.assertEqual(state.load(), {})
+        agent.snapshot(self.before)
+        self.board_read(*jobs)
+        with mock.patch.object(agent, 'browser_source', side_effect=read), \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            again, call = self.run_check(review, use_browser=True)
+        self.assertEqual((again['failed'], again['pending'], call.call_count), (0, 0, 0))
+
     def test_a_failed_review_keeps_a_screenshot_of_its_page_and_a_list_entry(self):
         answers = iter([None, {'url': 'asked', 'resolved_url': 'https://jobs.lever.co/example', 'page_title': 'All jobs',
                                'screenshot': 'QUJD', 'media_type': 'image/jpeg', 'taken_at': '2026-12-29T22:30:00-0300'}])
