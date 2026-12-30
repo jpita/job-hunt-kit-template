@@ -25,6 +25,7 @@ done
 $PY - <<'CHECK'
 import collections, glob, os, re, subprocess, sys
 sys.path.insert(0, "cv")
+import checks
 import cvlib as cv
 
 ME = os.environ["JOBKIT_ME"]
@@ -75,7 +76,7 @@ for f in pdfs:
     for x in d[:3]: print(f"        repeated: {x}")
     if re.search("[\u2013\u2014]", text[f]): problems.append(f"{f}: has an en or em dash")
     for tool in cv.BANNED:
-        if re.search(r"\b" + re.escape(tool.lower()) + r"\b", text[f].lower()):
+        if checks.names_tool(tool, text[f]):
             problems.append(f"{f}: banned tool {tool!r} is on the page")
 
 print()
