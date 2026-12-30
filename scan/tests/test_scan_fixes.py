@@ -326,6 +326,24 @@ class ServerCodeTests(unittest.TestCase):
         self.rebuild(lambda: serve.runlog.record("report", True)).assert_not_called()
         self.rebuild(lambda: None).assert_not_called()
 
+    def test_a_closed_browser_connection_is_one_log_line(self):
+        server = serve.Server(("127.0.0.1", 0), serve.Handler)
+        self.addCleanup(server.server_close)
+
+        def logged(error):
+            with mock.patch.object(sys, "stderr", new_callable=__import__("io").StringIO) as log:
+                try:
+                    raise error
+                except Exception:
+                    server.handle_error(None, ("127.0.0.1", 50000))
+                return log.getvalue()
+
+        for error in (BrokenPipeError(32, "Broken pipe"), ConnectionResetError(54, "Connection reset by peer")):
+            text = logged(error)
+            self.assertEqual(len(text.splitlines()), 1)
+            self.assertIn(type(error).__name__, text)
+        self.assertIn("Traceback", logged(ValueError("a defect in the server")))
+
 
 class EmptySettingsTests(unittest.TestCase):
     def check(self, **values):

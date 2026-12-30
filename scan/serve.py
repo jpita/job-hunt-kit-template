@@ -371,6 +371,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        error = sys.exc_info()[1]
+        if isinstance(error, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            # A tab that closed or loaded again before the answer. One line, not a traceback.
+            print(f"{datetime.datetime.now():%F %T} the browser closed the connection: {type(error).__name__}",
+                  file=sys.stderr, flush=True)
+            return
+        super().handle_error(request, client_address)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=config.PORT)
@@ -378,7 +389,7 @@ def main():
                     help="do not open a browser tab")
     a = ap.parse_args()
     where = f"http://127.0.0.1:{a.port}"
-    httpd = ThreadingHTTPServer((SERVE_HOST, a.port), Handler)
+    httpd = Server((SERVE_HOST, a.port), Handler)
     threading.Thread(target=watch_code, daemon=True).start()
     print(f"{datetime.datetime.now():%F %T} job scan report on {where}, process {os.getpid()}", flush=True)
     print("  marks go to feedback.json, wrong-bucket reports to "
