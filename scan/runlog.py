@@ -27,8 +27,10 @@ LOCK = F.with_name(".runs.lock")
 # so the health banner ignores it, but it belongs in the history.
 KINDS = ("discovery", "boards", "google", "linkedin", "report", "rejudge", "verification",
          "reported", "review", "agent_check", "login", "daily")
-# 400 runs is over a year of daily scans of all three kinds.
+# Runs kept of each kind: over a year of daily scans.
 KEEP = 400
+# The server records a report at each rebuild, many times a day. Only the last ones are read.
+KEEP_OF = {"report": 20}
 
 
 def now():
@@ -45,6 +47,17 @@ def load():
         return []
 
 
+def newest(runs):
+    """The runs to keep: the newest of each kind, in their order."""
+    left, kept = {}, []
+    for run in reversed(runs):
+        kind = run.get("kind")
+        left[kind] = left.get(kind, KEEP_OF.get(kind, KEEP)) - 1
+        if left[kind] >= 0:
+            kept.append(run)
+    return kept[::-1]
+
+
 def record(kind, ok, **counts):
     """Append one run without losing simultaneous scanner or report writes."""
     try:
@@ -52,7 +65,7 @@ def record(kind, ok, **counts):
             fcntl.flock(lock, fcntl.LOCK_EX)
             runs = load()
             runs.append(dict(kind=kind, ok=bool(ok), when=now(), **counts))
-            storage.write_json(F, runs[-KEEP:], indent=1)
+            storage.write_json(F, newest(runs), indent=1)
     except OSError as e:
         print(f"  ! could not write {F.name}: {e}", file=sys.stderr)
 
