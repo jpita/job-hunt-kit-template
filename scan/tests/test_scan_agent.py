@@ -603,6 +603,35 @@ class DailyConfirmationTests(unittest.TestCase):
             result, _ = self.run_check(review, use_browser=True, **options)
         return result, asked, taken, jobs[1]['url']
 
+    def test_a_page_with_no_job_text_is_closed_only_when_the_company_board_removed_the_job(self):
+        import browser_reader
+        import verify
+        proof = {'current_board_read': True, 'target_absent': True, 'posting_removed': True, 'posting_status': 404}
+        for closure, failed in ((None, 1), (proof, 0)):
+            jobs = [self.posting(number, title=f'Senior QA Engineer, group {number}',
+                                 body=self.TEXT + f'\nYou join group {number}.') for number in (1, 2)]
+            agent.snapshot(self.before)
+            self.board_read(*jobs)
+            def read(row, *_arguments, **_options):
+                return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
+                        'read_at': '2026-12-28T10:00:00+00:00',
+                        'job': dict(url=row['url'], title=row['title'], company='example', loc='', country='',
+                                    remote=True, body=self.page(row))}
+            def review(source, *_):
+                if source['access_status'] == 'closed':
+                    return self.output(source, 'closed')
+                value = self.output(source)
+                return dict(value, access_status='partial', bucket='check') if source['job']['url'].endswith('2') else value
+            with mock.patch.object(browser_reader, 'ask_ahead'), mock.patch.object(browser_reader, 'ask_shot', return_value=None), \
+                    mock.patch.object(verify, 'closure_evidence', return_value=closure and dict(closure)) as asked, \
+                    mock.patch.object(agent, 'browser_source', side_effect=read), \
+                    mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+                result, _ = self.run_check(review, use_browser=True, recheck=True)
+            self.assertEqual(result['failed'], failed, closure)
+            self.assertEqual([call.args[0]['url'][-1] for call in asked.call_args_list], ['2'])
+            buckets = sorted(item['bucket'] for item in result['results'])
+            self.assertEqual('closed' in buckets, bool(closure))
+
     def test_a_failed_review_keeps_a_screenshot_of_its_page_and_a_list_entry(self):
         answers = iter([None, {'url': 'asked', 'resolved_url': 'https://jobs.lever.co/example', 'page_title': 'All jobs',
                                'screenshot': 'QUJD', 'media_type': 'image/jpeg', 'taken_at': '2026-12-29T22:30:00-0300'}])

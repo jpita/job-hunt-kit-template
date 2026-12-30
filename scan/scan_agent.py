@@ -485,7 +485,13 @@ def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, c
         else:
             value = classify(source, audit, shared)
         if value['access_status'] in ('unread', 'partial'):
-            raise ValueError('Could not read the full posting; retained for browser review and retry.')
+            import verify
+            # The link of a removed job can open a page with no job text. The company board says if the job is gone.
+            closure = verify.closure_evidence(row)
+            if not closure:
+                raise ValueError('Could not read the full posting; retained for browser review and retry.')
+            source.update(access_status='closed', closure_evidence=closure)
+            value = classify(source, audit, shared)
         if value['bucket'] == 'closed' and not source.get('closure_evidence'):
             raise ValueError('No confirmed closure. Keep for Chrome review.')
         conflict = review_conflict(job, value)
