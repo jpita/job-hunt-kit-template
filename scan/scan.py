@@ -326,12 +326,14 @@ def main():
     # A sweep that reached almost no board is a failure, however many rows the
     # report still shows.
     total = len(answered) + len(failed)
-    runlog.record("boards", ok=bool(answered) and len(answered) >= total * 0.5,
+    ok = bool(answered) and len(answered) >= total * 0.5
+    runlog.record("boards", ok=ok,
                   boards_ok=len(answered), boards_failed=len(failed),
                   of_all=full, sliced=bool(args.slice),
                   new=len(fresh), closed=len(closed), reopened=len(reopened),
                   open_now=still_open, seconds=round(time.time() - started))
+    return int(not ok)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

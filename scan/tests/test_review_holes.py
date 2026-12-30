@@ -256,7 +256,7 @@ class VerificationResultTests(unittest.TestCase):
                 mock.patch.object(verify, 'check_rows', side_effect=lambda ordered, _stop: iter(
                     [(row, results[rows.index(row)]) for row in ordered])), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            verify.main()
+            self.code = verify.main()
         return json.loads(verify.RESULTS.read_text())
 
     TIMEOUT = ('unknown', '', None, 'link check timed out after 120 seconds', True)
@@ -272,10 +272,21 @@ class VerificationResultTests(unittest.TestCase):
         self.assertNotIn('https://jobs.example/26', saved)
         record = [entry for entry in json.loads(runlog.F.read_text()) if entry['kind'] == 'verification'][-1]
         self.assertFalse(record['ok'])
+        self.assertEqual(self.code, 1)
         self.assertIn('Chrome stopped reading pages', record['why'])
         saved = self.verify([live] * 20 + [gone] * 3)
         record = [entry for entry in json.loads(runlog.F.read_text()) if entry['kind'] == 'verification'][-1]
         self.assertTrue(record['ok'])
+        self.assertEqual(self.code, 0)
+
+    def test_a_run_where_most_rows_were_not_checked_fails_the_step(self):
+        live = ('live', 'https://jobs.example/0', None, '', False)
+        self.verify([live] + [self.TIMEOUT] * 2)
+        record = json.loads(runlog.F.read_text())[-1]
+        self.assertEqual((self.code, record['ok']), (1, False))
+        self.assertIn('2 of 3 rows could not be checked', record['why'])
+        self.verify([live] * 2 + [self.TIMEOUT])
+        self.assertEqual((self.code, json.loads(runlog.F.read_text())[-1]['ok']), (0, True))
 
     def test_a_run_whose_claude_login_ended_stops_and_leaves_its_rows_for_the_next_run(self):
         live = ('live', 'https://jobs.example/0', None, '', False)

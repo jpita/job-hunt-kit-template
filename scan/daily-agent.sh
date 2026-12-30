@@ -158,7 +158,7 @@ esac
 
 if ! step 3600 verify.py --budget 3000 --bucket clean --bucket check --bucket level >>"$STATE/verify.log" 2>>"$STATE/verify.err.log"; then
   fail
-  runlog verification --failed >>"$STATE/verify.err.log" 2>&1
+  runlog verification --failure-since "$STARTED" || runlog verification --failed >>"$STATE/verify.err.log" 2>&1
 fi
 
 if on REPORTED_CHECK; then

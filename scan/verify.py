@@ -326,6 +326,7 @@ def main():
     print(f"{len(rows)} rows to check", file=sys.stderr)
 
     counts = {"live": 0, "closed": 0, "unknown": 0}
+    failed = False
     relinked = 0
     no_link = 0
     timed_out = 0
@@ -376,7 +377,8 @@ def main():
         no_chrome = gone >= CHROME_GONE_ROWS
         why = {"why": f"Chrome stopped reading pages. {len(rows) - done} rows wait for the next run" if no_chrome
                else f"{counts['unknown']} of {done} rows could not be checked ({timed_out} timed out)"}
-        runlog.record("verification", ok=not (mostly_unread or no_chrome), checked=done, left=len(rows) - done,
+        failed = mostly_unread or no_chrome
+        runlog.record("verification", ok=not failed, checked=done, left=len(rows) - done,
                       relinked=relinked, no_link=no_link, timed_out=timed_out, **counts,
                       **(why if mostly_unread or no_chrome else {}))
     print(json.dumps(counts))
@@ -384,6 +386,7 @@ def main():
           f"{counts['unknown']} still unknown ({timed_out} timed out), "
           f"{done - counts['closed'] - relinked - no_link - counts['unknown']} unchanged, "
           f"{len(rows) - done} left for the next run")
+    return int(failed)
 
 
 if __name__ == "__main__":
@@ -395,4 +398,4 @@ if __name__ == "__main__":
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit("Posting verification is already running.")
-        main()
+        sys.exit(main())
