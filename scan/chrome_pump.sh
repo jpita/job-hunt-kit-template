@@ -74,7 +74,9 @@ $((step + 2)). Close your tab and report the last result."
     --no-session-persistence --permission-mode dontAsk --output-format stream-json --verbose \
     --allowedTools 'mcp__claude-in-chrome__*' 'mcp__scan__next' -- "$prompt" </dev/null 2>&1 |
     "$PY" "$SCAN_DIR/chrome_bridge.py" --relay "$NEXT" "$trace"
+  local status=${PIPESTATUS[0]}
   "$PY" "$SCAN_DIR/chrome_bridge.py" --result "$trace" "$DIR" >>"$LOG"
+  return "$status"
 }
 
 FIRST=1
@@ -86,7 +88,8 @@ while [[ -d $DIR && ! -f $DIR/finished && ! -f $DIR/stopped ]]; do
     echo "$(/bin/date '+%F %T') session start" >>"$LOG"
     began=$(/bin/date +%s)
     session "$@"
-    echo "$(/bin/date '+%F %T') session end, exit $?" >>"$LOG"
+    status=$?
+    echo "$(/bin/date '+%F %T') session end, exit $status" >>"$LOG"
     if (( $(/bin/date +%s) - began < 20 )); then
       QUICK=$((QUICK + 1))
     else

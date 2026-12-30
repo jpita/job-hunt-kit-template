@@ -996,6 +996,15 @@ class ScriptTests(unittest.TestCase):
             chrome_bridge.read('https://jobs.example/p/1')
         self.assertEqual(str(failure.exception), chrome_bridge.QUICK_END + '; see chrome-pump.log')
 
+    def test_the_pump_logs_the_exit_status_of_the_claude_session(self):
+        text = (SCAN / 'chrome_pump.sh').read_text()
+        session = text.partition('session() {')[2].partition('\n}')[0]
+        self.assertIn('local status=${PIPESTATUS[0]}', session)
+        self.assertLess(session.index('PIPESTATUS'), session.index('--result'))
+        self.assertTrue(session.rstrip().endswith('return "$status"'))
+        self.assertIn('session "$@"\n    status=$?\n', text)
+        self.assertIn('session end, exit $status"', text)
+
     def test_the_pump_starts_chrome_and_reads_the_result_of_its_own_session(self):
         text = (SCAN / 'chrome_pump.sh').read_text()
         loop = text.partition('while [[ -d $DIR')[2]
