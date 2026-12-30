@@ -16,6 +16,64 @@ import scan_fixture
 compensation, rule_reports, rules, rules_queue, scan = scan_fixture.load(
     "compensation", "rule_reports", "rules", "rules_queue", "scan")
 
+TODAY = datetime.date.today()
+DAY = lambda ago: str(TODAY - datetime.timedelta(days=ago))
+
+
+def link(slug, number):
+    return f"https://jobs.lever.co/{slug}/{number:08d}-1111-1111-1111-111111111111"
+
+
+def posting(slug, number, title="Senior QA Engineer"):
+    """One job as the Lever API gives it."""
+    return {"text": title, "hostedUrl": link(slug, number), "categories": {"location": "Remote LATAM"},
+            "workplaceType": "remote", "descriptionPlain": "Build automated software tests with Playwright."}
+
+
+def row(slug, last_seen):
+    return dict(title="Senior QA Engineer", company=slug, src="lever", loc="Remote LATAM", home=True,
+                date=DAY(30), posted="", last_seen=last_seen, blocked=[], check=[], pay="")
+
+
+class BoardReadTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+        self.seen = self.root / "board-seen.json"
+
+    def read_boards(self, boards):
+        """Run the board scan. A board answers with its list of jobs, or with an HTTP status number."""
+        def answer(request, timeout=None):
+            slug = request.full_url.split("/postings/")[1].split("?")[0]
+            if isinstance(boards[slug], int):
+                raise urllib.error.HTTPError(request.full_url, boards[slug], "error", None, None)
+            return io.BytesIO(json.dumps(boards[slug]).encode())
+
+        companies = self.root / "companies.txt"
+        companies.write_text("".join(f"lever:{slug}\n" for slug in boards))
+        with mock.patch.multiple(scan, SEEN=self.seen, BOARD_LOG=self.root / "boards-read.json",
+                                 COMPANIES=companies, DELAY=0), \
+             mock.patch.object(scan.urllib.request, "urlopen", side_effect=answer), \
+             mock.patch.object(scan.salary_rates, "refresh"), mock.patch.object(scan.salary_boards, "observe"), \
+             mock.patch.object(scan.salary_boards, "save"), \
+             mock.patch.object(scan.bodies, "load", return_value={}), mock.patch.object(scan.bodies, "save"), \
+             mock.patch.object(scan.runlog, "record"), mock.patch.object(scan.sys, "argv", ["scan.py"]), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            scan.main()
+        return json.loads(self.seen.read_text())
+
+    def test_a_listed_job_whose_title_left_the_role_filter_is_not_called_absent(self):
+        listed, absent = link("example", 1), link("example", 2)
+        self.seen.write_text(json.dumps({listed: row("example", DAY(1)), absent: row("example", DAY(1))}))
+        rows = self.read_boards({"example": [posting("example", 1, title="Account Executive")]})
+        self.assertEqual(rows[listed]["closure_evidence"],
+                         {"current_board_read": True, "still_listed": True,
+                          "title_outside_role_filter": "Account Executive"})
+        self.assertEqual(rows[listed]["title"], "Senior QA Engineer")
+        self.assertEqual(rows[absent]["closure_evidence"], {"current_board_read": True, "target_absent": True})
+
+
 class RuleWordTests(unittest.TestCase):
     def test_itar_is_a_word_and_not_a_part_of_another_word(self):
         clearance = dict(rules.HARD)["security clearance"]

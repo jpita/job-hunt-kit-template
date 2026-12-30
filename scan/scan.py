@@ -143,7 +143,7 @@ def boards_read():
         return {}
 
 
-def close_missing(seen, answered, today):
+def close_missing(seen, answered, today, off_role=None):
     """Mark every posting whose board answered but which it no longer lists.
 
     Presence is proven by the write above, never by matching URLs: Greenhouse
@@ -173,6 +173,12 @@ def close_missing(seen, answered, today):
             continue
         if not v.get("closed"):
             v["closed"] = today
+            if url in (off_role or {}):
+                # The board still lists this link. Its title is no longer one of the roles that the scan keeps.
+                v["closure_evidence"] = {"current_board_read": True, "still_listed": True,
+                                         "title_outside_role_filter": off_role[url]}
+                closed.append(url)
+                continue
             v["closure_evidence"] = {"current_board_read": True, "target_absent": True}
             moved_to = live_roles.get((v.get("company"), (v.get("title") or "").strip().lower()))
             if moved_to:
@@ -217,6 +223,7 @@ def main():
     today = str(datetime.date.today())
     fresh, blocked = [], 0
     answered, failed = set(), []
+    off_role = {}
     entries = [l.strip() for l in COMPANIES.read_text().splitlines()
                if l.strip() and not l.strip().startswith("#")]
     full = len(entries)
@@ -269,6 +276,8 @@ def main():
             # The only things dropped are a posting that is not about your role at
             # all, and a board's own placeholder or template posting.
             if not judging.keep(t):
+                if job["url"] in seen:
+                    off_role[job["url"]] = t
                 continue
             job["country"] = job.get("country") or ""
             before = store.get(job["url"])
@@ -298,7 +307,7 @@ def main():
             job["check"] = soft
             fresh.append(job)
 
-    closed, reopened = close_missing(seen, answered, today)
+    closed, reopened = close_missing(seen, answered, today, off_role)
     save()
 
     if fresh:
