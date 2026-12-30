@@ -33,6 +33,6 @@
     <key>StandardErrorPath</key>
     <string>__STATE__/daily-agent.err.log</string>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Standard</string>
 </dict>
 </plist>

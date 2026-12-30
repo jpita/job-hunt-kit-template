@@ -27,7 +27,6 @@ SEARCH = dict(
     PHYSICAL_SOFTWARE_BODY='\\b(software testing|test automation|automated software tests?|Playwright|Cypress|Selenium)\\b',
     NEW_SCOPE_COUNTRY_CODES=['PT', 'ES'],
     REPORTED_ROLE_NOTES='not (?:a )?qa(?: (?:role|position|postion))?|not quality assurance in software|not tech|food quality assurance',
-    GMAIL_REQUIRE_FRESH=False,
 )
 
 EXTRA = dict(NAME="", TIMEZONE="UTC", PORT=8777, HOME_COUNTRY_CODES=["BR", "PT", "ES"], GOOGLE_QUERIES=[])

@@ -135,6 +135,22 @@ class ProcessingTests(unittest.TestCase):
                 "example", "posting", "https://jobs.ashbyhq.com/example/posting")
         self.assertTrue(ashby_job["remote"])
 
+    def test_discovery_reads_a_failed_search_page_once_more(self):
+        page = {"items": [{"text_matches": [{"fragment": "https://jobs.lever.co/acmecorp"}]}]}
+        with mock.patch.object(discover, "PAGES", 1), \
+             mock.patch.object(discover, "gh_search", side_effect=[None, page]) as search:
+            slugs, complete = discover.harvest("jobs.lever.co", discover.BOARDS["lever"][1])
+        self.assertEqual(search.call_count, 2)
+        self.assertTrue(complete)
+        self.assertEqual(slugs, {"acmecorp"})
+
+    def test_discovery_stops_after_the_second_failure_of_a_page(self):
+        with mock.patch.object(discover, "PAGES", 3), \
+             mock.patch.object(discover, "gh_search", return_value=None) as search:
+            _slugs, complete = discover.harvest("jobs.lever.co", discover.BOARDS["lever"][1])
+        self.assertEqual(search.call_count, 2)
+        self.assertFalse(complete)
+
     def test_discovery_marks_failed_search_as_incomplete(self):
         with mock.patch.object(discover, "PAGES", 1), \
              mock.patch.object(discover, "gh_search", return_value=None):

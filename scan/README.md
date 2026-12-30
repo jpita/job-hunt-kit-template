@@ -18,7 +18,6 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 - Python 3 (standard library only).
 - Google Chrome, signed in, with the Claude in Chrome extension.
 - Claude Code or Codex CLI to review postings, chosen during setup. If that model hits a limit, the scan tries the other CLI, then pauses and says so.
-- Optional application-history checks require Gmail connected to Claude Code.
 - Optional: `gh` CLI, logged in, for board discovery.
 
 ## Set up
@@ -57,15 +56,13 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 
 Run `./setup.sh` from the kit root to choose Claude Code or Codex and enter a model ID. Press Enter at the model prompt to use that CLI’s default. Existing installations can run the same setup. After switching providers, rerun `scan/install-launchd.sh --load` if you use the daily schedule.
 
-The selected agent reviews open postings against `me/preferences.md`, after link verification and any Gmail checks. If `CLASSIFY_SKILL` points to a job-classify skill, the daily run uses that skill instead. It uses saved posting text when available. Missing text is read from the board API or the signed-in Chrome profile. The dashboard shows the resulting category, reason, and a quotation. Unreadable postings and failed reviews stay visible for retry. Run `python3 scan/scan_agent.py review` for a manual review. The first run can review the existing backlog. Later runs reuse completed reviews until the posting, preferences, provider, or model changes.
+The selected agent reviews open postings against `me/preferences.md`, after link verification. If `CLASSIFY_SKILL` points to a job-classify skill, the daily run uses that skill instead. It uses saved posting text when available. Missing text is read from the board API or the signed-in Chrome profile. The dashboard shows the resulting category, reason, and a quotation. Unreadable postings and failed reviews stay visible for retry. Run `python3 scan/scan_agent.py review` for a manual review. The first run can review the existing backlog. Later runs reuse completed reviews until the posting, preferences, provider, or model changes.
 
-## Verify links and check application history
+## Verify links
 
-The daily scan rechecks links in Clean, Worth a glance, and One level down. It checks public posting pages and supported board APIs. A working replacement opens from the job title. Inconclusive checks leave the job available for review. To preview the results without saving them, run `python3 scan/verify.py --bucket clean --dry-run`. Use `--all` to check every open row. Rows with the oldest check go first. With `--budget SECONDS` no new row starts after that time, and the next run starts with the rest.
+The daily scan rechecks links in Clean, Worth a glance, and One level down. It checks public posting pages and supported board APIs. A working replacement opens from the job title. Inconclusive checks leave the job available for review and keep the earlier result. To preview the results without saving them, run `python3 scan/verify.py --bucket clean --dry-run`. Use `--all` to check every open row. Rows with the oldest check go first. With `--budget SECONDS` no new row starts after that time, and the next run starts with the rest.
 
-To include application history, connect your Gmail account to Claude Code and set `GMAIL_CHECK = True` in `me/search.py`. Run `python3 scan/gmail_check.py` for an immediate check. An exact posting match moves to Handled with a link to the confirmation. A previous application at the same company gets a warning. Incomplete searches stay pending. The checker uses read-only Gmail tools and saves message evidence and tool transcripts in your private `me/scan/` folder.
-
-The dashboard sorts each list when you click a column heading. High salary ads shows eligible roles whose advertised annual range exceeds `SALARY_THRESHOLD_USD` in `me/search.py` (default US$90,000). Open **Salary-disclosing company boards** to see which boards published pay and when they were checked.
+The dashboard sorts each list when you click a column heading. Applied, Won't apply and reopen cover every link of a grouped role. A posting whose link is spelled in several ways shows once. High salary ads shows eligible roles whose advertised annual range exceeds `SALARY_THRESHOLD_USD` in `me/search.py` (default US$90,000). Those roles show only there. Open **Salary-disclosing company boards** to see which boards published pay and when they were checked.
 
 ## Optional features
 
@@ -76,7 +73,6 @@ Each one is off until you turn it on in `me/search.py`.
 | `LINKEDIN_SCAN = True` | Reads the LinkedIn searches in `LINKEDIN_SEARCHES` and hiring posts in the signed-in Chrome profile. |
 | `REPORTED_CHECK = True` | Rechecks the jobs you reported as being in the wrong list, once a day. |
 | `SHARE_EMAIL = True` | After a clean run, queues a short email about new jobs to `SHARE_EMAIL_TO`. `install-launchd.sh` adds the sender agent. |
-| `GMAIL_CHECK = True` | Checks your Gmail for applications you already sent. |
 | `GOOGLE_ROLES` | Adds one Google search per extra job site, plus salary searches. |
 
 ## Private sources

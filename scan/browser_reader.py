@@ -44,6 +44,20 @@ class UnreadPage(ValueError):
     """A page-specific failure which must not disable the rest of a batch."""
 
 
+def page_url(row):
+    return posting_url(row.get('alt_url') or row['url'])
+
+
+def ask_ahead(row):
+    """Queue the posting page of a job that a later review reads."""
+    return chrome_bridge.ask(page_url(row))
+
+
+def ask_shot(row):
+    """Queue one screenshot of the posting page of a job whose review failed."""
+    return chrome_bridge.ask_shot(page_url(row))
+
+
 def read_url(url):
     try:
         chrome_bridge.ensure_pages()
@@ -57,7 +71,7 @@ class DesktopChrome:
         self.audit = audit
 
     def read(self, row, index):
-        url = posting_url(row.get('alt_url') or row['url'])
+        url = page_url(row)
         if not url.startswith(('https://', 'http://')):
             raise UnreadPage('Posting URL must be HTTP(S)')
         value = read_url(url)
@@ -85,6 +99,14 @@ class DesktopChrome:
             api = read_url(endpoint)
             storage.write_json(self.audit / f'{index}-board.json', api, indent=2)
             page = greenhouse_description(page, api)
+        embedded = embedded_greenhouse(url, value, dest)
+        if embedded and page.get('http_status') == 200:
+            api = read_url(f'https://boards-api.greenhouse.io/v1/boards/{embedded[0]}/jobs/{embedded[1]}')
+            storage.write_json(self.audit / f'{index}-board.json', api, indent=2)
+            try:
+                page = greenhouse_description(page, api, job_id=embedded[1])
+            except UnreadPage:
+                pass
         page.update(id=index, url=row['url'], verified_navigation=True, connected=True,
                     read_at=time.strftime('%Y-%m-%dT%H:%M:%S%z'))
         storage.write_json(self.audit / f'{index}-page.json', page, indent=2)
@@ -94,7 +116,18 @@ class DesktopChrome:
         pass
 
 
-def greenhouse_description(page, api):
+def embedded_greenhouse(url, value, dest):
+    """(board, job id) when a company page shows a Greenhouse job in a frame. The page text has no job text."""
+    frame = value.get('greenhouse_embed')
+    if not isinstance(frame, dict) or (dest.hostname or '').endswith('greenhouse.io'):
+        return None
+    board = str(frame.get('board') or '')
+    link = re.search(r'[?&]gh_jid=(\d+)', url)
+    job = link[1] if link else str(frame.get('token') or '')
+    return (board, job) if re.fullmatch(r'[\w-]+', board) and re.fullmatch(r'\d+', job) else None
+
+
+def greenhouse_description(page, api, job_id=None):
     """A live application form can omit the role description."""
     import rules
     if api.get('error') or api.get('truncated') or not api.get('body'):
@@ -106,8 +139,8 @@ def greenhouse_description(page, api):
     if not isinstance(job, dict):
         raise UnreadPage('Board record is not a posting')
     if (api.get('http_status') != 200 or not job.get('title') or not job.get('content')
-            or str(job.get('id')) != urlsplit(page['resolved_url']).path.rstrip('/').split('/')[-1]
-            or job['title'].casefold() not in page['page_title'].casefold()):
+            or str(job.get('id')) != (job_id or urlsplit(page['resolved_url']).path.rstrip('/').split('/')[-1])
+            or not job_id and job['title'].casefold() not in page['page_title'].casefold()):
         raise UnreadPage('Board record does not match the application form')
     description = rules.strip(html.unescape(job['content'])).strip()
     if len(description) < 600:
@@ -183,7 +216,7 @@ class Reader:
             try:
                 with tempfile.TemporaryDirectory(prefix='jobkit-reader-') as cwd:
                     result = subprocess.run(command, input=prompt, text=True, capture_output=True,
-                                            timeout=180, cwd=cwd, env=env)
+                                            timeout=40, cwd=cwd, env=env)
                 storage.write_text(folder / f'{provider}.jsonl', result.stdout)
                 storage.write_text(folder / f'{provider}.stderr', result.stderr)
                 events = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
@@ -304,7 +337,18 @@ class Reader:
         storage.write_json(audit / 'browser-evidence.json', saved, indent=2)
         body = page['body']
         if not page.get('verified_navigation'):
-            raise UnreadPage(page.get('error') or 'Chrome navigation failed')
+            import verify
+            # The link of a closed Greenhouse job can open the employer's own site, where Chrome returns no page.
+            board = verify.board_of(row)
+            closure = verify.closure_evidence(row) if board and board[0] == 'greenhouse' else None
+            if not closure:
+                raise UnreadPage(page.get('error') or 'Chrome navigation failed')
+            closure['browser_evidence'] = str((audit / 'browser-evidence.json').resolve())
+            return {'input_type': 'evidence', 'access_status': 'closed',
+                    'reader': 'Current company board: the job is absent and its record is removed',
+                    'read_at': page['read_at'], 'closure_evidence': closure,
+                    'job': {'url': url, 'company': row.get('company', ''),
+                            'title': row.get('title') or page['page_title'], 'loc': row.get('loc', ''), 'body': body}}
         if not value['readable'] and page.get('verified_navigation'):
             import verify
             closure = saved.get('closure_evidence') or verify.closure_evidence(row, page=page)
@@ -334,6 +378,10 @@ class Reader:
             if same_posting and requested.hostname == 'jobs.ashbyhq.com' and not explicit_removal:
                 missing = re.search(r'The page you requested was not found', body, re.I)
                 explicit_removal = bool(missing)
+            if (same_posting and requested.hostname == 'careers.airbnb.com'
+                    and re.fullmatch(r'/positions/\d+/?', requested.path)):
+                missing = re.search(r"We can't seem to find the page you're looking for\.", body)
+                explicit_removal = bool(missing and 'Error code: 404' in body)
             if host(requested.hostname) == host(resolved.hostname) == 'job-boards.greenhouse.io':
                 company = requested.path.strip('/').split('/')[0]
                 missing = re.search(r'The job board you were viewing is no longer active\.', body, re.I)
@@ -346,6 +394,12 @@ class Reader:
             explicit_removal = True
         if same_posting and (requested.hostname or '').endswith('.teamtailor.com') and page.get('http_status') == 410:
             missing = re.search(r'This position is no longer active|La oferta de empleo ya no está', body, re.I)
+            explicit_removal = bool(missing)
+        # A Teamtailor board on the employer's own domain keeps the job path and answers 200.
+        if (not explicit_removal and (requested.hostname or '').endswith('.teamtailor.com')
+                and requested.path.startswith('/jobs/') and requested.path.rstrip('/') == resolved.path.rstrip('/')
+                and page.get('http_status') in (200, 410) and len(body) < 2500):
+            missing = re.search(r'(?m)^\s*This position is no longer active\s*$', body)
             explicit_removal = bool(missing)
         if same_posting and (requested.hostname or '').endswith('.zohorecruit.com') and len(body) < 1000:
             missing = re.search(r'A postagem desta vaga não está mais disponível\.', body, re.I)
@@ -370,6 +424,11 @@ class Reader:
             destination = re.match(r'^/(?:[a-z]{2}(?:-[a-z0-9]{2,4})?/)?([^/]+)/jobs(?:/|$)',
                                    resolved.path, re.I)
             missing = re.search(r'This job post is no longer available', body)
+            # The link of a removed job can also open the employer's job list with no notice.
+            job_id = r'/jobs/[0-9a-f-]{16,40}(?:/|$)'
+            if (not missing and re.search(job_id, requested.path, re.I)
+                    and not re.search(job_id, resolved.path, re.I)):
+                missing = re.search(r'Here are our current job openings\.', body)
             explicit_removal = bool(missing and company and destination
                                     and company[1].casefold() == destination[1].casefold())
         # Some boards retain the entire description after applications close.
@@ -380,7 +439,11 @@ class Reader:
                 and requested.path.startswith(('/job/', '/jobs/'))) or (
                 same_posting and is_linkedin(url) and requested.path.startswith('/jobs/view/')):
             missing = re.search(r'(?im)^\s*(?:Applications closed|No longer accepting applications|'
+                                r'Not currently accepting applications|'
                                 r'Inscrições encerradas|Não aceita mais candidaturas)\s*$', body[:1000])
+            if not missing and is_linkedin(url) and len(body) < 2500 and 'Unable to load the page' in body:
+                missing = re.search(r'(?m)^\s*Job id provided may not be valid or the job posting has been removed\.\s*$',
+                                    body)
             explicit_removal = bool(missing)
         if explicit_removal:
             return {'input_type': 'evidence', 'access_status': 'closed',

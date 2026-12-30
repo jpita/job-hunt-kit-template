@@ -53,6 +53,8 @@ NO_PAGE = 'The Chrome session did not return a page it was sent to.'
 NO_CALLS = 'The Chrome session stopped asking for pages.'
 NO_REPLY = 'The connected Chrome session did not return the page within 120 seconds.'
 GONE = 'The Chrome session was replaced.'
+SHOT = 'SCREENSHOT'
+SHOT_HEADER = 'X-Jobkit-Screenshot'
 # Pause before any page load, and before a load on a site read recently.
 GAP_ANY = (6, 10)
 GAP_SITE = (15, 22)
@@ -253,7 +255,8 @@ def read(url):
     deadline = time.monotonic() + TIMEOUT
     if not path.is_dir():
         raise Unavailable(GONE)
-    if not response.exists() and not stopped.exists():
+    # A request that ask() queued keeps its place in the queue.
+    if not response.exists() and not stopped.exists() and not request.exists():
         storage.write_json(request, {'id': key, 'url': url, 'queued': time.time()})
     while True:
         if response.exists():
@@ -276,6 +279,55 @@ def read(url):
             storage.write_text(stopped, reason)
             raise Unavailable(reason)
         time.sleep(0.3)
+
+
+def _ask(url, key, **extra):
+    directory = os.environ.get(DIRECTORY)
+    if os.environ.get('JOBKIT_PAGE_FIXTURE') or not directory or os.environ.get(MODE) != 'pages':
+        return False
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None:
+            return False
+    except ValueError:
+        return False
+    path = Path(directory)
+    request = path / f'{key}.request'
+    try:
+        if (not path.is_dir() or (path / 'stopped').exists() or request.exists()
+                or (path / f'{key}.response').exists()):
+            return False
+        storage.write_json(request, {'id': key, 'url': url, 'queued': time.time(), **extra})
+    except OSError:
+        return False
+    return True
+
+
+def ask(url):
+    """Queue a page in the open page session and return at once. A later read(url) takes the result."""
+    return _ask(url, hashlib.sha256(url.encode()).hexdigest())
+
+
+def ask_shot(url):
+    """Queue one screenshot of a page in the open page session. Return the key for shot(), or None."""
+    key = hashlib.sha256(('shot ' + url).encode()).hexdigest()
+    return key if _ask(url, key, shot=True) else None
+
+
+def shot(key):
+    """The answer to ask_shot(): a picture or an error. None while Chrome has not answered."""
+    directory = os.environ.get(DIRECTORY)
+    if not directory:
+        return {'error': GONE}
+    path = Path(directory)
+    try:
+        return json.loads((path / f'{key}.response').read_text())
+    except (OSError, ValueError):
+        pass
+    try:
+        return {'error': (path / 'stopped').read_text().strip()[:160]}
+    except OSError:
+        return None if path.is_dir() else {'error': GONE}
 
 
 def status(page):
@@ -323,6 +375,7 @@ class Queue:
         self.blocked = set()
         self.current = None
         self.reply_due = None
+        self.shot_page = {}
 
     def answer(self, key, evidence):
         storage.write_json(self.path / f'{key}.response', evidence)
@@ -362,6 +415,7 @@ class Queue:
                     self.fail(self.current, 'Chrome returned no result for this page')
                 self.current = None
                 self.reply_due = None
+                self.shot_page = {}
             items = self.pending()
             now = time.time()
             ready = []
@@ -394,6 +448,22 @@ class Queue:
             # The relay says which page the session had open. A late result of an earlier page is not this one.
             opened = evidence.pop('requested_url', None)
             if opened and not same_page(opened, request['url']):
+                return False
+            picture = evidence.get('screenshot')
+            if request.get('shot'):
+                if not picture:
+                    # The page text came first. The picture of the same page ends this request.
+                    self.shot_page.update({name: evidence[name] for name in ('resolved_url', 'page_title', 'http_status')
+                                           if evidence.get(name)})
+                    return True
+                self.current = None
+                self.reply_due = None
+                self.answer(key, {'id': key, 'url': request['url'], 'screenshot': picture,
+                                  'media_type': evidence.get('media_type', 'image/jpeg'),
+                                  'taken_at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), **self.shot_page})
+                self.shot_page = {}
+                return True
+            if picture:
                 return False
             failure = evidence.get('discovery_error') or evidence.get('relay_error')
             if failure:
@@ -439,6 +509,7 @@ class Queue:
                                   'links': evidence.get('links', []),
                                   'json_ld': evidence.get('json_ld', []),
                                   'ashby_null': evidence.get('ashby_null', False),
+                                  'greenhouse_embed': evidence.get('greenhouse_embed'),
                                   'http_status': evidence.get('http_status'),
                                   'truncated': evidence.get('truncated', False),
                                   'links_total': evidence.get('links_total'),
@@ -464,10 +535,12 @@ def serve(discovery=False):
             def log_message(self, *_args):
                 pass
 
-            def reply(self, code, body=b'', location=None):
+            def reply(self, code, body=b'', location=None, shot=False):
                 self.send_response(code)
                 if location:
                     self.send_header('Location', location)
+                if shot:
+                    self.send_header(SHOT_HEADER, '1')
                 self.send_header('Content-Type', 'text/html; charset=utf-8')
                 self.send_header('Content-Length', str(len(body)))
                 self.send_header('Cache-Control', 'no-store')
@@ -491,7 +564,7 @@ def serve(discovery=False):
                         return
                     kind, value = queue.take()
                     if kind == 'go':
-                        self.reply(302, location=value['url'])
+                        self.reply(302, location=value['url'], shot=bool(value.get('shot')))
                         return
                     if (path / 'finished').exists() and kind == 'idle':
                         self.reply(200, page('DONE', 'finished'))
@@ -535,7 +608,7 @@ def serve(discovery=False):
 # result at 50 KB. Both scripts write "=" and "&" as JSON escapes. The page script also
 # trims the page until the rendered result is under 44 KB: the body down to 12000 characters,
 # then links and JSON-LD, then the rest of the body. A cut sets truncated and links_total.
-PUMP_JS = r"""await (async()=>{const S=t=>new Promise(r=>setTimeout(r,t)),m=document.querySelector('#jobscan-bridge');if(m){await S(Math.min(+m.dataset.wait||0,30)*1e3);return m.textContent}const t0=Date.now(),wd=location.hostname.endsWith('.myworkdayjobs.com');await S(1500);while(Date.now()-t0<12e3){const x=document.body?.innerText??'';if(x.trim().length>200&&!(wd&&/^\s*Loading\s*$/m.test(x)))break;await S(500)}const pre=document.body?.querySelector(':scope > pre')?.textContent;const scrubUrl=u=>{try{const x=new URL(u,location.href);return x.origin+x.pathname}catch{return String(u||'').split(/[?#]/,1)[0]}};const scrub=s=>String(s||'').replace(/https?:\/\/[^\s"'<>\\]+/g,scrubUrl);const body=scrub(pre??document.body?.innerText??'').slice(0,3e6);let st=null;try{st=performance.getEntriesByType('navigation')[0]?.responseStatus||null}catch{}const seen=new Set,links=[...document.querySelectorAll('a[href]')].map(a=>({href:scrubUrl(a.href),text:(a.innerText||'').replace(/\s+/g,' ').trim().slice(0,120)})).filter(a=>!seen.has(a.href+' '+a.text)&&seen.add(a.href+' '+a.text));const json_ld=[...document.querySelectorAll('script[type="application/ld+json"]')].map(s=>scrub(s.textContent||'')).filter(s=>s).slice(0,20);let ashby_null=false;try{const h=document.documentElement.innerHTML;ashby_null=/window\.__appData/.test(h)&&/"posting"\s*:\s*null/.test(h)}catch{}const B=String.fromCharCode(92),pack=o=>{const t=Array.from(JSON.stringify(o).replace(/[=&]/g,c=>B+'u00'+c.charCodeAt(0).toString(16))),p=[];for(let i=0;i<t.length;i+=900)p.push(t.slice(i,i+900).join(''));return p};let b=body.length,l=Math.min(links.length,400),j=1/0,parts;for(;;){let n=0;const ld=json_ld.filter(s=>(n+=s.length)<=j),o={resolved_url:scrubUrl(location.href)+(/[?&]gh_jid=\d+/.exec(location.search)?.[0].replace('&','?')??''),page_title:document.title.slice(0,300),body:body.slice(0,b),http_status:st,links:links.slice(0,l),json_ld:ld,ashby_null};if(b<body.length||l<links.length||ld.length<json_ld.length){o.truncated=true;o.links_total=links.length}parts=pack(o);const size=new TextEncoder().encode(JSON.stringify(parts,null,2)).length;if(size<=44e3||!(b+l+ld.length))break;const f=Math.min(.8,4e4/size);if(b>12e3)b=Math.max(12e3,Math.floor(b*f));else if(l+ld.length){l=Math.floor(l*f);j=Math.floor(Math.min(j,n)*f)}else b=Math.floor(b*f)}return parts})();
+PUMP_JS = r"""await (async()=>{const S=t=>new Promise(r=>setTimeout(r,t)),m=document.querySelector('#jobscan-bridge');if(m){await S(Math.min(+m.dataset.wait||0,30)*1e3);return m.textContent}const t0=Date.now(),wd=location.hostname.endsWith('.myworkdayjobs.com');await S(1500);while(Date.now()-t0<12e3){const x=document.body?.innerText??'';if(x.trim().length>200&&!(wd&&/^\s*Loading\s*$/m.test(x)))break;await S(500)}const pre=document.body?.querySelector(':scope > pre')?.textContent;const scrubUrl=u=>{try{const x=new URL(u,location.href);return x.origin+x.pathname}catch{return String(u||'').split(/[?#]/,1)[0]}};const scrub=s=>String(s||'').replace(/https?:\/\/[^\s"'<>\\]+/g,scrubUrl);const body=scrub(pre??document.body?.innerText??'').slice(0,3e6);let st=null;try{st=performance.getEntriesByType('navigation')[0]?.responseStatus||null}catch{}const seen=new Set,links=[...document.querySelectorAll('a[href]')].map(a=>({href:scrubUrl(a.href),text:(a.innerText||'').replace(/\s+/g,' ').trim().slice(0,120)})).filter(a=>!seen.has(a.href+' '+a.text)&&seen.add(a.href+' '+a.text));const json_ld=[...document.querySelectorAll('script[type="application/ld+json"]')].map(s=>scrub(s.textContent||'')).filter(s=>s).slice(0,20);let ashby_null=false;try{const h=document.documentElement.innerHTML;ashby_null=/window\.__appData/.test(h)&&/"posting"\s*:\s*null/.test(h)}catch{}let greenhouse_embed=null;try{const f=document.querySelector('iframe[src*="greenhouse.io/embed/job_app"]')||document.querySelector('script[src*="greenhouse.io/embed/job_board/js"]');if(f){const u=new URL(f.src);greenhouse_embed={board:u.searchParams.get('for')||'',token:u.searchParams.get('token')||''}}}catch{}const B=String.fromCharCode(92),pack=o=>{const t=Array.from(JSON.stringify(o).replace(/[=&]/g,c=>B+'u00'+c.charCodeAt(0).toString(16))),p=[];for(let i=0;i<t.length;i+=900)p.push(t.slice(i,i+900).join(''));return p};let b=body.length,l=Math.min(links.length,400),j=1/0,parts;for(;;){let n=0;const ld=json_ld.filter(s=>(n+=s.length)<=j),o={resolved_url:scrubUrl(location.href)+(/[?&]gh_jid=\d+/.exec(location.search)?.[0].replace('&','?')??''),page_title:document.title.slice(0,300),body:body.slice(0,b),http_status:st,links:links.slice(0,l),json_ld:ld,ashby_null,greenhouse_embed};if(b<body.length||l<links.length||ld.length<json_ld.length){o.truncated=true;o.links_total=links.length}parts=pack(o);const size=new TextEncoder().encode(JSON.stringify(parts,null,2)).length;if(size<=44e3||!(b+l+ld.length))break;const f=Math.min(.8,4e4/size);if(b>12e3)b=Math.max(12e3,Math.floor(b*f));else if(l+ld.length){l=Math.floor(l*f);j=Math.floor(Math.min(j,n)*f)}else b=Math.floor(b*f)}return parts})();
 """
 
 
@@ -584,8 +657,22 @@ if (['www.linkedin.com', 'linkedin.com'].includes(location.hostname) && (jobs ||
   const items = new Map();
   if (jobs) {
     const links = 'a[href*="/jobs/view/"]';
-    for (let attempt = 0; attempt < 8 && !document.querySelector(links); attempt++) await S(500);
-    for (const link of document.querySelectorAll(links)) {
+    const cards = '[componentkey^="job-card-component-ref-"]';
+    for (let attempt = 0; attempt < 8 && !document.querySelector(cards + ', ' + links); attempt++) await S(500);
+    // The search results page has no link on a job card, and LinkedIn can drop the remote filter of the search.
+    for (const card of document.querySelectorAll(cards)) {
+      const id = card.getAttribute('componentkey').match(/(\d+)$/)?.[1];
+      const lines = (card.innerText || '').split('\n').map(clean).filter(Boolean);
+      const at = lines.findIndex((line, n) => n > 1 && /\(remot[eoa]\)$/i.test(line));
+      const [title, company, place] = at < 0 ? [] : lines.slice(at - 2);
+      if (!id || !title || items.has(id)) continue;
+      items.set(id, {url: 'https://www.linkedin.com/jobs/view/' + id + '/', title: title.slice(0, 140),
+        company: (company || '').slice(0, 90), evidence: place.slice(0, 100),
+        posted: card.querySelector('time')?.dateTime?.slice(0, 10) || ''});
+    }
+    if (!items.size && /No results found|Nenhum resultado/i.test((document.querySelector('main') || document.body).innerText.slice(0, 400)))
+      return snapshot({discovery_error: 'LinkedIn search returned no results'});
+    for (const link of document.querySelector(cards) ? [] : document.querySelectorAll(links)) {
       const path = (link.getAttribute('href') || '').split(/[?#]/, 1)[0];
       const id = path.match(/(?:\/|-)(\d+)\/?$/)?.[1];
       const card = link.closest('[data-job-id], li') || link.parentElement;
@@ -604,7 +691,7 @@ if (['www.linkedin.com', 'linkedin.com'].includes(location.hostname) && (jobs ||
     const add = (type, id, text) => {
       if (text.length < 40 || items.has(id)) return;
       items.set(id, {url: 'https://www.linkedin.com/feed/update/urn:li:' + type + ':' + id + '/',
-        title: text.slice(0, 100), evidence: text.slice(0, 300), posted: ''});
+        title: text.slice(0, 100), evidence: text.slice(0, 300), text: text.slice(0, 2500), posted: ''});
     };
     const postText = element => clean(element?.innerText).replace(/https?:\/\/\S+/g, '');
     for (let i = 0; i < 8 && !document.querySelector(postLinks + ', ' + cards); i++) await S(500);
@@ -861,6 +948,14 @@ def relay_chrome_output(next_url, trace_path):
                 for part in block.get('content') or []:
                     if not isinstance(part, dict):
                         continue
+                    picture = part.get('source') if part.get('type') == 'image' else None
+                    if picture:
+                        if picture.get('type') == 'base64' and picture.get('data'):
+                            state = post({'screenshot': picture['data'],
+                                          'media_type': picture.get('media_type', 'image/jpeg')})
+                            trace.write(json.dumps({'type': 'screenshot_relay', 'status': state}) + '\n')
+                            forwarded = forwarded or state == 'saved'
+                        continue
                     # One browser_batch call labels each result. Read its script result like a single call.
                     body, batched = re.subn(r'^\[javascript_tool(?::\w+)?\]\s*', '', part.get('text', ''))
                     scripted = batched or call in javascript_calls
@@ -972,7 +1067,8 @@ def next_page(next_url):
             response = conn.getresponse()
             body = response.read().decode()
             if response.status == 302:
-                return urljoin(endpoint.geturl(), response.getheader('Location'))
+                url = urljoin(endpoint.geturl(), response.getheader('Location'))
+                return f'{url}\n{SHOT}' if response.getheader(SHOT_HEADER) else url
             if response.status != 200:
                 raise RuntimeError(f'Queue returned HTTP {response.status}')
             for state in ('DONE', 'IDLE'):

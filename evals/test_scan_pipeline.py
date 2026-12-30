@@ -23,6 +23,12 @@ class ScanPipelineEvals(unittest.TestCase):
         self.assertIn('pkill -f "$SCAN_DIR/chrome_pump.sh"', text)
         self.assertIn('pkill -f "$SCAN_DIR/chrome_bridge.py"', text)
 
+    def test_the_daily_scan_does_not_run_at_background_priority(self):
+        # Measured 28-12-2026: the save of one review takes 3.9 s at standard priority and
+        # 16.3 s at background priority, and the review step has a fixed time budget.
+        text = (ROOT / "scan/launchd/job-scan.plist.template").read_text()
+        self.assertIn("<key>ProcessType</key>\n    <string>Standard</string>", text)
+
     def test_pump_stops_when_the_session_folder_is_gone(self):
         text = (ROOT / "scan/chrome_pump.sh").read_text()
         self.assertIn('while [[ -d $DIR && ! -f $DIR/finished && ! -f $DIR/stopped ]]', text)

@@ -20,6 +20,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import contextlib
 import io
+import itertools
 import json
 from pathlib import Path
 import tempfile
@@ -29,10 +30,8 @@ from unittest import mock
 import scan_agent as agent
 import scan_agent_state as state
 import bodies
-import gmail_check
 import judge
 import marks
-import notify
 import report
 import review_decisions
 import rule_reports
@@ -57,7 +56,6 @@ class DailyConfirmationTests(unittest.TestCase):
             (rule_reports, 'F', self.root / 'reports.json'),
             (state, 'F', self.root / 'pending.json'), (runlog, 'F', self.root / 'runs.json'),
             (runlog, 'LOCK', self.root / '.runs.lock'),
-            (gmail_check, 'STATE', self.root / 'gmail.json'),
             (getattr(report, 'linkedin_scan', None), 'CACHE', self.root / 'linkedin.json'),
         ):
             if obj is None or not hasattr(obj, name):
@@ -82,9 +80,6 @@ class DailyConfirmationTests(unittest.TestCase):
         board[url] = dict(company='example', title=title, loc=loc, blocked=hard or [],
                           check=[], date='2026-10-08', closed=closed)
         self.board.write_text(json.dumps(board))
-        checks = gmail_check.load()
-        checks[url] = dict(match='none', checked_at=runlog.now())
-        gmail_check.STATE.write_text(json.dumps({'checks': checks}))
         if cache:
             values = bodies.load()
             bodies.put(values, url, job)
@@ -107,10 +102,10 @@ class DailyConfirmationTests(unittest.TestCase):
                 'evidence': self.shared.resolve_evidence(decision, source), 'model': agent.MODEL,
                 'effort': 'high', 'seconds': 1.0, 'usage': {'input_tokens': 100, 'output_tokens': 20}}
 
-    def run_check(self, classifier=None):
+    def run_check(self, classifier=None, **options):
         with mock.patch.object(agent, 'classify', side_effect=classifier or (lambda source, *_: self.output(source))) as call, \
                 contextlib.redirect_stdout(io.StringIO()):
-            result = agent.run(self.before)
+            result = agent.run(self.before, **options)
         return result, call
 
     def test_remote_label_and_unsupported_quotes_stay_visible(self):
@@ -166,12 +161,13 @@ class DailyConfirmationTests(unittest.TestCase):
 
     def test_unchanged_backlog_does_not_call_model(self):
         self.add()
+        self.run_check()
         agent.snapshot(self.before)
+        saved = marks.F.read_bytes(), review_decisions.F.read_bytes()
         result, call = self.run_check()
         call.assert_not_called()
         self.assertEqual(result['pending'], 0)
-        self.assertFalse(marks.F.exists())
-        self.assertFalse(review_decisions.F.exists())
+        self.assertEqual((marks.F.read_bytes(), review_decisions.F.read_bytes()), saved)
 
     def test_new_misclassified_job_is_promoted_and_same_content_reuses_review(self):
         job = self.add(title='Analista de Testes/Qualidade – Sênior', hard=['location: United States'])
@@ -189,14 +185,18 @@ class DailyConfirmationTests(unittest.TestCase):
 
     PAGE = 'Back to jobs Senior QA Engineer Apply Build automated software tests. Remote LATAM hiring. Submit application'
 
-    def run_with_page(self, text, classifier=None):
-        """A review that reads the posting page, as the Chrome reader does, and not the scan text."""
+    def run_with_page(self, text, classifier=None, **options):
+        """A review that reads the posting page, as the Chrome reader does, and not the scan text.
+
+        text: the page text, or a function that gives the page text of a row.
+        """
         def read(row, *_arguments, **_options):
             return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
-                    'job': dict(url=row['url'], title=row['title'], company='example', loc=row.get('loc', ''),
-                                country='', remote=True, body=text)}
+                    'job': dict(url=row['url'], title=f"Job Application for {row['title']} at example",
+                                company='example', loc='', country='', remote=True,
+                                body=text(row) if callable(text) else text)}
         with mock.patch.object(agent, 'prepare_source', side_effect=read) as reader:
-            result, call = self.run_check(classifier)
+            result, call = self.run_check(classifier, **options)
         return result, call, reader
 
     def next_day(self, **scan):
@@ -258,6 +258,646 @@ class DailyConfirmationTests(unittest.TestCase):
         result, call, reader = self.run_with_page(self.PAGE + ' New: weekly on-call.')
         self.assertEqual((call.call_count, reader.call_count), (0, 0))
 
+    # The board gives the description alone. The posting page wraps it in its own buttons.
+    TEXT = ('Build automated software tests for the payments platform with Playwright and Python. '
+            'Own the release checks for the mobile apps and the public API. Work with the product '
+            'engineers to find defects before a release, and report the test results every week.')
+    GERMANY = TEXT + ' Candidates must reside in Germany. This role hires in Germany only.'
+
+    def posting(self, number=1, **changes):
+        """One job as the board API gives it."""
+        return {**dict(url=self.url[:-1] + str(number), title='Senior QA Engineer', loc='Remote LATAM', country='',
+                       remote=True, body=self.TEXT, pay='', posted='2026-10-01'), **changes}
+
+    def board_read(self, *jobs):
+        """The board scan, which saves the board's own text of every job it lists."""
+        import scan
+        companies = self.root / 'companies.txt'
+        companies.write_text('lever:example\n')
+        with mock.patch.multiple(scan, SEEN=self.board, BOARD_LOG=self.root / 'boards-read.json',
+                                 COMPANIES=companies), \
+                mock.patch.dict(scan.SOURCES, {'lever': lambda _slug: [dict(job) for job in jobs]}), \
+                mock.patch.object(scan.salary_rates, 'refresh'), mock.patch.object(scan.salary_boards, 'observe'), \
+                mock.patch.object(scan.salary_boards, 'save'), mock.patch.object(sys, 'argv', ['scan.py']), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            scan.main()
+
+    def page(self, row):
+        """The posting page of a row, as Chrome reads it."""
+        saved = bodies.load()[row['url']]
+        return f"Back to jobs {saved['title']} {saved['loc']} Apply {saved['body']} Submit application"
+
+    def by_place(self, source, *_):
+        return self.output(source, 'country' if 'Germany only' in source['job']['body'] else 'clean')
+
+    def daily_run(self, *jobs, **options):
+        """One daily run: the snapshot, the board scan, then the review that reads pages."""
+        agent.snapshot(self.before)
+        self.board_read(*jobs)
+        return self.run_with_page(self.page, self.by_place, **options)
+
+    def as_saved_before_the_scan_text_was_kept(self, url, evidence=None):
+        """The state an older review left: it knew the page text only, and saved it over the scan text."""
+        store = review_decisions.load()
+        item = store[url]
+        del item['scan_fingerprints']
+        if evidence:
+            item['evidence'] = evidence
+        review_decisions.F.write_text(json.dumps(store))
+        cache = bodies.load()
+        row = dict(url=url)
+        cache[url] = dict(cache[url], title=f"Job Application for {cache[url]['title']} at example", loc='',
+                          body=self.page(row))
+        bodies.save(cache)
+        board = json.loads(self.board.read_text())
+        board[url].update(title=cache[url]['title'], loc='')
+        self.board.write_text(json.dumps(board))
+        self.assertEqual(review_decisions.fingerprint(bodies.as_job(url, cache[url])), item['fingerprint'])
+
+    def row(self, url=None):
+        return next(r for r in report.load() if r['url'] == (url or self.url))
+
+    def test_a_page_review_leaves_the_scan_text_and_the_title_as_the_scan_saved_them(self):
+        job = self.posting()
+        result, call, reader = self.daily_run(job)
+        self.assertEqual((call.call_count, reader.call_count, result['reviewed']), (1, 1, 1))
+        saved = bodies.load()[self.url]
+        self.assertEqual((saved['title'], saved['loc'], saved['body']), (job['title'], job['loc'], job['body']))
+        board = json.loads(self.board.read_text())[self.url]
+        self.assertEqual((board['title'], board['loc']), (job['title'], job['loc']))
+        self.assertEqual(self.row()['title'], job['title'])
+        review = review_decisions.load()[self.url]
+        self.assertNotEqual(review['fingerprint'], review_decisions.fingerprint(job))
+        self.assertEqual(review['scan_fingerprints'], [review_decisions.fingerprint(job)])
+
+    def test_the_weekly_board_read_starts_no_second_review_of_a_reviewed_job(self):
+        job = self.posting()
+        self.daily_run(job)
+        for _week in range(3):
+            result, call, reader = self.daily_run(job)
+            self.assertEqual((call.call_count, reader.call_count, result['pending']), (0, 0, 0))
+            self.assertEqual(self.row()['bucket'], 'clean')
+            self.assertNotIn('refresh', ' '.join(self.row()['soft']))
+        self.assertEqual(state.load(), {})
+
+    def test_an_older_review_of_the_page_stands_when_the_board_saves_its_own_text(self):
+        job = self.posting()
+        self.daily_run(job)
+        self.as_saved_before_the_scan_text_was_kept(self.url)
+        result, call, reader = self.daily_run(job)
+        self.assertEqual((call.call_count, reader.call_count, result['pending']), (0, 0, 0))
+        self.assertEqual(review_decisions.load()[self.url]['scan_fingerprints'], [review_decisions.fingerprint(job)])
+        self.assertEqual(self.row()['bucket'], 'clean')
+        self.assertNotIn('refresh', ' '.join(self.row()['soft']))
+        # The board read also puts the board's title and location back in the row and in the saved text.
+        row, saved = json.loads(self.board.read_text())[self.url], bodies.load()[self.url]
+        self.assertEqual((row['title'], row['loc'], saved['title'], saved['loc']),
+                         (job['title'], job['loc'], job['title'], job['loc']))
+
+    def test_an_older_positive_review_takes_its_first_scan_text_when_its_quotes_are_in_it(self):
+        job = self.posting()
+        self.daily_run(job)
+        store = review_decisions.load()
+        # As an older review left it: the page text only, and no record of a scan text.
+        del store[self.url]['scan_fingerprints']
+        store[self.url].update(fingerprint='the page text of an older review',
+                               evidence=['Build automated software tests for the payments platform', 'Senior QA Engineer'])
+        review_decisions.F.write_text(json.dumps(store))
+        self.assertIn('refresh', ' '.join(self.row()['soft']))
+        result, call, reader = self.daily_run(job)
+        self.assertEqual((call.call_count, reader.call_count, result['pending']), (0, 0, 0))
+        self.assertEqual(review_decisions.load()[self.url]['scan_fingerprints'], [review_decisions.fingerprint(job)])
+        self.assertEqual(self.row()['bucket'], 'clean')
+        self.assertNotIn('refresh', ' '.join(self.row()['soft']))
+        # From now on the review has a scan text, so a new line in the posting means a new review.
+        result, call, reader = self.daily_run(dict(job, body=job['body'] + ' New: on-call duty each month.'))
+        self.assertEqual((call.call_count, result['reviewed']), (1, 1))
+
+    def test_an_older_review_is_done_again_when_the_board_text_holds_a_line_the_review_did_not_read(self):
+        job = self.posting()
+        self.daily_run(job)
+        self.as_saved_before_the_scan_text_was_kept(self.url)
+        edited = dict(job, body=job['body'] + ' New: three days each week in the Berlin office.')
+        result, call, reader = self.daily_run(edited)
+        self.assertEqual((call.call_count, reader.call_count, result['reviewed']), (1, 1, 1))
+
+    def test_an_exclusion_in_the_queue_is_settled_with_no_review_while_its_quotes_are_in_the_posting(self):
+        job = self.posting(loc='Remote Germany', body=self.GERMANY)
+        self.daily_run(job)
+        self.assertEqual(self.row()['bucket'], 'luna_filtered')
+        store = review_decisions.load()
+        store[self.url].update(scan_fingerprints=[], fingerprint='the page text of an older review',
+                               evidence=['Candidates must reside in Germany.', 'Senior QA Engineer'])
+        review_decisions.F.write_text(json.dumps(store))
+        state.save({self.url: dict(url=self.url, status='pending', reason=agent.AWAITING,
+                                   queued='2026-12-27T06:00:00+00:00')})
+        self.assertTrue(self.row()['agent_pending'])
+        result, call, reader = self.daily_run(job)
+        self.assertEqual((call.call_count, reader.call_count, result['pending']), (0, 0, 0))
+        self.assertEqual(self.row()['bucket'], 'luna_filtered')
+        self.assertFalse(self.row().get('agent_pending'))
+        self.assertEqual(review_decisions.load()[self.url]['scan_fingerprints'], [review_decisions.fingerprint(job)])
+
+    def test_an_exclusion_is_reviewed_again_when_a_quoted_line_leaves_the_posting(self):
+        job = self.posting(loc='Remote Germany', body=self.GERMANY)
+        self.daily_run(job)
+        store = review_decisions.load()
+        store[self.url]['evidence'] = ['Candidates must reside in Germany.', 'Senior QA Engineer']
+        review_decisions.F.write_text(json.dumps(store))
+        opened = dict(job, loc='Remote LATAM', body=self.TEXT + ' Open to candidates in Latin America.')
+        result, call, reader = self.daily_run(opened)
+        self.assertEqual((call.call_count, result['recovered']), (1, 1))
+        self.assertEqual(self.row()['bucket'], 'clean')
+
+    def test_an_exclusion_with_a_changed_line_keeps_its_result_while_the_quotes_stay(self):
+        job = self.posting(loc='Remote Germany', body=self.GERMANY)
+        self.daily_run(job)
+        store = review_decisions.load()
+        store[self.url]['evidence'] = ['Candidates must reside in Germany.', 'Senior QA Engineer']
+        review_decisions.F.write_text(json.dumps(store))
+        result, call, reader = self.daily_run(dict(job, body=self.GERMANY + ' We added a new benefit: a gym pass.'))
+        self.assertEqual((call.call_count, reader.call_count, result['pending']), (0, 0, 0))
+        self.assertEqual(self.row()['bucket'], 'luna_filtered')
+
+    def test_a_positive_review_that_no_run_saw_change_is_queued_and_not_left_flagged(self):
+        job = self.posting()
+        self.daily_run(job)
+        self.board_read(dict(job, body=job['body'] + ' New: three days each week in the Berlin office.'))
+        self.assertIn('refresh', ' '.join(self.row()['soft']))
+        agent.snapshot(self.before)
+        result, call, reader = self.run_with_page(self.page, self.by_place)
+        self.assertEqual((call.call_count, result['reviewed'], result['pending']), (1, 1, 0))
+        self.assertNotIn('refresh', ' '.join(self.row()['soft']))
+
+    def test_a_repost_with_the_same_text_takes_the_review_of_the_first_link(self):
+        first = self.posting(loc='Remote Germany', body=self.GERMANY)
+        self.daily_run(first)
+        repost = self.posting(2, loc='Remote Germany', body=self.GERMANY)
+        result, call, reader = self.daily_run(first, repost)
+        self.assertEqual((call.call_count, reader.call_count, result['pending']), (0, 0, 0))
+        self.assertEqual(self.row(repost['url'])['bucket'], 'luna_filtered')
+        self.assertEqual(marks.load()[repost['url']]['state'], 'luna_filtered')
+        self.assertEqual(review_decisions.load()[repost['url']]['same_text_as'], first['url'])
+
+    def test_a_new_link_with_another_location_gets_its_own_review(self):
+        first = self.posting(loc='Remote Germany', body=self.GERMANY)
+        self.daily_run(first)
+        other = self.posting(2, loc='Remote LATAM', body=self.GERMANY)
+        result, call, reader = self.daily_run(first, other)
+        self.assertEqual((call.call_count, result['reviewed']), (1, 1))
+
+    def test_a_new_job_is_reviewed_before_a_second_look_at_a_reviewed_job(self):
+        old = self.posting()
+        self.daily_run(old)
+        edited = dict(old, body=old['body'] + ' New: three days each week in the Berlin office.')
+        new = self.posting(2, title='Staff QA Engineer')
+        reviewed = []
+        def classify(source, *_):
+            reviewed.append(source['job']['url'])
+            return self.output(source)
+        agent.snapshot(self.before)
+        self.board_read(edited, new)
+        result, _, _ = self.run_with_page(self.page, classify, limit=1)
+        self.assertEqual((reviewed, result['pending']), ([new['url']], 1))
+
+    def test_an_exclusion_the_older_quote_check_turned_down_is_judged_again_once(self):
+        job = self.posting(loc='Remote Germany', body=self.GERMANY)
+        self.daily_run(job)
+        store = review_decisions.load()
+        store[self.url].update(bucket='check', reason=agent.NO_QUOTE + ' Check eligibility and role scope.')
+        del store[self.url]['quote_rule']
+        review_decisions.F.write_text(json.dumps(store))
+        marks.set_fields(self.url, state='')
+        result, call, reader = self.daily_run(job)
+        self.assertEqual((call.call_count, result['archived']), (1, 1))
+        self.assertEqual(review_decisions.load()[self.url]['quote_rule'], agent.QUOTE_RULE)
+        store = review_decisions.load()
+        store[self.url].update(bucket='check', reason=agent.NO_QUOTE + ' Check eligibility and role scope.')
+        review_decisions.F.write_text(json.dumps(store))
+        result, call, reader = self.daily_run(job)
+        self.assertEqual((call.call_count, result['pending']), (0, 0))
+
+    def test_the_quote_check_reads_the_words_and_not_the_spacing_case_or_punctuation(self):
+        def guard(bucket, reason, body, **fields):
+            decision = dict(bucket=bucket, location_eligible='no', arrangement='onsite', software_qa='no',
+                            legal_restriction=True, evidence=['another line of the posting'], reason=reason, **fields)
+            return agent.guard_exclusion({'title': 'Test Engineer', 'body': body}, decision)['bucket']
+        clearance = 'Security Clearance:  Active Top Secret Clearance is required,\nwith a polygraph.'
+        for bucket, reason, body, expected in [
+                ('blocked', 'It says "Active Top Secret clearance is required, with a polygraph".', clearance, 'blocked'),
+                ('blocked', 'Requires “Active TS/SCI with Polygraph,” to start.', 'Active TS/SCI with polygraph', 'blocked'),
+                ('blocked', 'It says "U.S. citizenship is required for this role."',
+                 'Note: U.S. citizenship is required for this role.', 'blocked'),
+                ('blocked', 'It says "Active Top Secret clearance is required".', 'No clearance is needed.', 'check'),
+                ('blocked', 'It says "Must know Selenium and Python".', 'Must know Selenium and Python', 'check'),
+                ('notqa', 'Hardware work: "integration of warheads ... with missile airframes".',
+                 'Leads the integration of warheads and seekers with missile airframes.', 'notqa'),
+                ('notqa', 'Hardware work: "integration of warheads ... with rocket motors".',
+                 'Leads the integration of warheads and seekers with missile airframes.', 'check'),
+                ('notqa', 'The role is "Test Engineer".', 'Test Engineer', 'check'),
+                ('onsite', 'The posting says "Hybrid".', 'Location Type: Hybrid', 'onsite'),
+                ('onsite', r'The posting states "Location Type\n\nOn-site".', 'Location Type\n\nOn-site', 'onsite'),
+                ('onsite', 'The posting says "Remote".', 'Location Type: Remote', 'check'),
+                ('country', 'It says "Our partner is looking for a QA Engineer based in India."',
+                 'Our partner is looking for a QA Engineer based in India.', 'country'),
+                ('country', 'It says "Must be physically located in Malaysia".',
+                 'Must be physically located in Malaysia and use a local connection.', 'country'),
+                ('country', 'It says "Remote United States".', 'Remote United States', 'check')]:
+            with self.subTest(reason=reason):
+                self.assertEqual(guard(bucket, reason, body), expected)
+
+    def run_with_chrome(self, classifier=None, **options):
+        """The daily review step. Chrome reads the posting page when the saved text does not settle the job."""
+        def read(row, *_arguments, **_options):
+            return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
+                    'read_at': '2026-12-28T10:00:00+00:00',
+                    'job': dict(url=row['url'], title=f"Job Application for {row['title']} at example",
+                                company='example', loc='', country='', remote=True, body=self.page(row))}
+        with mock.patch.object(agent, 'browser_source', side_effect=read) as page, \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            result, call = self.run_check(classifier, use_browser=True, **options)
+        return result, call, page
+
+    def excluded_by_the_rules(self, number=1):
+        job = self.posting(number, loc='United States', body=self.GERMANY)
+        agent.snapshot(self.before)
+        self.board_read(job)
+        self.assertTrue(self.row(job['url'])['hard'])
+        return job
+
+    def test_a_job_the_rules_exclude_is_confirmed_from_its_saved_text_with_no_page_read(self):
+        job = self.excluded_by_the_rules()
+        result, call, page = self.run_with_chrome(self.by_place)
+        self.assertEqual((call.call_count, page.call_count), (1, 0))
+        self.assertEqual((result['reviewed'], result['archived'], result['no_page_read'], result['pending']), (1, 1, 1, 0))
+        self.assertEqual(self.row()['bucket'], 'luna_filtered')
+        review = review_decisions.load()[self.url]
+        self.assertEqual((review['reader'], review['location_page_checked']), (agent.SAVED_TEXT, False))
+        self.assertEqual(review['fingerprint'], review_decisions.fingerprint(job))
+        agent.snapshot(self.before)
+        self.board_read(job)
+        result, call, page = self.run_with_chrome(self.by_place)
+        self.assertEqual((call.call_count, page.call_count, result['pending']), (0, 0, 0))
+
+    def excluded_jobs(self, count):
+        jobs = [self.posting(number, title=f'Senior QA Engineer, team {number}', loc='United States',
+                             body=self.GERMANY + f'\nYou join team {number}.') for number in range(1, count + 1)]
+        agent.snapshot(self.before)
+        self.board_read(*jobs)
+        self.assertTrue(all(self.row(job['url'])['hard'] for job in jobs))
+        return jobs
+
+    def test_saved_text_reviews_of_the_next_jobs_run_at_the_same_time(self):
+        import threading
+        jobs = self.excluded_jobs(4)
+        two_in_flight = threading.Barrier(2, timeout=10)
+        def classify(source, *_):
+            two_in_flight.wait()
+            return self.by_place(source)
+        result, call, page = self.run_with_chrome(classify)
+        self.assertEqual((call.call_count, page.call_count), (4, 0))
+        self.assertEqual((result['reviewed'], result['no_page_read'], result['pending']), (4, 4, 0))
+        reviews = review_decisions.load()
+        self.assertEqual([reviews[job['url']]['bucket'] for job in jobs], ['country'] * 4)
+
+    def test_saved_text_reviews_fill_the_pause_between_two_page_reads(self):
+        self.assertEqual(agent.fill_page_gaps(list('abcdefgh'), set('cdefgh'), share=2), list('acdbefgh'))
+        self.assertEqual(agent.fill_page_gaps(list('abcd'), set()), list('abcd'))
+        self.assertEqual(agent.fill_page_gaps(list('abcd'), set('abcd')), list('abcd'))
+        self.assertEqual(agent.fill_page_gaps(list('abcd'), set('d')), list('adbc'))
+        open_jobs = [self.posting(number, title=f'Senior QA Engineer, group {number}',
+                                  body=self.TEXT + f'\nYou join group {number}.') for number in (1, 2)]
+        excluded = [self.posting(number, title=f'Senior QA Engineer, team {number}', loc='United States',
+                                 body=self.GERMANY + f'\nYou join team {number}.') for number in range(3, 8)]
+        agent.snapshot(self.before)
+        self.board_read(*open_jobs, *excluded)
+        with mock.patch.object(agent, 'persist', wraps=agent.persist) as saved:
+            result, call, page = self.run_with_chrome(self.by_place)
+        self.assertEqual((result['reviewed'], result['no_page_read'], page.call_count), (7, 5, 2))
+        pages = {job['url'] for job in open_jobs}
+        order = ['page' if call.args[0] in pages else 'saved' for call in saved.call_args_list]
+        self.assertEqual(order, ['page', 'saved', 'saved', 'saved', 'saved', 'page', 'saved'])
+
+    def failed_reviews(self, shot, numbers=(1, 2), failing=('2',), **options):
+        """Jobs whose pages Chrome read. The review of each failing job fails."""
+        import browser_reader
+        jobs = [self.posting(number, title=f'Senior QA Engineer, group {number}',
+                             body=self.TEXT + f'\nYou join group {number}.') for number in numbers]
+        agent.snapshot(self.before)
+        self.board_read(*jobs)
+        def read(row, *_arguments, **_options):
+            return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
+                    'read_at': '2026-12-28T10:00:00+00:00',
+                    'job': dict(url=row['url'], title=row['title'], company='example', loc='', country='',
+                                remote=True, body=self.page(row))}
+        def review(source, *_):
+            if source['job']['url'].endswith(failing):
+                raise ValueError('Could not read the full posting; retained for browser review and retry.')
+            return self.output(source)
+        with mock.patch.object(browser_reader, 'ask_ahead'), \
+                mock.patch.object(browser_reader, 'ask_shot', side_effect=lambda row: 'shot-' + row['url'][-1]) as asked, \
+                mock.patch.object(agent.chrome_bridge, 'shot', side_effect=shot) as taken, \
+                mock.patch.object(agent.time, 'sleep'), \
+                mock.patch.object(agent, 'browser_source', side_effect=read), \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            result, _ = self.run_check(review, use_browser=True, **options)
+        return result, asked, taken, jobs[1]['url']
+
+    def test_a_page_with_no_job_text_is_closed_only_when_the_company_board_removed_the_job(self):
+        import browser_reader
+        import verify
+        proof = {'current_board_read': True, 'target_absent': True, 'posting_removed': True, 'posting_status': 404}
+        for closure, failed in ((None, 1), (proof, 0)):
+            jobs = [self.posting(number, title=f'Senior QA Engineer, group {number}',
+                                 body=self.TEXT + f'\nYou join group {number}.') for number in (1, 2)]
+            agent.snapshot(self.before)
+            self.board_read(*jobs)
+            def read(row, *_arguments, **_options):
+                return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
+                        'read_at': '2026-12-28T10:00:00+00:00',
+                        'job': dict(url=row['url'], title=row['title'], company='example', loc='', country='',
+                                    remote=True, body=self.page(row))}
+            def review(source, *_):
+                if source['access_status'] == 'closed':
+                    return self.output(source, 'closed')
+                value = self.output(source)
+                return dict(value, access_status='partial', bucket='check') if source['job']['url'].endswith('2') else value
+            with mock.patch.object(browser_reader, 'ask_ahead'), mock.patch.object(browser_reader, 'ask_shot', return_value=None), \
+                    mock.patch.object(verify, 'closure_evidence', return_value=closure and dict(closure)) as asked, \
+                    mock.patch.object(agent, 'browser_source', side_effect=read), \
+                    mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+                result, _ = self.run_check(review, use_browser=True, recheck=True)
+            self.assertEqual(result['failed'], failed, closure)
+            self.assertEqual([call.args[0]['url'][-1] for call in asked.call_args_list], ['2'])
+            buckets = sorted(item['bucket'] for item in result['results'])
+            self.assertEqual('closed' in buckets, bool(closure))
+
+    def test_a_page_with_no_full_posting_goes_to_a_person_after_three_reads(self):
+        import browser_reader
+        import verify
+        jobs = [self.posting(2, title='Senior QA Engineer, group 2', body=self.TEXT + '\nYou join group 2.')]
+        agent.snapshot(self.before)
+        self.board_read(*jobs)
+        def read(row, *_arguments, **_options):
+            return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
+                    'read_at': '2026-12-28T10:00:00+00:00',
+                    'job': dict(url=row['url'], title=row['title'], company='example', loc='', country='',
+                                remote=True, body=self.page(row))}
+        def review(source, *_):
+            return dict(self.output(source), access_status='partial', bucket='check')
+        outcomes = []
+        for _ in range(agent.READ_TRIES):
+            with mock.patch.object(browser_reader, 'ask_ahead'), mock.patch.object(browser_reader, 'ask_shot', return_value=None), \
+                    mock.patch.object(verify, 'closure_evidence', return_value=None), \
+                    mock.patch.object(agent, 'browser_source', side_effect=read), \
+                    mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+                result, _ = self.run_check(review, use_browser=True)
+            outcomes.append((result['reviewed'], result['failed'], result['pending']))
+        self.assertEqual(outcomes, [(0, 1, 1), (0, 1, 1), (1, 0, 0)])
+        self.assertEqual((result['results'][0]['bucket'], result['results'][0]['reason']), ('check', agent.NO_FULL_POSTING))
+        self.assertLessEqual(len(agent.NO_FULL_POSTING.split()), 40)
+        self.assertEqual(state.load(), {})
+        agent.snapshot(self.before)
+        self.board_read(*jobs)
+        with mock.patch.object(agent, 'browser_source', side_effect=read), \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            again, call = self.run_check(review, use_browser=True)
+        self.assertEqual((again['failed'], again['pending'], call.call_count), (0, 0, 0))
+
+    def test_a_failed_review_keeps_a_screenshot_of_its_page_and_a_list_entry(self):
+        answers = iter([None, {'url': 'asked', 'resolved_url': 'https://jobs.lever.co/example', 'page_title': 'All jobs',
+                               'screenshot': 'QUJD', 'media_type': 'image/jpeg', 'taken_at': '2026-12-29T22:30:00-0300'}])
+        result, asked, taken, url = self.failed_reviews(lambda key: next(answers))
+        self.assertEqual((result['reviewed'], result['failed']), (1, 1))
+        self.assertEqual([call.args[0]['url'] for call in asked.call_args_list], [url])
+        self.assertEqual([call.args[0] for call in taken.call_args_list], ['shot-2', 'shot-2'])
+        page = pathlib.Path(result['failure_list'])
+        self.assertEqual(page, self.before.parent / 'failures.html')
+        listed = json.loads((self.before.parent / 'failures.json').read_text())
+        self.assertEqual(len(listed), 1)
+        entry = listed[0]
+        self.assertEqual((entry['url'], entry['status'], entry['screenshot_url'], entry['screenshot_at']),
+                         (url, 'failed', 'https://jobs.lever.co/example', '2026-12-29T22:30:00-0300'))
+        self.assertIn('Could not read the full posting', entry['reason'])
+        self.assertEqual((self.before.parent / entry['screenshot']).read_bytes(), b'ABC')
+        text = page.read_text()
+        for part in (url, entry['screenshot'], 'Could not read the full posting', 'Failed reviews: 1'):
+            self.assertIn(part, text)
+
+    def test_a_failure_with_no_screenshot_is_listed_with_the_reason(self):
+        result, asked, _, url = self.failed_reviews(lambda key: {'error': 'Chrome returned no result for this page'})
+        entry = json.loads((self.before.parent / 'failures.json').read_text())[0]
+        self.assertEqual((entry['url'], entry['screenshot'], entry['screenshot_note']),
+                         (url, '', 'Chrome returned no result for this page'))
+        self.assertIn('No screenshot. Chrome returned no result for this page', pathlib.Path(result['failure_list']).read_text())
+
+    def test_a_screenshot_is_saved_during_the_step_and_two_jobs_on_one_page_share_it(self):
+        import browser_reader
+        folders = []
+        def shot(key):
+            folders.append(len(list(self.before.parent.glob('reviews/*/screenshot.json'))))
+            return {'screenshot': 'QUJD', 'media_type': 'image/png'}
+        with mock.patch.object(browser_reader, 'page_url', return_value='https://jobs.lever.co/example/list'):
+            result, asked, _, _ = self.failed_reviews(shot, numbers=(1, 2, 3), failing=('1', '2'))
+        self.assertEqual((result['reviewed'], result['failed'], asked.call_count), (1, 2, 1))
+        self.assertEqual(folders, [0, 1])
+        listed = json.loads((self.before.parent / 'failures.json').read_text())
+        self.assertEqual(len(listed), 2)
+        for entry in listed:
+            self.assertEqual((self.before.parent / entry['screenshot']).read_bytes(), b'ABC')
+            self.assertTrue(entry['screenshot'].endswith('screenshot.png'))
+        self.assertEqual(len({entry['screenshot'] for entry in listed}), 2)
+
+    def test_a_late_screenshot_does_not_hold_the_step(self):
+        with mock.patch.object(agent.time, 'monotonic', side_effect=itertools.count(0, 100)):
+            folder = self.root / 'late'
+            folder.mkdir()
+            with mock.patch.object(agent.chrome_bridge, 'shot', return_value=None), mock.patch.object(agent.time, 'sleep'):
+                agent.save_shots({folder: 'key'})
+        self.assertEqual(json.loads((folder / 'screenshot.json').read_text())['error'],
+                         'Chrome did not take the screenshot in time')
+
+    def test_a_run_with_a_page_limit_asks_for_no_screenshot_and_a_clean_run_writes_no_list(self):
+        result, asked, _, url = self.failed_reviews(lambda key: None, browser_limit=5)
+        self.assertEqual((result['failed'], asked.call_count), (1, 0))
+        self.assertIn('Chrome was not asked for one', pathlib.Path(result['failure_list']).read_text())
+        import failure_list
+        empty = self.root / 'clean-step'
+        (empty / 'reviews').mkdir(parents=True)
+        self.assertIsNone(failure_list.write(empty))
+        self.assertFalse((empty / 'failures.html').exists())
+
+    def test_chrome_gets_the_next_page_while_the_job_in_hand_is_reviewed(self):
+        import browser_reader
+        open_jobs = [self.posting(number, title=f'Senior QA Engineer, group {number}',
+                                  body=self.TEXT + f'\nYou join group {number}.') for number in (1, 2, 3)]
+        excluded = self.posting(4, title='Senior QA Engineer, team 4', loc='United States', body=self.GERMANY)
+        disputed = self.posting(5, title='Senior QA Engineer, team 5', loc='United States',
+                                body=self.TEXT + '\nYou join team 5.')
+        agent.snapshot(self.before)
+        self.board_read(*open_jobs, excluded, disputed)
+        events = []
+        def read(row, *_arguments, **_options):
+            events.append(('read', row['url'][-1]))
+            return {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Google Chrome (isolated)',
+                    'read_at': '2026-12-28T10:00:00+00:00',
+                    'job': dict(url=row['url'], title=row['title'], company='example', loc='', country='',
+                                remote=True, body=self.page(row))}
+        with mock.patch.object(browser_reader, 'ask_ahead',
+                               side_effect=lambda row: events.append(('ask', row['url'][-1]))), \
+                mock.patch.object(agent, 'browser_source', side_effect=read), \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            result, call = self.run_check(self.by_place, use_browser=True)
+        self.assertEqual((result['reviewed'], result['no_page_read']), (5, 1))
+        place = {event: events.index(event) for event in events}
+        for number in '123':
+            self.assertLess(place[('ask', number)], place[('read', number)])
+        self.assertLess(place[('ask', '2')], place[('read', '1')])
+        self.assertLess(place[('ask', '3')], place[('read', '2')])
+        self.assertLess(place[('ask', '1')], place[('ask', '2')])
+        self.assertNotIn(('ask', '4'), events)
+        self.assertLess(place[('ask', '5')], place[('read', '5')])
+        events.clear()
+        agent.snapshot(self.before)
+        self.board_read(*[dict(job, body=job['body'] + '\nNew team lead.') for job in open_jobs])
+        with mock.patch.object(browser_reader, 'ask_ahead',
+                               side_effect=lambda row: events.append(('ask', row['url'][-1]))), \
+                mock.patch.object(agent, 'browser_source', side_effect=read), \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            self.run_check(self.by_place, use_browser=True, browser_limit=2)
+        self.assertEqual([event for event in events if event[0] == 'ask'], [])
+
+    def test_a_usage_limit_in_a_review_in_flight_pauses_the_run(self):
+        self.excluded_jobs(3)
+        def classify(*_):
+            raise agent.ClassifierLimit('usage limit')
+        result, call, page = self.run_with_chrome(classify)
+        self.assertEqual((result['reviewed'], result['pending'], page.call_count), (0, 3, 0))
+        self.assertTrue(result['step_failed'])
+        self.assertEqual({item['status'] for item in state.load().values()}, {'paused'})
+
+    def test_the_page_is_read_when_the_saved_text_does_not_confirm_the_exclusion(self):
+        self.excluded_by_the_rules()
+        read = []
+        def classify(source, *_):
+            read.append(source.get('reader', agent.SAVED_TEXT))
+            return self.output(source, 'clean')
+        result, call, page = self.run_with_chrome(classify)
+        self.assertEqual((read, page.call_count), ([agent.SAVED_TEXT, 'Google Chrome (isolated)'], 1))
+        self.assertEqual((result['reviewed'], result['shortlisted'], result['no_page_read']), (1, 1, 0))
+        review = review_decisions.load()[self.url]
+        self.assertEqual((review['bucket'], review['reader'], review['location_page_checked']),
+                         ('clean', 'Google Chrome (isolated)', True))
+
+    def test_the_page_is_read_when_the_review_of_the_saved_text_fails(self):
+        self.excluded_by_the_rules()
+        def classify(source, *_):
+            if 'reader' not in source:
+                raise ValueError('Posting review failed after retry: no result')
+            return self.output(source, 'country')
+        result, call, page = self.run_with_chrome(classify)
+        self.assertEqual((call.call_count, page.call_count, result['archived'], result['no_page_read']), (2, 1, 1, 0))
+
+    def test_a_job_with_no_exclusion_is_reviewed_from_the_page_only(self):
+        agent.snapshot(self.before)
+        self.board_read(self.posting())
+        self.assertFalse(self.row()['hard'])
+        result, call, page = self.run_with_chrome(self.by_place)
+        self.assertEqual((call.call_count, page.call_count, result['no_page_read']), (1, 1, 0))
+        self.assertTrue(review_decisions.load()[self.url]['location_page_checked'])
+
+    def test_a_saved_exclusion_stands_when_the_rules_exclude_the_new_text_too(self):
+        job = self.excluded_by_the_rules()
+        self.run_with_chrome(self.by_place)
+        agent.snapshot(self.before)
+        self.board_read(dict(job, body=self.TEXT + ' This role hires in Germany only. Applicants need a German address.'))
+        self.assertTrue(self.row()['hard'])
+        result, call, page = self.run_with_chrome(self.by_place)
+        self.assertEqual((call.call_count, page.call_count, result['pending']), (0, 0, 0))
+        self.assertEqual(self.row()['bucket'], 'luna_filtered')
+
+    def test_a_saved_exclusion_the_rules_do_not_repeat_is_judged_again_from_the_saved_text(self):
+        job = self.excluded_by_the_rules()
+        self.run_with_chrome(self.by_place)
+        agent.snapshot(self.before)
+        self.board_read(dict(job, loc='Remote LATAM',
+                             body=self.TEXT + ' This role hires in Germany only. Applicants need a German address.'))
+        self.assertFalse(agent.script_verdict(self.row(), bodies.load())['hard'])
+        def onsite(source, *_):
+            return dict(self.output(source), bucket='onsite', arrangement='onsite',
+                        category=agent_review.LABELS['onsite'])
+        result, call, page = self.run_with_chrome(onsite)
+        self.assertEqual((call.call_count, page.call_count, result['no_page_read']), (1, 0, 1))
+
+    def test_the_page_is_read_when_the_posting_contradicts_the_exclusion_from_the_saved_text(self):
+        job = self.excluded_by_the_rules()
+        self.run_with_chrome(self.by_place)
+        agent.snapshot(self.before)
+        self.board_read(dict(job, loc='Remote LATAM',
+                             body=self.TEXT + ' This role hires in Germany only. Applicants need a German address.'))
+        result, call, page = self.run_with_chrome(self.by_place)
+        self.assertEqual((call.call_count, page.call_count, result['no_page_read']), (2, 1, 0))
+
+    def test_the_review_step_fails_when_failed_reviews_outnumber_finished_ones(self):
+        jobs = [self.posting(number, title=f'QA Engineer {number}') for number in range(1, 6)]
+        def broken_after(finished):
+            done = []
+            def classify(source, *_):
+                if len(done) >= finished:
+                    raise ValueError('Posting review failed after retry: CLI exit 1')
+                done.append(source['job']['url'])
+                return self.output(source)
+            return classify
+        agent.snapshot(self.before)
+        self.board_read(*jobs)
+        result, _, _ = self.run_with_page(self.page, broken_after(1))
+        self.assertEqual((result['reviewed'], result['failed'], result['step_failed']), (1, 4, True))
+        # The failed jobs stay queued. A run with more finished reviews than failures is not a failed step.
+        result, _, _ = self.run_with_page(self.page, broken_after(2))
+        self.assertEqual((result['reviewed'], result['failed'], result['step_failed'], result['pending']), (2, 2, False, 2))
+        result, _, _ = self.run_with_page(self.page, broken_after(2))
+        self.assertEqual((result['reviewed'], result['failed'], result['pending']), (2, 0, 0))
+
+    def test_a_week_of_daily_runs_reviews_each_posting_once_and_keeps_your_marks(self):
+        """The whole flow: found, reviewed, shown, marked, read again by the board, put up again."""
+        keep = self.posting(1)
+        excluded = self.posting(2, title='Lead QA Engineer', loc='Remote Germany', body=self.GERMANY)
+        passed = self.posting(3, title='QA Manager')
+        applied = self.posting(4, title='Staff QA Engineer')
+        jobs = [keep, excluded, passed, applied]
+        calls = []
+        def shown():
+            return sorted(r['url'][-1] for r in report.load() if r['bucket'] in ('clean', 'check', 'level'))
+
+        result, call, _ = self.daily_run(*jobs)
+        calls.append(call.call_count)
+        self.assertEqual(shown(), ['1', '3', '4'])
+        marks.set_fields(passed['url'], state='wont', note='Not for me')
+        marks.set_fields(applied['url'], state='applied')
+        self.assertEqual(shown(), ['1'])
+
+        for day in range(2, 8):
+            if day == 4:
+                # Three jobs are put up again under new links with the same text.
+                jobs += [self.posting(5, title='Lead QA Engineer', loc='Remote Germany', body=self.GERMANY),
+                         self.posting(6, title='QA Manager'), self.posting(7, title='Staff QA Engineer')]
+            if day == 6:
+                jobs[0] = dict(keep, body=keep['body'] + ' New: on-call duty one week each month.')
+            result, call, _ = self.daily_run(*jobs)
+            calls.append(call.call_count)
+            with self.subTest(day=day):
+                self.assertEqual(result['pending'], 0)
+                self.assertEqual(shown(), ['1'])
+        # Day 1 reviews the four jobs. Day 6 reviews the one edited job. No other day starts a review.
+        self.assertEqual(calls, [4, 0, 0, 0, 0, 1, 0])
+        rows = {r['url'][-1]: r for r in report.load()}
+        self.assertEqual({n: rows[n]['bucket'] for n in '234567'},
+                         {'2': 'luna_filtered', '5': 'luna_filtered', '3': 'handled', '6': 'handled',
+                          '4': 'handled', '7': 'handled'})
+        self.assertEqual((rows['6']['state'], rows['7']['state']), ('wont', 'applied'))
+        self.assertEqual(marks.load()[passed['url']]['note'], 'Not for me')
+        self.assertEqual(state.load(), {})
+
     def test_confirmed_exclusion_goes_to_luna_filtered_not_manual_wont(self):
         self.add(loc='Remote Germany')
         marks.set_fields(self.url, verdict='good', note='My personal note')
@@ -318,7 +958,7 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual(report.load()[0]['bucket'], 'luna_filtered')
         self.assertTrue(report.load()[0]['agent_pending'])
         self.assertEqual(marks.load()[self.url]['state'], 'luna_filtered')
-        self.assertTrue(any('posting review' in reason for reason in notify.failures()))
+        self.assertEqual(runlog.last('agent_check', ok_only=False)['pending'], 1)
         agent.snapshot(self.before)
         result, call = self.run_check()
         self.assertEqual(call.call_count, 1)

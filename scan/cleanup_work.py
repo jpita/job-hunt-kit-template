@@ -93,12 +93,6 @@ def prune_old(apply, cutoff):
     for path in state.glob('board-seen.json.backup-*'):
         if path.stat().st_mtime < cutoff:
             targets.append(path)
-    gmail = work / 'gmail-check'
-    if gmail.is_dir():
-        newest = max((p.stat().st_mtime for p in gmail.iterdir() if p.is_dir()), default=0)
-        for folder in gmail.iterdir():
-            if folder.is_dir() and folder.stat().st_mtime < cutoff and folder.stat().st_mtime < newest:
-                targets.append(folder)
     checks = work / 'agent-checks'
     if checks.is_dir():
         for folder in checks.iterdir():

@@ -106,6 +106,13 @@ def result_line(call, text, error=False):
     return json.dumps({'type': 'user', 'message': {'content': [block]}}) + '\n'
 
 
+def picture_line(call, data='QUJD'):
+    block = {'type': 'tool_result', 'tool_use_id': call, 'is_error': False,
+             'content': [{'type': 'text', 'text': 'Successfully captured screenshot (940x661, jpeg)'},
+                         {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/jpeg', 'data': data}}]}
+    return json.dumps({'type': 'user', 'message': {'content': [block]}}) + '\n'
+
+
 def call_line(call, name, **arguments):
     block = {'type': 'tool_use', 'id': call, 'name': 'mcp__claude-in-chrome__' + name, 'input': arguments}
     return json.dumps({'type': 'assistant', 'message': {'content': [block]}}) + '\n'
@@ -244,6 +251,14 @@ class RelayTests(Profile):
         sent, _ = self.relay([call_line('c1', 'javascript_tool', tabId=7001), result_line('c1', text)])
         self.assertEqual(sent, [{'relay_error': 'Chrome cut the page result at its size limit'}])
 
+    def test_a_screenshot_goes_to_the_bridge_with_the_page_the_session_opened(self):
+        sent, trace = self.relay([call_line('c1', 'navigate', url='https://jobs.example/p/1', tabId=7001),
+                                  call_line('c2', 'computer', action='screenshot', tabId=7001), picture_line('c2')])
+        self.assertEqual(sent, [{'screenshot': 'QUJD', 'media_type': 'image/jpeg',
+                                 'requested_url': 'https://jobs.example/p/1'}])
+        self.assertIn({'type': 'screenshot_relay', 'status': 'saved'}, trace)
+        self.assertFalse(any('QUJD' in json.dumps(event) for event in trace))
+
     def test_a_good_result_is_saved_and_other_script_results_are_ignored(self):
         evidence = {'resolved_url': 'https://jobs.example/p/1', 'page_title': 'Role', 'body': 'a=b; c&d'}
         sent, _ = self.relay([
@@ -318,6 +333,83 @@ class RelayTests(Profile):
         self.assertEqual(trace[-1]['closed'], ['7001'])
 
 
+class AskAheadTests(unittest.TestCase):
+    """A page asked ahead is loaded before a reader waits for it."""
+    FIRST, NEXT = 'https://jobs.lever.co/example/1', 'https://boards.example/jobs/2'
+
+    def session(self, mode='pages'):
+        directory = tempfile.mkdtemp(prefix='jobkit-ask-')
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        env = mock.patch.dict(os.environ, {chrome_bridge.DIRECTORY: directory, chrome_bridge.MODE: mode})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('JOBKIT_PAGE_FIXTURE', None)
+        return pathlib.Path(directory)
+
+    def request(self, path, url):
+        return json.loads(next(file for file in path.glob('*.request')
+                               if json.loads(file.read_text())['url'] == url).read_text())
+
+    def test_a_page_is_queued_once_and_only_in_an_open_page_session(self):
+        path = self.session()
+        self.assertTrue(chrome_bridge.ask(self.FIRST))
+        self.assertFalse(chrome_bridge.ask(self.FIRST))
+        self.assertFalse(chrome_bridge.ask('file:///etc/hosts'))
+        self.assertEqual(len(list(path.glob('*.request'))), 1)
+        (path / 'stopped').write_text('The scan step was stopped.')
+        self.assertFalse(chrome_bridge.ask(self.NEXT))
+        self.assertFalse(chrome_bridge.ask(self.NEXT) or list(self.session('discovery').glob('*.request')))
+        with mock.patch.dict(os.environ, {'JOBKIT_PAGE_FIXTURE': 'fixture.json'}):
+            self.assertFalse(chrome_bridge.ask(self.NEXT))
+        os.environ.pop(chrome_bridge.DIRECTORY)
+        self.assertFalse(chrome_bridge.ask(self.NEXT))
+
+    def test_the_pages_load_in_the_order_they_were_asked(self):
+        path = self.session()
+        chrome_bridge.ask(self.FIRST)
+        time.sleep(0.01)
+        chrome_bridge.ask(self.NEXT)
+        queued = self.request(path, self.FIRST)
+        reader = threading.Thread(target=lambda: chrome_bridge.read(self.FIRST), daemon=True)
+        reader.start()
+        time.sleep(0.5)
+        self.assertEqual(self.request(path, self.FIRST), queued)
+        queue = chrome_bridge.Queue(path)
+        kind, item = queue.take()
+        self.assertEqual((kind, item['url']), ('go', self.FIRST))
+        queue.answer(item['id'], {'id': item['id'], 'url': self.FIRST, 'resolved_url': self.FIRST, 'body': 'page'})
+        reader.join(timeout=5)
+        self.assertFalse(reader.is_alive())
+
+    def test_a_screenshot_request_is_apart_from_the_page_read_of_the_same_page(self):
+        path = self.session()
+        self.assertTrue(chrome_bridge.ask(self.FIRST))
+        key = chrome_bridge.ask_shot(self.FIRST)
+        self.assertTrue(key)
+        self.assertIsNone(chrome_bridge.ask_shot(self.FIRST))
+        requests = [json.loads(file.read_text()) for file in path.glob('*.request')]
+        self.assertEqual(sorted(bool(item.get('shot')) for item in requests), [False, True])
+        self.assertEqual({item['url'] for item in requests}, {self.FIRST})
+        self.assertIsNone(chrome_bridge.shot(key))
+        (path / 'stopped').write_text('The scan step was stopped.')
+        self.assertEqual(chrome_bridge.shot(key), {'error': 'The scan step was stopped.'})
+        self.assertIsNone(chrome_bridge.ask_shot(self.NEXT))
+        (path / f'{key}.response').write_text(json.dumps({'id': key, 'screenshot': 'QUJD'}))
+        self.assertEqual(chrome_bridge.shot(key)['screenshot'], 'QUJD')
+        os.environ.pop(chrome_bridge.DIRECTORY)
+        self.assertEqual(chrome_bridge.shot(key), {'error': chrome_bridge.GONE})
+
+    def test_a_reader_takes_the_result_of_a_page_that_was_asked_ahead(self):
+        path = self.session()
+        chrome_bridge.ask(self.NEXT)
+        queue = chrome_bridge.Queue(path)
+        item = queue.take()[1]
+        queue.answer(item['id'], {'id': item['id'], 'url': self.NEXT, 'resolved_url': self.NEXT, 'body': 'page'})
+        started = time.monotonic()
+        self.assertEqual(chrome_bridge.read(self.NEXT)['body'], 'page')
+        self.assertLess(time.monotonic() - started, 1)
+
+
 class QueueTests(unittest.TestCase):
     def queue(self, url='https://jobs.lever.co/example/1'):
         directory = tempfile.mkdtemp(prefix='jobkit-queue-')
@@ -339,6 +431,77 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(json.loads((path / 'key.response').read_text())['error'],
                          'Chrome returned no result for this page')
         self.assertEqual((kind, item['id']), ('go', 'two'))
+
+    def test_a_screenshot_request_ends_with_the_picture_of_its_page(self):
+        path, queue = self.queue()
+        (path / 'key.request').write_text(json.dumps({'id': 'key', 'url': 'https://jobs.lever.co/example/1',
+                                                      'queued': 1, 'shot': True}))
+        kind, item = queue.take()
+        self.assertEqual((kind, item['shot']), ('go', True))
+        text = {'resolved_url': 'https://jobs.lever.co/example', 'page_title': 'All jobs', 'body': 'list',
+                'http_status': 200}
+        self.assertTrue(queue.receive(dict(text)))
+        self.assertTrue(queue.receive({'relay_error': 'cut'}))
+        self.assertFalse((path / 'key.response').exists())
+        self.assertFalse(queue.receive({'screenshot': 'QUJD', 'requested_url': 'https://old.example/9'}))
+        self.assertEqual(queue.current, 'key')
+        self.assertTrue(queue.receive({'screenshot': 'QUJD', 'media_type': 'image/jpeg',
+                                       'requested_url': 'https://jobs.lever.co/example/1'}))
+        saved = json.loads((path / 'key.response').read_text())
+        self.assertEqual((saved['screenshot'], saved['resolved_url'], saved['page_title'], saved['http_status']),
+                         ('QUJD', 'https://jobs.lever.co/example', 'All jobs', 200))
+        self.assertNotIn('body', saved)
+        self.assertRegex(saved['taken_at'], r'^20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}$')
+        self.assertIsNone(queue.current)
+
+    def test_a_screenshot_request_with_no_picture_is_answered_and_the_queue_moves_on(self):
+        path, queue = self.queue()
+        (path / 'key.request').write_text(json.dumps({'id': 'key', 'url': 'https://jobs.lever.co/example/1',
+                                                      'queued': 1, 'shot': True}))
+        queue.take()
+        self.assertTrue(queue.receive({'resolved_url': 'https://jobs.lever.co/example/1', 'body': 'text'}))
+        queue.reply_due = time.monotonic() - 1
+        self.assertEqual(queue.take()[0], 'idle')
+        self.assertEqual(json.loads((path / 'key.response').read_text())['error'],
+                         'Chrome returned no result for this page')
+        self.assertEqual(queue.shot_page, {})
+
+    def test_a_picture_is_not_the_result_of_a_page_read(self):
+        path, queue = self.queue()
+        queue.take()
+        self.assertFalse(queue.receive({'screenshot': 'QUJD', 'requested_url': 'https://jobs.lever.co/example/1'}))
+        self.assertEqual(queue.current, 'key')
+        self.assertFalse((path / 'key.response').exists())
+
+    def test_the_session_is_told_which_page_needs_a_screenshot(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        marked = []
+
+        class Bridge(BaseHTTPRequestHandler):
+            def log_message(self, *_arguments):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header('Location', 'https://jobs.example/p/1')
+                if marked:
+                    self.send_header(chrome_bridge.SHOT_HEADER, '1')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Bridge) as server, mock.patch.object(chrome_bridge.time, 'sleep'):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            address = f'http://127.0.0.1:{server.server_port}/route/next'
+            self.assertEqual(chrome_bridge.next_page(address), 'https://jobs.example/p/1')
+            marked.append(True)
+            self.assertEqual(chrome_bridge.next_page(address), 'https://jobs.example/p/1\nSCREENSHOT')
+            server.shutdown()
+        pump = (pathlib.Path(chrome_bridge.__file__).parent / 'chrome_pump.sh').read_text()
+        self.assertIn('the word SCREENSHOT', pump)
+
+    def test_the_session_is_told_to_read_a_page_that_redirects_to_another_site(self):
+        pump = (pathlib.Path(chrome_bridge.__file__).parent / 'chrome_pump.sh').read_text()
+        self.assertIn('A redirect to another site is not a page error. Run the script on the page where the tab ends.', pump)
 
     def test_the_wait_for_a_result_is_short(self):
         self.assertLessEqual(chrome_bridge.REPLY_GRACE, 30)

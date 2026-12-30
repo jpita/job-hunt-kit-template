@@ -64,9 +64,6 @@ CHROME_DEVICE = ""
 # Highlight annual pay ranges whose upper end exceeds this amount in US dollars.
 SALARY_THRESHOLD_USD = 90_000
 
-# Enable after connecting Gmail to Claude Code.
-GMAIL_CHECK = False
-
 # ---- Optional. Every key below can stay as it is. ----
 
 # Extra Google searches: one per extra job site, plus salary searches.
@@ -141,9 +138,6 @@ HOME_NAMED = r""                # what "names home" means in rank; empty uses HO
 HOME_FLAG = r""                 # what sets a job's home flag; empty uses HOME_PLACES + anywhere
 # Change this when you change your places: it expires saved reviews.
 GEOGRAPHY_POLICY = "generic-v1"
-
-# Mark unchecked clean jobs "check" until the Gmail check has run today.
-GMAIL_REQUIRE_FRESH = True
 
 # Posting review prompt. Empty values use generic text built from the keys above.
 CLASSIFY_SKILL = ""             # folder of the job-classify skill

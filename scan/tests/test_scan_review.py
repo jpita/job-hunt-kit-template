@@ -65,9 +65,6 @@ class OneShotTests(unittest.TestCase):
             (review_decisions,'F',self.root/'reviews.json'), (rule_reports,'F',self.root/'reports.json')):
             patch = mock.patch.object(obj,attr,value); patch.start(); self.addCleanup(patch.stop)
         patch = mock.patch.object(report,'main'); patch.start(); self.addCleanup(patch.stop)
-        patch = mock.patch.object(report.gmail_check, 'load', return_value={
-            self.url: {'match': 'none', 'checked_at': report.runlog.now()}})
-        patch.start(); self.addCleanup(patch.stop)
         patch = mock.patch.object(report.scan_agent_state, 'load', return_value={})
         patch.start(); self.addCleanup(patch.stop)
 
@@ -174,6 +171,77 @@ class OneShotTests(unittest.TestCase):
         row = report.load()[0]
         self.assertEqual(row['bucket'], 'check')
         self.assertIn('refresh Agent review', ' '.join(row['soft']))
+
+    def test_a_review_keeps_the_title_and_location_the_scan_saved_and_fills_an_empty_one(self):
+        board = json.loads(self.board.read_text())
+        board[self.url].update(title='QA Engineer', loc='Remote Europe')
+        self.board.write_text(json.dumps(board))
+        self.google.write_text(json.dumps([dict(url=self.url, company='example', title='', loc='', hard=[], soft=[],
+                                                bucket='check', first_seen='2026-10-07')]))
+        self.scan_saves()
+        page = {**self.job, 'title': 'Job Application for QA Engineer at example', 'loc': 'Lisbon',
+                'body': 'Back to jobs QA Engineer Apply Build automated software tests. Submit application'}
+        luna.persist(self.url, self.row, page, self.decision('clean'), self.audit)
+        saved = json.loads(self.board.read_text())[self.url]
+        self.assertEqual((saved['title'], saved['loc']), ('QA Engineer', 'Remote Europe'))
+        found = json.loads(self.google.read_text())[0]
+        self.assertEqual((found['title'], found['loc']), (page['title'], 'Lisbon'))
+        self.assertEqual(bodies.load()[self.url]['body'], self.job['body'])
+
+    def test_a_page_tab_title_is_cut_to_the_job_title(self):
+        greenhouse = 'https://job-boards.greenhouse.io/example/jobs/123'
+        ashby = 'https://jobs.ashbyhq.com/example-labs/11111111-1111-1111-1111-111111111111'
+        title = luna.posting_title
+        self.assertEqual(title(greenhouse, 'Job Application for QA Engineer at Example'), 'QA Engineer')
+        self.assertEqual(title(greenhouse, 'Job Application for Tester at Scale at Example Labs'), 'Tester at Scale')
+        self.assertEqual(title(greenhouse, 'QA Engineer at Example'), 'QA Engineer at Example')
+        self.assertEqual(title(ashby, 'Test Lead @ Example Labs', 'example-labs'), 'Test Lead')
+        self.assertEqual(title(ashby, 'Tester @ night shift', 'example-labs'), 'Tester @ night shift')
+        for board, employer in (('base-power', 'Base Power Company'), ('rivianvw.tech', 'Rivian and Volkswagen Group'),
+                                ('g2i', 'G2i Inc.'), ('union-tech', 'Union Technologies')):
+            self.assertEqual(title(ashby, f'Test Lead @ {employer}', board), 'Test Lead')
+        self.assertEqual(title(ashby, 'Tester @ Base camp', 'union-tech'), 'Tester @ Base camp')
+        self.assertEqual(title(ashby, 'Test Lead @ Example Labs'), 'Test Lead @ Example Labs')
+        self.assertEqual(title(self.url, 'Job Application for QA Engineer at Example'),
+                         'Job Application for QA Engineer at Example')
+        self.assertEqual(title(greenhouse, None), '')
+
+    def test_a_gupy_workday_or_rippling_tab_title_is_cut_to_the_job_title(self):
+        title = luna.posting_title
+        gupy = 'https://example.gupy.io/jobs/123'
+        self.assertEqual(title(gupy, 'Job Page | Analista de QA - Especialista'), 'Analista de QA - Especialista')
+        self.assertEqual(title(gupy, 'Analista de Teste | QA'), 'Analista de Teste | QA')
+        self.assertEqual(title(gupy, 'Job Page | '), 'Job Page | ')
+        workday = 'https://example.wd1.myworkdayjobs.com/example/job/remote/qa-engineer_JR1'
+        self.assertEqual(title(workday, 'Associate Quality Engineer - Example Careers'), 'Associate Quality Engineer')
+        self.assertEqual(title(workday, 'Careers'), 'Careers')
+        self.assertEqual(title(workday, 'Manager - Early Careers Program'), 'Manager - Early Careers Program')
+        rippling = 'https://ats.rippling.com/example-careers/jobs/885d1896-3610-428a-b008-9dcadfbbcc48'
+        job_first = ' QA Engineer \n Example Careers\n\nQA Engineer\n\nQA Engineer\nAt Example we test.'
+        board_first = 'Careers at Example\nQuality Engineer\nQuality Engineer\nAbout the role'
+        self.assertEqual(title(rippling, 'Example Careers | Example Inc', 'example-careers', job_first), 'QA Engineer')
+        self.assertEqual(title(rippling, 'Careers at Example | Example llc', '', board_first), 'Quality Engineer')
+        self.assertEqual(title(rippling, 'QA Engineer | Example Careers', '', 'Example Careers\nQA Engineer\nQA Engineer'),
+                         'QA Engineer')
+        self.assertEqual(title(rippling, 'Example Careers | Example Inc'), 'Example Careers | Example Inc')
+        job_list = 'Job openings\nHere are our current job openings.\n4 roles across'
+        self.assertEqual(title(rippling, 'Job openings | Example, Inc.', '', job_list), 'Job openings | Example, Inc.')
+        self.assertEqual(title(rippling, 'QA Engineer', '', job_first.replace('QA Engineer', 'Tester')), 'QA Engineer')
+
+    def test_the_report_shows_the_job_title_of_a_row_saved_with_a_page_tab_title(self):
+        greenhouse = 'https://job-boards.greenhouse.io/example/jobs/123'
+        ashby = 'https://jobs.ashbyhq.com/example-labs/11111111-1111-1111-1111-111111111111'
+        board = json.loads(self.board.read_text())
+        base = next(iter(board.values()))
+        board[greenhouse] = dict(base, src='greenhouse', title='Job Application for Senior QA Engineer at Example', loc='')
+        board[ashby] = dict(base, src='ashby', company='example-labs', title='Senior QA Engineer @ Example Labs')
+        self.board.write_text(json.dumps(board))
+        rows = {row['url']: row for row in report.load()}
+        self.assertEqual((rows[greenhouse]['title'], rows[ashby]['title']), ('Senior QA Engineer', 'Senior QA Engineer'))
+
+    def test_a_first_read_with_no_scan_text_saves_the_page_text(self):
+        luna.persist(self.url, self.row, self.job, self.decision('clean'), self.audit)
+        self.assertEqual(bodies.load()[self.url]['body'], self.job['body'])
 
     def test_a_first_read_with_no_scan_text_records_no_scan_text(self):
         luna.persist(self.url, self.row, self.job, self.decision('clean'), self.audit)

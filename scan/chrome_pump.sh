@@ -61,6 +61,9 @@ $step. Call mcp__scan__next. This local queue handles pacing. Never navigate to 
    Navigate to each queued URL in your tab (omit tabId to open one if you have none).
    $reader
    Wait for the tool response before requesting the next URL. Never repeat posting or feed text in your reply.
+   A redirect to another site is not a page error. Run the script on the page where the tab ends.
+   When next returns a URL with the word SCREENSHOT on the line below it, do the same steps for that URL,
+   then call the computer tool once with action screenshot and scale 1 on your tab, then call next.
 <<<SCRIPT
 $PUMP
 SCRIPT>>>

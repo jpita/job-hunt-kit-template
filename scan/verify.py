@@ -162,8 +162,29 @@ def closure_evidence(row, page=None):
                     and 'There are no open positions at this time.' in body):
                 return dict(current_board_url=final, current_board_read=True, target_absent=True,
                             posting_removed=True, quote='There are no open positions at this time.')
+            # The link of a removed job opens the employer's own job list.
+            listed = re.match(r'^/(?:[a-z]{2}(?:-[a-z0-9]{2,4})?/)?([^/]+)/jobs/?$', destination.path, re.I)
+            sentence = 'Here are our current job openings.'
+            if (status == 200 and company and listed and destination.hostname == 'ats.rippling.com'
+                    and listed[1].casefold() == company[1].casefold()
+                    and re.search(r'/jobs/[0-9a-f-]{16,40}(?:/|$)', parts.path, re.I) and sentence in body):
+                return dict(current_board_url=final, current_board_read=True, target_absent=True,
+                            posting_removed=True, quote=sentence)
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         pass
+    return None
+
+
+def removal_proof(url):
+    """What the posting's own page says when the posting is gone. A redirect is not proof."""
+    status, final, page = g.fetch_page(url)
+    requested, resolved = urlsplit(url), urlsplit(final)
+    if (status == 200 and requested.hostname == resolved.hostname == "jobs.ashbyhq.com"
+            and requested.path.rstrip("/") == resolved.path.rstrip("/")
+            and re.search(r'"posting"\s*:\s*null', page)):
+        return {"page_read_closed": True, "url": final, "quote": '"posting": null'}
+    if g.desktop_removed(url, final):
+        return {"page_read_closed": True, "url": final, "quote": "explicit removal message"}
     return None
 
 
@@ -203,18 +224,34 @@ def check(row):
     evidence = closure_evidence(row)
     if evidence:
         return 'closed', '', evidence
-    if state == "closed" and g.fetch_page(row["url"])[0] in (404, 410):
-        return "closed", "", {"page_read_closed": True}
+    if state == "closed":
+        if g.fetch_page(row["url"])[0] in (404, 410):
+            return "closed", "", {"page_read_closed": True}
+        evidence = removal_proof(row["url"])
+        if evidence:
+            return "closed", "", evidence
     return "unknown", "", None
 
 
 def oldest_first(rows, saved):
-    """Rows never checked come first, then the oldest check.
+    """Rows never checked come first, then the oldest attempt.
 
     A run that stops at its time budget then starts the next run where it stopped.
     A row that timed out waits its turn like any other, so it cannot use every budget.
     """
-    return sorted(rows, key=lambda row: saved.get(row["url"], {}).get("date", ""))
+    def last_attempt(row):
+        entry = saved.get(row["url"], {})
+        return entry.get("tried") or entry.get("date", "")
+
+    return sorted(rows, key=last_attempt)
+
+
+# This many rows in a row with no Chrome session end the link check. The rest wait for the next run.
+CHROME_GONE_ROWS = 12
+
+
+def chrome_gone(reason):
+    return chrome_bridge.NO_CALLS in reason or chrome_bridge.GONE in reason
 
 
 def check_rows(rows, stop_at=None):
@@ -245,14 +282,18 @@ def check_rows(rows, stop_at=None):
         executor = stack.enter_context(cf.ThreadPoolExecutor(workers))
         pending = {executor.submit(read, row): row for row in rows[:workers]}
         remaining = iter(rows[workers:])
+        gone = 0
         while pending:
             done, _ = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
             for future in done:
                 row = pending.pop(future)
-                next_row = None if stop_at and time.monotonic() >= stop_at else next(remaining, None)
+                result = future.result()
+                gone = gone + 1 if chrome_gone(result[3]) else 0
+                halted = gone >= CHROME_GONE_ROWS or (stop_at and time.monotonic() >= stop_at)
+                next_row = None if halted else next(remaining, None)
                 if next_row is not None:
                     pending[executor.submit(read, next_row)] = next_row
-                yield row, future.result()
+                yield row, result
 
 
 def main():
@@ -281,9 +322,11 @@ def main():
     rows = oldest_first(rows, saved)
     stop_at = time.monotonic() + args.budget if args.budget else None
     done = 0
+    gone = 0
     for number, (row, result) in enumerate(check_rows(rows, stop_at), 1):
         done = number
         status, link, evidence, reason, expired = result
+        gone = gone + 1 if chrome_gone(reason) else 0
         url = row["url"]
         counts[status] += 1
         timed_out += expired
@@ -302,7 +345,13 @@ def main():
             elif not link:
                 no_link += 1
                 print(f"  no link  {label}\n           {url}")
-        saved[url] = entry
+        previous = saved.get(url, {})
+        if status == "unknown" and previous.get("status") in ("live", "closed"):
+            entry = {**{k: v for k, v in previous.items() if k != "reason"}, "tried": today,
+                     **({"reason": reason} if reason else {})}
+        # A row that Chrome could not open keeps its place at the front of the next run.
+        if not chrome_gone(reason):
+            saved[url] = entry
         if number % 25 == 0:
             if not args.dry_run:
                 storage.write_json(RESULTS, saved, indent=1)
@@ -312,8 +361,13 @@ def main():
         print("\ndry run, nothing written")
     else:
         storage.write_json(RESULTS, saved, indent=1)
-        runlog.record("verification", ok=True, checked=done, left=len(rows) - done, relinked=relinked,
-                      no_link=no_link, timed_out=timed_out, **counts)
+        mostly_unread = counts["unknown"] * 2 > done
+        no_chrome = gone >= CHROME_GONE_ROWS
+        why = {"why": f"Chrome stopped reading pages. {len(rows) - done} rows wait for the next run" if no_chrome
+               else f"{counts['unknown']} of {done} rows could not be checked ({timed_out} timed out)"}
+        runlog.record("verification", ok=not (mostly_unread or no_chrome), checked=done, left=len(rows) - done,
+                      relinked=relinked, no_link=no_link, timed_out=timed_out, **counts,
+                      **(why if mostly_unread or no_chrome else {}))
     print(json.dumps(counts))
     print(f"\n  {counts['closed']} closed, {relinked} link fixes, {no_link} with no link, "
           f"{counts['unknown']} still unknown ({timed_out} timed out), "

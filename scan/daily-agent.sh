@@ -59,14 +59,23 @@ classifier() {
 PORT=$(setting PORT 8777) || exit 1
 TIMEZONE=$(setting TIMEZONE UTC) || exit 1
 
+# A process id is used again after a crash, so the lock also holds when its owner started.
+lock_owner_alive() {
+  local pid
+  pid=$(cat "$LOCK/pid" 2>/dev/null) || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  [[ -f "$LOCK/started" ]] || return 0
+  [[ "$(LC_ALL=C /bin/ps -o lstart= -p "$pid" 2>/dev/null)" == "$(cat "$LOCK/started")" ]]
+}
 if ! mkdir "$LOCK" 2>/dev/null; then
-  if kill -0 "$(cat "$LOCK/pid" 2>/dev/null)" 2>/dev/null; then
+  if lock_owner_alive; then
     echo "A scan is already running (pid $(cat "$LOCK/pid"))" >&2
     exit 2
   fi
   rm -rf "$LOCK" && mkdir "$LOCK" || exit 1
 fi
 echo $$ >"$LOCK/pid"
+LC_ALL=C /bin/ps -o lstart= -p $$ >"$LOCK/started"
 # Keep the Mac awake for the whole run. A closed lid on battery still sleeps.
 if [[ ${JOBKIT_DRY_RUN_FIXTURE:-} != 1 ]]; then
   /usr/bin/caffeinate -i -w $$ &
@@ -126,27 +135,27 @@ if on LINKEDIN_SCAN; then
 fi
 TODAY=$(TZ="$TIMEZONE" /bin/date +%F)
 step 2700 harvest.py >>"$STATE/harvest.log" 2>&1
-case $? in
-  0)
+HARVEST=$?
+case $HARVEST in
+  0|4)
+    (( HARVEST == 0 )) || fail
     if ! step 3600 google_scan.py "$STATE/harvest-$TODAY.json" >>"$STATE/google-scan.log" 2>>"$STATE/google-scan.err.log"; then
       fail
       runlog google --failure-since "$STARTED" || runlog google --failed >>"$STATE/google-scan.err.log" 2>&1
     fi ;;
   3)
     fail
-    if ! step 3600 google_scan.py --all-known >>"$STATE/google-scan.log" 2>>"$STATE/google-scan.err.log"; then
+    if ! step 3600 google_scan.py --all-known "$STATE/harvest-$TODAY.json" >>"$STATE/google-scan.log" 2>>"$STATE/google-scan.err.log"; then
       runlog google --failure-since "$STARTED" || runlog google --failed >>"$STATE/google-scan.err.log" 2>&1
     fi ;;
-  *) fail; runlog google --failed >>"$STATE/google-scan.err.log" 2>&1 ;;
+  *)
+    fail
+    runlog google --failure-since "$STARTED" || runlog google --failed >>"$STATE/google-scan.err.log" 2>&1 ;;
 esac
 
 if ! step 3600 verify.py --budget 3000 --bucket clean --bucket check --bucket level >>"$STATE/verify.log" 2>>"$STATE/verify.err.log"; then
   fail
   runlog verification --failed >>"$STATE/verify.err.log" 2>&1
-fi
-
-if on GMAIL_CHECK; then
-  step 900 gmail_check.py >>"$STATE/gmail-check.log" 2>&1 || fail
 fi
 
 if on REPORTED_CHECK; then

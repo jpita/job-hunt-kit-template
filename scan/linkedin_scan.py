@@ -19,10 +19,12 @@ FEED_MATCH = getattr(config.S, 'LINKEDIN_FEED_MATCH', '') or (
 LANGUAGE = getattr(config.S, 'LINKEDIN_LANGUAGE', 'English')
 TEXT = ({'unknown': 'Não informada', 'partial_feed': 'Leitura parcial do feed',
          'failed': 'Falha na leitura', 'bad_link': 'Leitura parcial, link inválido',
-         'incomplete': 'LinkedIn incompleto'} if LANGUAGE == 'Portuguese' else
+         'incomplete': 'LinkedIn incompleto',
+         'drop': 'encontradas {}, execuções anteriores encontraram {}'} if LANGUAGE == 'Portuguese' else
         {'unknown': 'Not stated', 'partial_feed': 'Feed only partly read',
          'failed': 'Read failed', 'bad_link': 'Partly read, invalid link',
-         'incomplete': 'LinkedIn incomplete'})
+         'incomplete': 'LinkedIn incomplete',
+         'drop': 'found {}, earlier runs found {}'})
 SOURCES = ('linkedin_jobs', 'linkedin_feed')
 
 def load():
@@ -39,15 +41,15 @@ def read_listing(url):
 
 
 def read_jobs():
-    jobs = {}
+    jobs, errors = {}, []
     with chrome_bridge.connected():
         for search in SEARCHES:
             try:
                 jobs.update((job['url'], job) for job in read_listing(search))
             except (ValueError, chrome_bridge.Unavailable) as error:
-                return {'status': str(error), 'items': list(jobs.values())}
-    return {'status': 'ok' if jobs else 'LinkedIn Chrome search returned no jobs',
-            'items': list(jobs.values())}
+                errors.append(str(error))
+    status = '; '.join(dict.fromkeys(errors)) or ('ok' if jobs else 'LinkedIn Chrome search returned no jobs')
+    return {'status': status, 'items': list(jobs.values())}
 
 
 def read_feed():
@@ -69,7 +71,7 @@ def scan():
     feed = []
     role = re.compile(config.ROLE_GATE.pattern, re.I) if config.ROLE_GATE.pattern else None
     hidden = [re.escape(name) for name in (getattr(config.S, 'HIDE_AGGREGATORS', ()) or ()) if name]
-    skip = re.compile('|'.join([*hidden, r'hybrid', r'híbrido', r'on-site', r'on site', r'presencial', r'course', r'curso']), re.I)
+    skip = re.compile('|'.join([*hidden, r'hybrid', r'híbrido', r'on-site', r'on site', r'presencial', r'\bcourses?\b', r'\bcursos?\b']), re.I)
     remote = re.compile(r'\b(?:remote|remoto|remota|worldwide|anywhere)\b', re.I)
     for item in data['linkedin_feed']['items']:
         text = item.pop('text', item.get('evidence') or '')
@@ -117,6 +119,7 @@ def main():
         counts = {}
         data = {s:dict(status=TEXT['failed'] + ' (' + type(exc).__name__ + ')', items=[]) for s in SOURCES}
     status = {}
+    found = set()
     for source in SOURCES:
         status[source] = data[source]['status'][:150]
         for item in data[source]['items']:
@@ -135,12 +138,19 @@ def main():
                 posted=posted if re.fullmatch(r'\d{4}-\d{2}-\d{2}',posted) else '',
                 first_seen=rows.get(url,{}).get('first_seen',str(today)), last_seen=str(today),
                 pay='', closed='', alt_url='')
+            if source == 'linkedin_jobs':
+                found.add(url)
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     storage.write_json(CACHE, dict(date=str(today), status=status, rows=rows, counts=counts))
-    ok = status.get('linkedin_jobs') == 'ok'
+    problems = [f'{source}: {value}' for source, value in status.items() if value != 'ok']
+    earlier = max((run.get('found', 0) for run in runlog.load() if run.get('kind') == 'linkedin'
+                   and runlog.age_days(run.get('when'), today) in range(8)), default=0)
+    if earlier >= 10 and len(found) * 2 < earlier:
+        problems.append(TEXT['drop'].format(len(found), earlier))
+    ok = not problems
     totals = {s:sum(r['bucket']==s and r['last_seen']==str(today) for r in rows.values()) for s in SOURCES}
-    why = '' if all(v == 'ok' for v in status.values()) else status.get('linkedin_feed') or TEXT['incomplete']
-    runlog.record('linkedin', ok=ok, **totals, **counts, why='' if ok and not why else why)
+    why = '' if ok else TEXT['incomplete'] + '. ' + '; '.join(problems)
+    runlog.record('linkedin', ok=ok, **totals, **counts, found=len(found), why=why)
     print(status, totals, counts)
     return int(not ok)
 

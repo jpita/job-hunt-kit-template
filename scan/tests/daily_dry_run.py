@@ -185,7 +185,7 @@ class DailyDryRun(unittest.TestCase):
 
     def test_timeouts_preserve_pending_review_and_other_results(self):
         state, status = self.run_daily('timeouts')
-        self.assertEqual(status, 1)
+        self.assertEqual(status, 0)
         google_pending = json.loads((state / 'pending-after-google.json').read_text())
         self.assertIn('timed out', google_pending[SLOW_GOOGLE_ID]['row']['soft'][0])
         links = json.loads((state / 'link-checks.json').read_text())
@@ -199,7 +199,7 @@ class DailyDryRun(unittest.TestCase):
         html = (state / 'report.html').read_text()
         awaiting = html.partition('<details id="awaiting"')[2].partition('</details>')[0]
         self.assertIn(f'data-job-url="{SLOW_REVIEW}"', awaiting)
-        self.assertNotIn('share_email.py', (state / 'fixture-stages.jsonl').read_text())
+        self.assertIn('share_email.py', (state / 'fixture-stages.jsonl').read_text())
 
     def test_google_fallback_keeps_prior_review_when_url_is_unsupported(self):
         state, status = self.run_daily('google-fallback')

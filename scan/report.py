@@ -11,19 +11,20 @@ run, and this merges them.
 Nothing is hidden. Every job either scanner saw appears here, tagged with where
 it came from and the day it first showed up.
 """
+import functools
 import datetime, html, json, pathlib, re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 import bodies
 import compensation
-import gmail_check
 import salary_boards
 import salary_rates
 import config
 
 import judge
 import marks as feedback
+from posting_url import posting_title, posting_url
 import rank
 import review_decisions
 import rule_reports
@@ -108,16 +109,32 @@ def stale_boards(today):
     return len([g for g in gaps if g > BOARD_STALE]), max(gaps)
 
 
+SOURCE_LABELS = {"boards": "Direct board scan", "google": "Google scan", "discovery": "Board discovery",
+                 "linkedin": "LinkedIn scan", "agent_check": "Agent review", "review": "Posting review",
+                 "verification": "Job link verification", "reported": "Reported job check"}
+# A longer queue of unreviewed jobs is shown as a warning.
+BACKLOG_WARN = 50
+
+
+def health_kinds():
+    """(kind, label) for both scans and every other source that has recorded a run."""
+    off = {"report", "rejudge", "daily", "gmail"}
+    if not LINKEDIN:
+        off.add("linkedin")
+    if not REPORTED_CHECK:
+        off.add("reported")
+    ran = [r.get("kind") for r in runlog.load()]
+    kinds = dict.fromkeys(["boards", "google", *(k for k in SOURCE_LABELS if k in ran), *ran])
+    return [(k, SOURCE_LABELS.get(k) or k.replace("_", " ").capitalize())
+            for k in kinds if k and k not in off]
+
+
 def health(today):
     """One row per source: what it says, and how alarming it is."""
     items, worst = [], "ok"
     rank = {"ok": 0, "warn": 1, "bad": 2}
 
-    sources = [("boards", "Direct board scan"), ("google", "Google scan")]
-    for kind, label in (("agent_check", "Agent review"), ("verification", "Job link verification"), ("gmail", "Gmail application check")):
-        if runlog.last(kind, ok_only=False):
-            sources.append((kind, label))
-    for kind, label in sources:
+    for kind, label in health_kinds():
         ok_run = runlog.last(kind, ok_only=True, completed_only=True)
         any_run = runlog.last(kind, ok_only=False, completed_only=True)
         age = runlog.age_days(ok_run.get("when"), today)
@@ -137,7 +154,8 @@ def health(today):
         if any_run and not any_run.get("ok") and (
                 not ok_run or any_run["when"] > ok_run["when"]):
             state = "bad"
-            note = any_run.get("why") or "last attempt failed"
+            note = (f'{any_run.get("why") or "last attempt failed"} · last run '
+                    f'{any_run["when"][:16].replace("T", " ")}')
         elif kind == "boards":
             # "the scan ran today" is not "the boards are fresh": rotation
             # reads a seventh of them, so a board can be a week behind and a
@@ -157,6 +175,12 @@ def health(today):
         elif kind == "google" and ok_run.get("read_ok") is not None:
             note = (f'{ok_run["read_ok"]} of {ok_run.get("urls_in", 0)} '
                     f'job pages could be read')
+        elif kind == "agent_check" and ok_run.get("pending"):
+            note = f'{ok_run["pending"]} job(s) awaiting review'
+            if state == "ok" and ok_run["pending"] > BACKLOG_WARN:
+                state = "warn"
+        else:
+            note = ok_run.get("why") or ""
 
         items.append(dict(label=label, when=when, note=note, state=state,
                           stamp=(ok_run.get("when") or "")[:16].replace("T", " ")))
@@ -189,17 +213,43 @@ def bucket_of(hard, soft):
     return judge.bucket_for(hard, soft)
 
 
+TRACKING = re.compile(r"utm_\w+|hss_channel|gh_src|jobboardsource|lang|language|hl|ref|source", re.I)
+# These job sites read the employer name in the path without regard to case.
+ANY_CASE_HOSTS = ("jobs.ashbyhq.com", "jobs.lever.co", "jobs.smartrecruiters.com")
+
+
+def plain_url(url):
+    """One spelling of a posting link: no tracking query, suffix or slug case."""
+    parts = urlsplit(posting_url(url))
+    host = parts.netloc.lower()
+    path = parts.path
+    if host in ANY_CASE_HOSTS:
+        slug, slash, rest = path.lstrip("/").partition("/")
+        path = "/" + slug.lower() + slash + rest
+    query = parts.query
+    pairs = parse_qsl(query, keep_blank_values=True)
+    if any(TRACKING.fullmatch(key) for key, _ in pairs):
+        query = urlencode([(k, v) for k, v in pairs if not TRACKING.fullmatch(k)])
+    return parts._replace(netloc=host, path=path, query=query).geturl()
+
+
+@functools.lru_cache(maxsize=None)
 def job_identity(url):
-    """Treat Greenhouse's old and new hosts as the same posting."""
+    """Treat every spelling of one link, and both Greenhouse hosts, as one posting."""
+    url = plain_url(url)
     m = re.match(
         r"https://(?:job-)?boards(?:\.eu)?\.greenhouse\.io/([^/]+)/jobs/(\d+)(?:[/?#]|$)",
         url, re.I)
     return ("greenhouse", m.group(1).lower(), m.group(2)) if m else ("url", url)
 
 
+UNKNOWN_COMPANIES = ("", "?", "not stated", "não informada")
+
+
 def role_identity(row):
     """Use the same role boundary for duplicate display and applications."""
-    if row.get("url") and (not row["title"].strip() or row["company"].strip() in ("", "?")):
+    if row.get("url") and (not row["title"].strip()
+                           or row["company"].strip().casefold() in UNKNOWN_COMPANIES):
         return (row["url"], "")
     return (row["company"].strip().casefold(),
             " ".join(row["title"].casefold().split()))
@@ -250,9 +300,14 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
     """Merge history, saved reviews and, when requested, discovered postings."""
     marks = feedback.load()
     marks_by_job = {}
+    # A mark you made beats a filter verdict, and a newer mark beats an older one.
+    def weight(mark):
+        return (feedback.is_handled(mark), mark.get("state") != "luna_filtered",
+                mark.get("date", ""))
+
     for url, mark in marks.items():
         key = job_identity(url)
-        if key not in marks_by_job or feedback.is_handled(mark):
+        if key not in marks_by_job or weight(mark) >= weight(marks_by_job[key]):
             marks_by_job[key] = mark
     rows = {}
 
@@ -261,7 +316,8 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             hard, soft = v.get("blocked", []), v.get("check", [])
             closed = v.get("closed", "")
             rows[url] = dict(
-                company=v.get("company", "?"), src=v.get("src", ""), title=v.get("title", ""), url=url,
+                company=v.get("company", "?"), src=v.get("src", ""), url=url,
+                title=posting_title(url, v.get("title", ""), v.get("company")),
                 hard=hard, soft=soft,
                 # The board no longer lists it. That outranks every other
                 # verdict: a role you cannot apply to is not worth reviewing.
@@ -295,7 +351,7 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
                     rows[url]["first_seen"] = r["first_seen"]
             else:
                 rows[url] = dict(
-                    company=r["company"], title=r["title"], url=url,
+                    company=r["company"], title=posting_title(url, r["title"], r["company"]), url=url,
                     hard=r["hard"], soft=r["soft"], bucket=rules.canonical_bucket(r["bucket"]),
                     first_seen=r["first_seen"], sources={"google"},
                     pay=r.get("pay", ""), posted=r.get("posted", ""),
@@ -312,8 +368,10 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
     if include_verification and checks.exists():
         for url, check in json.loads(checks.read_text()).items():
             row = rows.get(url)
-            if (not row or row["closed"] or check["date"] < row["first_seen"]
-                    or (datetime.date.today() - datetime.date.fromisoformat(check["date"])).days > 7):
+            if (not row or row["closed"] or not check.get("date")
+                    or check["date"] < row["first_seen"]
+                    or (check["status"] != "closed"
+                        and (datetime.date.today() - datetime.date.fromisoformat(check["date"])).days > 7)):
                 continue
             if check["status"] == "closed":
                 review = reviews.get(review_decisions.identity(url), {})
@@ -368,6 +426,7 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             job = bodies.as_job(url, cache.get(url) or {})
             if not r["title"].strip() and job.get("title"):
                 r["title"] = job["title"]
+            r["title"] = posting_title(url, r["title"], r["company"], job.get("body"))
             if r["company"].strip() in ("", "?"):
                 host = urlsplit(url).hostname or ""
                 if host.endswith(".gupy.io"):
@@ -465,8 +524,22 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             if r["bucket"] == "clean":
                 r["bucket"] = "check"
             r["soft"].append("Check application history: previously applied at this company")
-    if gmail_check.STATE.exists() or getattr(config.S, "GMAIL_CHECK", False):
-        gmail_check.apply(rows.values(), job_identity)
+    # A posting you passed on, put up again under a new link with the same text, is the
+    # same decision. A link for another place has another location, so it stays open.
+    def text_print(url):
+        saved = cache.get(url) or {}
+        return (review_decisions.fingerprint(bodies.as_job(url, saved))
+                if (saved.get("body") or "").strip() else "")
+
+    passed = {}
+    for url, mark in marks.items():
+        row = by_job.get(job_identity(url))
+        if mark["state"] == "wont" and row and text_print(url):
+            passed.setdefault(role_identity(row), set()).add(text_print(url))
+    for r in rows.values():
+        same_role = passed.get(role_identity(r))
+        if same_role and not r["state"] and text_print(r["url"]) in same_role:
+            r.update(state="wont", bucket="handled")
     if not salary and not dashboard:
         return list(rows.values())
     rates = salary_rates.load()
@@ -511,8 +584,30 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
                 and (rank.HOME.search(r['loc']) or rank.WORLDWIDE.search(r['loc']))):
             r['soft'].insert(0, r['loc'])
             r['bucket'] = HOME_REMOTE_BUCKET
-    return [r for r in rows.values() if not r.get('source_section')
-            or r['url'] in active_sources or r.get('agent_pending') or r['bucket'] in REJECTED]
+    return one_per_posting([r for r in rows.values() if not r.get('source_section')
+                            or r['url'] in active_sources or r.get('agent_pending')
+                            or r['bucket'] in REJECTED])
+
+
+def one_per_posting(rows):
+    """Show a posting once when its sources spell the link differently."""
+    found = {}
+    for r in rows:
+        found.setdefault(job_identity(r['url']), []).append(r)
+    out = []
+    for same in found.values():
+        same.sort(key=lambda r: (not r.get('state'), r['bucket'] == 'failed', bool(r.get('agent_pending')),
+                                 'boards' not in r['sources'], len(r['url'])))
+        head = same[0]
+        if len(same) > 1:
+            head['sources'] = set().union(*(r['sources'] for r in same))
+            head['first_seen'] = min((r['first_seen'] for r in same if r['first_seen']),
+                                     default=head['first_seen'])
+            head['variants'] = [r['url'] for r in same[1:]]
+            for key in ('pay', 'salary'):
+                head[key] = head.get(key) or next((r[key] for r in same if r.get(key)), head.get(key))
+        out.append(head)
+    return out
 
 
 CSS = r"""
@@ -894,12 +989,6 @@ def render(rows, today, sections=None, aside=True):
             if r.get('agent_pending'):
                 note += (f'<span class="note said">Review pending: '
                          f'{html.escape(r.get("agent_pending_reason") or "full posting needs review")}.</span>')
-            if r.get('gmail_evidence') and r['state'] == 'applied':
-                evidence = r['gmail_evidence']
-                note += (f'<span class="note said">Applied: '
-                         f'<a href="https://mail.google.com/mail/u/0/#all/{html.escape(evidence["email_id"], quote=True)}" '
-                         f'target="_blank" rel="noopener">Gmail confirmation</a> '
-                         f'({html.escape(evidence["email_date"])}).</span>')
             if r.get("application_warning"):
                 previous = r["application_warning"]
                 note += (f'<span class="note said">Check before applying: '
@@ -997,7 +1086,10 @@ def render(rows, today, sections=None, aside=True):
     if aside:
         sections = [('awaiting', 'Awaiting review',
                      'unfinished checks · retained here until the full posting can be reviewed')] + sections
-        high = [row for row in rows if compensation.qualifies(row) and row['bucket'] not in ('other_market', 'clean', 'check', 'unclear', 'level') and row['url'] not in waiting_urls]
+        paid = {role_identity(row) for row in rows
+                if compensation.qualifies(row) and row['url'] not in waiting_urls}
+        high = [row for row in rows if role_identity(row) in paid and row['url'] not in waiting_urls
+                and row['bucket'] in ('clean', 'check', 'level') and not row.get('state')]
         high_urls = {row["url"] for row in high}
         parts.append(f'<details class="highsalary" open><summary><span class="chev">›</span>'
                      f'<span class="section-name">High salary ads</span><span>Above US${compensation.THRESHOLD:,}</span> '

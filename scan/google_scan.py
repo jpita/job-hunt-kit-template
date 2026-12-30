@@ -13,8 +13,9 @@ anything: a job first seen today is tagged NEW and sorted to the top of its
 bucket, and everything older stays listed underneath.
 
   python3 google_scan.py harvest.json
+  python3 google_scan.py --all-known [harvest.json]
 """
-import json, pathlib, re, sys, datetime, html, urllib.request, urllib.error
+import json, pathlib, re, sys, datetime, html, time, urllib.request, urllib.error
 from urllib.parse import urlsplit
 
 import config
@@ -31,6 +32,9 @@ from posting_url import posting_url
 import review_decisions
 
 HERE = config.STATE
+# Under the 3600 second step limit in daily-agent.sh, with room for one last read.
+FALLBACK_SECONDS = 3000
+SAVE_EVERY = 10
 OUT = HERE / "google-report.html"
 SEEN = HERE / "google-seen.json"
 UA = {"User-Agent": "Mozilla/5.0"}
@@ -498,7 +502,7 @@ def render(rows, queried, today):
 
 
 def read_posting(request):
-    url, (src, slug, jid) = request
+    url, (src, slug, jid), *api_only = request
     fetcher = FETCH.get(src, fetch_public)
     try:
         job = fetcher(slug, jid, url)
@@ -507,6 +511,8 @@ def read_posting(request):
         job = None
     if job and job.get('title') and job.get('body'):
         return 'live', job
+    if api_only:
+        return 'unknown', ''
     return read_page(url, slug)
 
 
@@ -514,13 +520,21 @@ def main(read_link=read_posting):
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     fallback = sys.argv[1] == "--all-known"
+    failed_searches = []
     if fallback:
         if not SEEN.exists():
             sys.exit("No Google history to refresh.")
-        urls = [r["url"] for r in json.loads(SEEN.read_text())]
+        known = sorted((r for r in json.loads(SEEN.read_text()) if not r.get("closed")),
+                       key=lambda r: r.get("checked", ""))
+        urls = []
+        if len(sys.argv) > 2 and pathlib.Path(sys.argv[2]).exists():
+            urls = json.loads(pathlib.Path(sys.argv[2]).read_text())["jobs"]
+        urls += [r["url"] for r in known]
     else:
         d = json.loads(pathlib.Path(sys.argv[1]).read_text())
         urls = d.get("jobs", d) if isinstance(d, dict) else d
+        if isinstance(d, dict):
+            failed_searches = d.get("failed_searches") or []
     urls = list(dict.fromkeys(urls))
     today = str(datetime.date.today())
     print(f"{len(urls)} job pages from Google", file=sys.stderr)
@@ -535,13 +549,37 @@ def main(read_link=read_posting):
     store = bodies.load()
     rows = []
     unverified_closed = set()
+    kept_unread = set()
+    confirmed_closed = set()
     timed_out = 0
+    left = 0
+    started = time.monotonic()
+
+    def all_rows():
+        done = {r["url"] for r in rows}
+        if fallback:
+            for r in rows:
+                r["checked"] = today
+        return rows + [r for u, r in history.items() if u not in done]
+
     for i, url in enumerate(urls, 1):
+        if fallback:
+            if time.monotonic() - started >= FALLBACK_SECONDS:
+                left = len(urls) - i + 1
+                print(f"  time budget reached: {left} known job pages left", file=sys.stderr)
+                break
+            if rows and len(rows) % SAVE_EVERY == 0:
+                storage.write_json(SEEN, all_rows(), indent=1)
+                bodies.save(store)
         previous = history.get(url, {})
         first = previous.get("first_seen", today)
         posted = previous.get("posted", "")
         p = parse(url)
         if not p:
+            if previous:
+                rows.append({**previous, "read_failed": today, "read_error": "URL shape not recognised"})
+                kept_unread.add(url)
+                continue
             rows.append(dict(company="?", title="", url=url, bucket="failed",
                              hard=[], soft=["URL shape not recognised"],
                              first_seen=first, posted=posted, pay="",
@@ -549,8 +587,9 @@ def main(read_link=read_posting):
             continue
         _, slug, _ = p
         reason = "the board API and the page both refused"
+        known_closed = bool(previous.get('closed') and previous.get('closure_evidence'))
         try:
-            state, found = read_link((url, p))
+            state, found = read_link((url, p, 'api') if known_closed else (url, p))
         except TimeoutError as error:
             timed_out += 1
             reason = str(error)
@@ -561,11 +600,20 @@ def main(read_link=read_posting):
             state, found = 'unknown', previous.get('title', '')
         if i % 25 == 0:
             print(f"  {i}/{len(urls)} checked ({timed_out} timed out)", file=sys.stderr, flush=True)
+        if known_closed and state != "live":
+            rows.append({**previous, "bucket": "closed"})
+            confirmed_closed.add(url)
+            continue
         if state != "live":
             # Keep verified closures until there is fresh live evidence.
             if state == "unknown" and previous.get("closed"):
                 rows.append({**previous, "bucket": "closed"})
                 unverified_closed.add(url)
+                continue
+            if state == "unknown" and previous:
+                rows.append({**previous, "title": previous.get("title") or found,
+                             "read_failed": today, "read_error": reason})
+                kept_unread.add(url)
                 continue
             rows.append(dict(
                 company=slug, title=found, url=url,
@@ -589,9 +637,11 @@ def main(read_link=read_posting):
 
     # A partial outage must not replace the previous history with hundreds of
     # unreadable rows or claim a successful Google scan.
-    read_ok = sum(r["bucket"] != "failed" and r["url"] not in unverified_closed
+    unread_urls = unverified_closed | kept_unread
+    read_ok = sum(r["bucket"] != "failed" and r["url"] not in unread_urls
                   for r in rows)
-    minimum = max(1, (len(urls) + 1) // 2)
+    checked = len(urls) - left - len(confirmed_closed)
+    minimum = (checked + 1) // 2 if checked or confirmed_closed else 1
     # Retain new discoveries even when an outage prevents publishing this
     # batch. The review queue also retries unchanged URLs that failed to read.
     import scan_agent_state
@@ -604,7 +654,7 @@ def main(read_link=read_posting):
             row['alt_url'] = clean
         previous = history.get(row['url'], {})
         key = scan_agent_state.identity(row['url'])
-        unread = row['bucket'] == 'failed' or row['url'] in unverified_closed
+        unread = row['bucket'] == 'failed' or row['url'] in unread_urls
         review = reviews.get(key) or {}
         if review.get('bucket') and review.get('access_status') not in ('unread', 'partial'):
             unchanged = (not row.get('closed') and row['url'] in store
@@ -613,18 +663,18 @@ def main(read_link=read_posting):
                 old = pending.get(key, {})
                 if old.get('reason') == incomplete_reason and not old.get('recheck') and old.get('status') == 'pending':
                     pending.pop(key)
-                if unread and previous:
+                if row['url'] in unverified_closed and previous:
                     rows[index] = previous
                 continue
         if row.get('closed') and previous.get('closed') and previous.get('closure_evidence'):
             continue
-        if read_ok < minimum or unread:
+        if read_ok - len(confirmed_closed) < minimum or unread:
             pending[key] = {**pending.get(key, {}), 'url': row['url'], 'status': 'pending',
                             'reason': incomplete_reason,
                             'fresh_required': True,
                             'row': {**previous, **row}}
     scan_agent_state.save(pending)
-    if read_ok < minimum:
+    if read_ok - len(confirmed_closed) < minimum:
         if store:
             bodies.save(store)
         runlog.record("google", ok=False, why=f"only {read_ok} of {len(urls)} current pages could be read",
@@ -634,9 +684,9 @@ def main(read_link=read_posting):
         return 1
 
     # Anything seen before but absent from today's search stays in the report.
-    fresh_urls = {r["url"] for r in rows}
-    carried = [r for u, r in history.items() if u not in fresh_urls]
-    rows += carried
+    judged = len(rows)
+    rows = all_rows()
+    carried = rows[judged:]
 
     storage.write_text(OUT, render(rows, len(urls), today))
     storage.write_json(SEEN, rows, indent=1)
@@ -648,9 +698,12 @@ def main(read_link=read_posting):
         print(f"  {name}: {len(items)}" + (f" ({new} new)" if new else ""))
     print(f"  {n_new} new today, {len(carried)} carried from earlier runs")
 
-    runlog.record("google", ok=True,
+    why = 'Google search was blocked. Only known jobs were refreshed.' if fallback else ''
+    if failed_searches:
+        why = f'Google search incomplete: searches {", ".join(map(str, failed_searches))} failed'
+    runlog.record("google", ok=not why, why=why,
                   urls_in=len(urls), judged=len(rows), read_ok=read_ok, timed_out=timed_out,
-                  new=n_new, carried=len(carried))
+                  new=n_new, carried=len(carried), left=left)
     print(OUT)
     return 0
 

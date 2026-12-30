@@ -31,9 +31,12 @@ DELAY = float(os.environ.get("SCAN_DELAY", "0.3"))
 # name, not its position, so editing companies.txt does not reshuffle
 # everything and leave a board unscanned for a fortnight.
 ROTATE_DAYS = 7
+# Under the 2700 second step limit in daily-agent.sh, with room to close and save.
+SLICE_SECONDS = 2100
 
 import bodies
 import judge as judging
+import review_decisions
 import runlog
 import storage
 import compensation
@@ -106,16 +109,23 @@ def lever(slug):
 SOURCES = {"ashby": ashby, "greenhouse": greenhouse, "lever": lever}
 
 
-def todays_slice(entries, day, parts=ROTATE_DAYS, never=()):
-    """The boards due today, plus any board never read before.
+def todays_slice(entries, day, parts=ROTATE_DAYS, never=(), read=None, today=None):
+    """The boards due today, plus any board never read before or that missed its last slot.
 
     A board discover.py adds would otherwise wait up to a week for its slot.
     A new board can hold the one job you want, so read it the same day.
+    A board that missed two slots in a row is not answering. It keeps its weekly slot only.
     """
     due = [e for e in entries
            if zlib.crc32(e.encode()) % parts == day % parts]
     fresh = [e for e in entries if e in never and e not in due]
-    return due + fresh
+    late = []
+    if read and today:
+        cutoff = str(today - datetime.timedelta(days=parts))
+        dead = str(today - datetime.timedelta(days=2 * parts))
+        late = sorted((e for e in entries if e not in due and e not in fresh
+                       and dead <= read.get(e, cutoff) < cutoff), key=read.get)
+    return due + fresh + late
 
 
 def boards_read():
@@ -146,8 +156,8 @@ def close_missing(seen, answered, today):
 
     Returns (closed now, reopened now).
     """
-    live_roles = {(v.get("company"), (v.get("title") or "").strip().lower())
-                  for v in seen.values() if v.get("last_seen") == today}
+    live_roles = {(v.get("company"), (v.get("title") or "").strip().lower()): url
+                  for url, v in seen.items() if v.get("last_seen") == today}
     closed, reopened = [], []
     for url, v in seen.items():
         # A row written before the source was stored falls back to the slug.
@@ -161,12 +171,12 @@ def close_missing(seen, answered, today):
                 v.pop("closure_evidence", None)
                 reopened.append(url)
             continue
-        # The same role listed again under a new URL is a move, not a closure.
-        if (v.get("company"), (v.get("title") or "").strip().lower()) in live_roles:
-            continue
         if not v.get("closed"):
             v["closed"] = today
             v["closure_evidence"] = {"current_board_read": True, "target_absent": True}
+            moved_to = live_roles.get((v.get("company"), (v.get("title") or "").strip().lower()))
+            if moved_to:
+                v["closure_evidence"]["moved_to"] = moved_to
             closed.append(url)
     return closed, reopened
 
@@ -196,7 +206,11 @@ def main():
         storage.write_json(BOARD_LOG, asked, indent=1, sort_keys=True)
         bodies.save(store)
         salary_boards.save()
+        # A review that read the posting page stays valid for the board's wording of it.
+        review_decisions.carry(replaced)
+        replaced.clear()
 
+    replaced = []
     seen = json.loads(SEEN.read_text()) if SEEN.exists() else {}
     # The text the rules read, kept so a rules change needs no new sweep.
     store = bodies.load()
@@ -214,7 +228,8 @@ def main():
     if args.slice:
         day = args.day if args.day is not None else datetime.date.today().toordinal()
         never = {e for e in entries if e not in asked}
-        entries = todays_slice(entries, day, never=never)
+        entries = todays_slice(entries, day, never=never,
+                               read=asked, today=datetime.date.today())
         extra = f", plus {len(never)} never read" if never else ""
         print(f"  rotation day {day % ROTATE_DAYS}: {len(entries)} of "
               f"{full} boards{extra}", file=sys.stderr)
@@ -228,6 +243,10 @@ def main():
                   file=sys.stderr)
             failed.append(line)
             continue
+        if args.slice and time.time() - started >= SLICE_SECONDS:
+            print(f"  time budget reached: {len(entries) - n + 1} boards left",
+                  file=sys.stderr)
+            break
         if n % 50 == 0:
             save()
         try:
@@ -252,7 +271,11 @@ def main():
             if not judging.keep(t):
                 continue
             job["country"] = job.get("country") or ""
+            before = store.get(job["url"])
             bodies.put(store, job["url"], job)
+            if before and before != store[job["url"]]:
+                replaced.append((job["url"], bodies.as_job(job["url"], before),
+                                 bodies.as_job(job["url"], store[job["url"]])))
             _, hard, soft = judging.judge(job)
             # Always re-judge: the rules change, so a stale verdict must not stick.
             prev = seen.get(job["url"])

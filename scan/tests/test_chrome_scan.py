@@ -184,6 +184,20 @@ class PostingUrlTests(unittest.TestCase):
         url = "https://acme.recruitee.com/o/qa-engineer%3Fsource%3Dx"
         self.assertEqual(posting_url.posting_url(url), "https://acme.recruitee.com/o/qa-engineer?source=x")
 
+    def test_a_link_to_the_application_form_opens_the_job_page(self):
+        for form, job in [
+                ('https://jobs.lever.co/acme/82c0eee5-2073-4529-b0d7-4bf6860db9b1/apply',
+                 'https://jobs.lever.co/acme/82c0eee5-2073-4529-b0d7-4bf6860db9b1'),
+                ('https://apply.workable.com/acme/j/F26A6BC676/apply/', 'https://apply.workable.com/acme/j/F26A6BC676'),
+                ('https://acme.breezy.hr/p/f5076aeea7a4-test-lead/apply', 'https://acme.breezy.hr/p/f5076aeea7a4-test-lead'),
+                ('https://acme.breezy.hr/p/f5076aeea7a4-test-lead/apply?source=x',
+                 'https://acme.breezy.hr/p/f5076aeea7a4-test-lead?source=x')]:
+            self.assertEqual(posting_url.posting_url(form), job)
+            self.assertEqual(posting_url.posting_url(job), job)
+        for kept in ('https://jobs.lever.co/apply', 'https://jobs.lever.co/acme/apply',
+                     'https://apply.workable.com/acme/apply/', 'https://boards.example/jobs/1/apply'):
+            self.assertEqual(posting_url.posting_url(kept), kept)
+
 
 class LinkedInTests(unittest.TestCase):
     def test_off_by_default(self):
@@ -383,6 +397,49 @@ class VerificationOrderTests(unittest.TestCase):
         full = browser_reader.greenhouse_description(page, {"http_status": 200, "body": record, "resolved_url": "api"})
         self.assertIn("x" * 700, full["body"])
 
+    def embedded(self, api, frame={'board': 'example', 'token': ''}, link='https://www.example.com/careers/job/?gh_jid=77'):
+        outer = {'resolved_url': link.split('?')[0], 'page_title': 'Job Listing', 'http_status': 200,
+                 'body': 'Careers at Example. Find your place here.', 'greenhouse_embed': frame}
+        asked = []
+        def read(url):
+            asked.append(url)
+            return outer if url == link else api
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(browser_reader, 'read_url', side_effect=read):
+            page = browser_reader.DesktopChrome(pathlib.Path(folder)).read({'url': link, 'title': 'QA Engineer'}, 0)
+        return page, asked
+
+    def test_a_company_page_with_a_greenhouse_frame_takes_the_job_text_from_the_board_record(self):
+        record = json.dumps({'id': 77, 'title': 'QA Engineer', 'location': {'name': 'Remote, Brazil'},
+                             'content': '&lt;p&gt;' + 'Test the product and report the defects. ' * 20 + '&lt;/p&gt;'})
+        api = {'http_status': 200, 'body': record, 'resolved_url': 'https://boards-api.greenhouse.io/v1/boards/example/jobs/77'}
+        page, asked = self.embedded(api)
+        self.assertEqual(asked[1], 'https://boards-api.greenhouse.io/v1/boards/example/jobs/77')
+        self.assertTrue(page['body'].startswith('QA Engineer\nRemote, Brazil\nTest the product'))
+        self.assertEqual(page['description_url'], api['resolved_url'])
+        page, asked = self.embedded(api, frame={'board': 'example', 'token': '77'}, link='https://www.example.com/careers/77')
+        self.assertEqual(asked[1], 'https://boards-api.greenhouse.io/v1/boards/example/jobs/77')
+        self.assertIn('Test the product', page['body'])
+
+    def test_a_page_keeps_its_own_text_when_the_board_record_is_not_the_job(self):
+        other = json.dumps({'id': 78, 'title': 'QA Engineer', 'content': 'x' * 700})
+        for api in ({'http_status': 200, 'body': other, 'resolved_url': 'api'},
+                    {'http_status': 404, 'body': '{"status":404,"error":"Job not found"}', 'resolved_url': 'api'},
+                    {'error': 'Chrome returned no result for this page'}):
+            page, asked = self.embedded(api)
+            self.assertEqual((len(asked), page['body']), (2, 'Careers at Example. Find your place here.'))
+        for frame, link in [(None, 'https://www.example.com/careers/job/?gh_jid=77'),
+                            ({'board': 'example', 'token': ''}, 'https://www.example.com/careers/open-positions/'),
+                            ({'board': '../x', 'token': '77'}, 'https://www.example.com/careers/77'),
+                            ({'board': 'example', 'token': '77'}, 'https://job-boards.greenhouse.io/example/jobs/77')]:
+            page, asked = self.embedded({'error': 'not asked'}, frame=frame, link=link)
+            self.assertEqual(len(asked), 1, (frame, link))
+
+    def test_the_page_script_reports_the_greenhouse_frame_of_a_page(self):
+        script = chrome_bridge.PUMP_JS
+        for part in ('greenhouse.io/embed/job_app', 'greenhouse.io/embed/job_board/js', "searchParams.get('for')",
+                     'ashby_null,greenhouse_embed}'):
+            self.assertIn(part, script)
+
     def test_the_harvest_says_when_chrome_cut_the_links_of_a_page(self):
         page = {"resolved_url": "https://careers.example/", "truncated": True, "links_total": 300,
                 "links": [{"href": "/job/1", "text": "Role"}]}
@@ -396,6 +453,29 @@ class VerificationOrderTests(unittest.TestCase):
         with mock.patch.object(verify, "LinkWorker", self.Worker), \
              mock.patch.object(verify.chrome_bridge, "ensure_pages"):
             return [row["url"] for row, _ in verify.check_rows(self.rows(10), stop_at)]
+
+    def test_the_link_check_stops_when_the_chrome_session_is_gone(self):
+        failing = set()
+
+        class Worker(self.Worker):
+            def request(_self, value):
+                if value["url"] in failing:
+                    raise OSError("link not checked: " + verify.chrome_bridge.NO_CALLS)
+                return "live", value["url"], None
+
+        def checked():
+            with mock.patch.object(verify, "LinkWorker", Worker), \
+                 mock.patch.object(verify.chrome_bridge, "ensure_pages"):
+                return list(verify.check_rows(self.rows(60), None))
+
+        failing.update(row["url"] for row in self.rows(60)[10:])
+        results = checked()
+        self.assertEqual(sum(result[0] == "live" for _, result in results), 10)
+        self.assertLessEqual(len(results), 10 + verify.CHROME_GONE_ROWS + 4)
+        self.assertLess(len(results), 60)
+        failing.clear()
+        failing.update(row["url"] for row in self.rows(60)[10:20])
+        self.assertEqual(len(checked()), 60)
 
     def test_no_new_row_starts_after_the_time_budget(self):
         self.assertEqual(len(self.checked(None)), 10)
