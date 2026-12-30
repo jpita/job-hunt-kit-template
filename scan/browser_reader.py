@@ -391,6 +391,12 @@ class Reader:
         if same_posting and (requested.hostname or '').endswith('.teamtailor.com') and page.get('http_status') == 410:
             missing = re.search(r'This position is no longer active|La oferta de empleo ya no está', body, re.I)
             explicit_removal = bool(missing)
+        # A Teamtailor board on the employer's own domain keeps the job path and answers 200.
+        if (not explicit_removal and (requested.hostname or '').endswith('.teamtailor.com')
+                and requested.path.startswith('/jobs/') and requested.path.rstrip('/') == resolved.path.rstrip('/')
+                and page.get('http_status') in (200, 410) and len(body) < 2500):
+            missing = re.search(r'(?m)^\s*This position is no longer active\s*$', body)
+            explicit_removal = bool(missing)
         if same_posting and (requested.hostname or '').endswith('.zohorecruit.com') and len(body) < 1000:
             missing = re.search(r'A postagem desta vaga não está mais disponível\.', body, re.I)
             explicit_removal = bool(missing)
@@ -429,7 +435,11 @@ class Reader:
                 and requested.path.startswith(('/job/', '/jobs/'))) or (
                 same_posting and is_linkedin(url) and requested.path.startswith('/jobs/view/')):
             missing = re.search(r'(?im)^\s*(?:Applications closed|No longer accepting applications|'
+                                r'Not currently accepting applications|'
                                 r'Inscrições encerradas|Não aceita mais candidaturas)\s*$', body[:1000])
+            if not missing and is_linkedin(url) and len(body) < 2500 and 'Unable to load the page' in body:
+                missing = re.search(r'(?m)^\s*Job id provided may not be valid or the job posting has been removed\.\s*$',
+                                    body)
             explicit_removal = bool(missing)
         if explicit_removal:
             return {'input_type': 'evidence', 'access_status': 'closed',

@@ -355,6 +355,53 @@ class GreenhouseNoPageTests(unittest.TestCase):
         self.assertEqual(asked.call_count, 0)
 
 
+class RemovalPageTests(unittest.TestCase):
+    """Pages that say the job is gone, as Chrome read them on 29-12-2026."""
+
+    def read(self, url, resolved, body, title='Job', status=200):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        reader = browser_reader.Reader(root / 'reader')
+        page = dict(id=0, url=url, resolved_url=resolved, http_status=status, page_title=title, body=body,
+                    read_at='2026-12-29T23:28:00-0300', verified_navigation=True, connected=True)
+        reader.cache[url] = dict(page=page, metadata=dict(id=0, readable=True, title=title, loc=''), audit=str(root))
+        (root / 'audit').mkdir()
+        return reader.source(dict(url=url, company='example', title='QA Engineer'), root / 'audit')
+
+    def test_a_teamtailor_job_on_the_employers_own_domain_says_it_is_no_longer_active(self):
+        job = 'https://example.teamtailor.com/jobs/8182269-senior-qa-engineer'
+        own = 'https://careers.example.com/jobs/8182269-senior-qa-engineer'
+        gone = ('Skip to main content\nCAREER MENU\nSenior Quality Engineer\nThis position is no longer active\n\n'
+                'Either the position was filled, or the ad has expired.\n')
+        source = self.read(job, own, gone)
+        self.assertEqual((source['access_status'], source['closure_evidence']['quote'].strip()),
+                         ('closed', 'This position is no longer active'))
+        live = 'Senior Quality Engineer\n' + 'Test the product and report the defects you find. ' * 30
+        self.assertEqual(self.read(job, own, live)['access_status'], 'live')
+        with self.assertRaises(ValueError):
+            self.read(job, 'https://careers.example.com/jobs', gone)
+        quoted = live + '\nThis position is no longer active\n' + 'More text about the team. ' * 60
+        self.assertEqual(self.read(job, own, quoted)['access_status'], 'live')
+
+    def test_a_linkedin_job_that_takes_no_applications_or_is_removed_is_closed(self):
+        job = 'https://www.linkedin.com/jobs/view/4471811024/'
+        paused = ('QA Test Engineer\nSão Paulo, Brazil · Reposted 1 week ago\n\nHybrid\nFull-time\n\n'
+                  'Not currently accepting applications\n\n' + 'About the job. Test the product. ' * 80)
+        source = self.read(job, job, paused)
+        self.assertEqual((source['access_status'], source['closure_evidence']['quote'].strip()),
+                         ('closed', 'Not currently accepting applications'))
+        removed = ('Home\nJobs\n\nUnable to load the page\n\n'
+                   'Job id provided may not be valid or the job posting has been removed.\n\nGo to Jobs\n')
+        source = self.read(job, job, removed, title='Jobs | LinkedIn')
+        self.assertEqual(source['access_status'], 'closed')
+        self.assertIn('the job posting has been removed', source['closure_evidence']['quote'])
+        self.assertEqual(self.read(job, job, 'QA Test Engineer\n' + 'About the job. Test the product. ' * 80)['access_status'],
+                         'live')
+        long_page = removed + 'About the job. Test the product. ' * 120
+        self.assertEqual(self.read(job, job, long_page)['access_status'], 'live')
+
+
 class RipplingJobListTests(unittest.TestCase):
     """A Rippling job link that opens the employer's job list is a removed posting."""
     JOB = 'https://ats.rippling.com/example-careers/jobs/885d1896-3610-428a-b008-9dcadfbbcc48'
