@@ -99,7 +99,8 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - A closed link check stays until a later check reads the job as live. A live check expires after 7 days.
 - `scan.py --slice` also reads boards not read for over 7 days. It starts no new board after 2100 s.
 - The posting review also queues every open, unmarked job with no saved review.
-- Jobs with no review go first, newest first. Every fourth review goes to the job that waited longest. A conflicting review is saved as Worth a glance.
+- Queue order: jobs that no rule excludes, then jobs not from an aggregator, then jobs with no saved review, then jobs with fewer page reads, then open jobs. In each group, newest first.
+- Every fourth review goes to the job that waited longest. A conflicting review is saved as Worth a glance.
 
 ## Failed steps
 
