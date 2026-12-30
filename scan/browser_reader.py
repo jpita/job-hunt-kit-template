@@ -378,6 +378,10 @@ class Reader:
             if same_posting and requested.hostname == 'jobs.ashbyhq.com' and not explicit_removal:
                 missing = re.search(r'The page you requested was not found', body, re.I)
                 explicit_removal = bool(missing)
+            if (same_posting and requested.hostname == 'careers.airbnb.com'
+                    and re.fullmatch(r'/positions/\d+/?', requested.path)):
+                missing = re.search(r"We can't seem to find the page you're looking for\.", body)
+                explicit_removal = bool(missing and 'Error code: 404' in body)
             if host(requested.hostname) == host(resolved.hostname) == 'job-boards.greenhouse.io':
                 company = requested.path.strip('/').split('/')[0]
                 missing = re.search(r'The job board you were viewing is no longer active\.', body, re.I)

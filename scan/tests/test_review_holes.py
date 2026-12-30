@@ -384,6 +384,18 @@ class RemovalPageTests(unittest.TestCase):
         quoted = live + '\nThis position is no longer active\n' + 'More text about the team. ' * 60
         self.assertEqual(self.read(job, own, quoted)['access_status'], 'live')
 
+    def test_an_airbnb_job_page_that_answers_404_is_a_removed_job(self):
+        job = 'https://careers.airbnb.com/positions/8220091'
+        gone = ("Careers\nSearch\nOops!\nWe can't seem to find the page you're looking for.\nError code: 404\n\n"
+                'Here are some helpful links instead:\nHome\nSearch\nHelp\n')
+        source = self.read(job, job + '/', gone, title='Page not found - Careers at Airbnb', status=404)
+        self.assertEqual(source['access_status'], 'closed')
+        self.assertIn("can't seem to find the page", source['closure_evidence']['quote'])
+        with self.assertRaises(ValueError):
+            self.read(job, job + '/', gone, title='Page not found - Careers at Airbnb', status=500)
+        with self.assertRaises(ValueError):
+            self.read(job, 'https://careers.airbnb.com/positions/', gone, title='Page not found', status=404)
+
     def test_a_linkedin_job_that_takes_no_applications_or_is_removed_is_closed(self):
         job = 'https://www.linkedin.com/jobs/view/4471811024/'
         paused = ('QA Test Engineer\nSão Paulo, Brazil · Reposted 1 week ago\n\nHybrid\nFull-time\n\n'

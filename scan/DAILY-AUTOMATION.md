@@ -37,6 +37,8 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - The Chrome session reads a page that redirects to another site. It ran no script on such a page in the review step of 29-12-2026, 22:23 BRT, and the page got no result.
 - A page that the model reads as not the full posting is closed when the company board proves the job is removed. If not, the job stays queued.
 - A Teamtailor job on the employer's own domain is removed when the same job path says `This position is no longer active`. A LinkedIn job is closed when the page says `Not currently accepting applications`, or `Job id provided may not be valid or the job posting has been removed.` on a short page.
+- A job whose page Chrome read 3 times with no full posting, and with no proof of closure, goes to `Worth a glance` with the reason `The page did not show the full posting in 3 reads.` It leaves the queue.
+- An Airbnb job page that answers 404 with `We can't seem to find the page you're looking for.` is a removed job.
 - A Greenhouse link that gives Chrome no page is closed when the company board no longer lists the job and its record returns 404 or 410. If not, the job stays queued.
 - A Lever, Workable or Breezy link that ends in `/apply` is the application form. Chrome opens the job page above it.
 - A failed review asks Chrome for one screenshot of the job page. Chrome opens the page again and the review step saves the picture as `screenshot.jpg` in the audit folder of the job, with `screenshot.json`.
