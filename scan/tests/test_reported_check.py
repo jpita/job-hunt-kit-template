@@ -136,6 +136,29 @@ class PersistenceTests(unittest.TestCase):
         self.assertIn(rules.NOT_QA_REASON, json.loads(report.BOARD.read_text())[URL]["check"])
         self.assertEqual(json.loads(report.GOOGLE.read_text())[0]["bucket"], "notqa")
 
+    def test_a_check_where_most_jobs_were_not_read_fails(self):
+        def run(unread, total):
+            items = [dict(self.item, url=URL[:-1] + str(n)) for n in range(total)]
+            rule_reports.save(items)
+            job = dict(title="Senior QA Engineer", loc="Brazil", remote=True, body="Test software.")
+            states = {item["url"]: ("unknown", None) if n < unread else ("live", job)
+                      for n, item in enumerate(items)}
+            with mock.patch.object(checks, "read", side_effect=lambda row: states[row["url"]]), \
+                 mock.patch.object(checks, "apply_results"), mock.patch("builtins.print"), \
+                 mock.patch.object(checks, "ENABLED", True), mock.patch.object(checks, "HERE", report.BOARD.parent), \
+                 mock.patch.object(sys, "argv", ["reported_check.py"]), \
+                 mock.patch.object(runlog, "record") as record:
+                return checks.main(), record.call_args.kwargs
+
+        code, record = run(3, 4)
+        self.assertEqual((code, record["ok"], record["unread"]), (1, False, 3))
+        self.assertEqual(record["why"], "3 of 4 reported jobs could not be read")
+        code, record = run(2, 4)
+        self.assertEqual((code, record["ok"]), (0, True))
+        self.assertNotIn("why", record)
+        # Under 3 unread jobs, the step does not fail.
+        self.assertEqual(run(2, 2)[0], 0)
+
     def test_dry_run_leaves_files_untouched(self):
         paths = [report.BOARD, report.GOOGLE, rule_reports.F]
         before = [p.read_bytes() for p in paths]

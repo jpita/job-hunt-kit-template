@@ -164,7 +164,7 @@ fi
 if on REPORTED_CHECK; then
   if ! step 2700 reported_check.py >>"$STATE/reported-check.log" 2>>"$STATE/reported-check.err.log"; then
     fail
-    runlog reported --failed >>"$STATE/reported-check.err.log" 2>&1
+    runlog reported --failure-since "$STARTED" || runlog reported --failed >>"$STATE/reported-check.err.log" 2>&1
   fi
 fi
 

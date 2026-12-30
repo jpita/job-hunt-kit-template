@@ -67,11 +67,11 @@ class BoardScanExitTests(unittest.TestCase):
 class DailyScriptTests(unittest.TestCase):
     def test_a_failed_step_keeps_the_reason_that_the_step_recorded(self):
         text = (SCAN / "daily-agent.sh").read_text()
-        for kind in ("verification", "boards", "google", "discovery"):
+        for kind in ("verification", "reported", "boards", "google", "discovery"):
             with self.subTest(kind=kind):
                 self.assertIn(f'runlog {kind} --failure-since "$STARTED" || runlog {kind} --failed', text)
                 self.assertNotIn(f"fail\n  runlog {kind} --failed", text)
-        for script in ("verify.py", "scan.py"):
+        for script in ("verify.py", "scan.py", "reported_check.py"):
             self.assertIn("sys.exit(main())", (SCAN / script).read_text())
 
 
