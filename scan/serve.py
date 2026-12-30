@@ -166,7 +166,6 @@ def restart_on_new_code(now=None):
     if not changed:
         return False
     now = time.time_ns() if now is None else now
-    stamp = f"{datetime.datetime.now():%H:%M:%S}"
     if max(f.stat().st_mtime_ns for f in changed) > now - CODE_SETTLE_SECONDS * 10**9:
         return False
     for file in changed:
@@ -176,14 +175,16 @@ def restart_on_new_code(now=None):
             key = (file, file.stat().st_mtime_ns if file.exists() else 0)
             if key not in _code_refused:
                 _code_refused.add(key)
-                print(f"{stamp} {file.name} changed and does not compile, no restart: {error}", flush=True)
+                print(f"{datetime.datetime.now():%H:%M:%S} {file.name} changed and does not compile, "
+                      f"no restart: {error}", flush=True)
             return False
     args = list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])
     if "--no-open" not in args:
         args.append("--no-open")
     # No mark and no report is half written when the process is replaced.
     with _mark_lock, _build_lock:
-        print(f"{stamp} code changed ({', '.join(f.name for f in changed)}). Starting again.", flush=True)
+        print(f"{datetime.datetime.now():%H:%M:%S} code changed ({', '.join(f.name for f in changed)}). "
+              f"Starting again.", flush=True)
         os.execv(sys.executable, [sys.executable, *args[1:]])
     return True
 
