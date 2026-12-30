@@ -857,6 +857,42 @@ class StalledSessionTests(Profile):
         self.assertEqual(seen[0], str(launched[0]))
         self.assertEqual(seen[-1], str(launched[-1]))
 
+    def test_a_google_or_linkedin_session_is_replaced_after_a_page_with_no_result(self):
+        first = self.folder()
+        (first / 'stopped').write_text(chrome_bridge.NO_REPLY)
+        halted, launched = [], []
+
+        def launch(discovery):
+            directory = self.root / f'found-{len(launched)}'
+            directory.mkdir()
+            launched.append((directory, discovery))
+            os.environ[chrome_bridge.DIRECTORY] = str(directory)
+            os.environ[chrome_bridge.MODE] = 'discovery'
+            return {'directory': directory}
+
+        env = mock.patch.dict(os.environ, {chrome_bridge.DIRECTORY: str(first), chrome_bridge.MODE: 'discovery'})
+        env.start()
+        self.addCleanup(env.stop)
+        for name, value in (('_FOUND', {'directory': first}), ('_RESTARTED', 0), ('_launch', launch),
+                            ('_halt', lambda session, grace=None: halted.append((session['directory'], grace)))):
+            patch = mock.patch.object(chrome_bridge, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop('JOBKIT_PAGE_FIXTURE', None)
+        with mock.patch.object(sys, 'stderr', io.StringIO()):
+            chrome_bridge.keep_discovery()
+            chrome_bridge.keep_discovery()
+        self.assertEqual(halted, [(first, chrome_bridge.RESTART_GRACE)])
+        self.assertEqual(launched, [(self.root / 'found-0', True)])
+        self.assertEqual(os.environ[chrome_bridge.DIRECTORY], str(launched[0][0]))
+        # A reason that ends the run starts no new session.
+        (launched[0][0] / 'stopped').write_text(chrome_bridge.NO_LOGIN)
+        chrome_bridge.keep_discovery()
+        self.assertEqual(len(launched), 1)
+        with self.assertRaises(chrome_bridge.Unavailable) as failure:
+            chrome_bridge.read('https://www.google.com/search?q=qa')
+        self.assertEqual(str(failure.exception), chrome_bridge.NO_LOGIN)
+
     def test_a_healthy_session_is_kept(self):
         directory = self.folder()
         env = mock.patch.dict(os.environ, {chrome_bridge.DIRECTORY: str(directory), chrome_bridge.MODE: 'pages'})

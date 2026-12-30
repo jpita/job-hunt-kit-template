@@ -37,6 +37,8 @@ MODE = 'JOBKIT_CHROME_MODE'
 # A dispatched page must answer within this many seconds.
 TIMEOUT = 120
 _OWNED = None
+# The Google or LinkedIn session that connected() opened in this process.
+_FOUND = None
 _RESTARTED = 0
 _LOCK = threading.Lock()
 # The Claude session must ask for work at least this often.
@@ -213,11 +215,28 @@ def connected():
         else:
             yield
             return
-    session = _launch(True)
+    global _FOUND
+    _FOUND = _launch(True)
     try:
         yield
     finally:
-        _halt(session)
+        session, _FOUND = _FOUND, None
+        if session is not None:
+            _halt(session)
+
+
+def keep_discovery():
+    """Replace the Google or LinkedIn session after a page that gave no result, so the next page is read."""
+    global _FOUND, _RESTARTED
+    with _LOCK:
+        if _FOUND is None or _RESTARTED >= RESTARTS or not stalled(_FOUND['directory']):
+            return
+        session, _FOUND = _FOUND, None
+        _RESTARTED += 1
+        print(f'Chrome session stalled. Starting a new one ({_RESTARTED} of {RESTARTS}).',
+              file=sys.stderr, flush=True)
+        _halt(session, RESTART_GRACE)
+        _FOUND = _launch(True)
 
 
 def _age(path):
@@ -255,6 +274,7 @@ def read(url):
     fixture = os.environ.get('JOBKIT_PAGE_FIXTURE')
     if fixture:
         return _fixture_page(fixture, url)
+    keep_discovery()
     if not enabled():
         ensure_pages()
     path = Path(os.environ[DIRECTORY])
