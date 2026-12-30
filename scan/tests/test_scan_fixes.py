@@ -154,6 +154,33 @@ class ReviewLimitTests(StateTests):
         self.assertEqual((last["ok"], last["pending"]), (False, 2))
         self.assertIn("codex reached its usage limit", last["why"])
 
+    def review_with_failures(self, jobs, bad):
+        """Review `jobs` postings where the model gives no usable answer for the numbers in `bad`."""
+        self.board(**{f"job{n}": {} for n in range(jobs)})
+        cache = {}
+        for n in range(jobs):
+            bodies.put(cache, URL + str(n), {"title": f"Senior QA Engineer {n}", "body": "Remote from Brazil."})
+        bodies.save(cache)
+
+        def assess(request):
+            if int(request["job"]["url"][len(URL):]) in bad:
+                return {"error": "The model gave no usable answer."}
+            return {"decision": {"bucket": "clean", "reason": "Fits"}}
+
+        with mock.patch.dict(sys.modules, report=report, page_read=page_read), mock.patch("sys.stderr"):
+            return agent.review_queue(assess), runlog.last("review", ok_only=False)
+
+    def test_one_failed_review_waits_and_does_not_fail_the_step(self):
+        code, last = self.review_with_failures(4, {1})
+        self.assertEqual((code, last["ok"], last["reviewed"], last["pending"]), (0, True, 3, 1))
+        self.assertEqual(last["why"], "1 job(s) awaiting review")
+
+    def test_three_failed_reviews_that_outnumber_the_finished_ones_fail_the_step(self):
+        code, last = self.review_with_failures(5, {0, 1, 2})
+        self.assertEqual((code, last["ok"], last["pending"]), (1, False, 3))
+        code, last = self.review_with_failures(8, {0, 1, 2})
+        self.assertEqual((code, last["ok"], last["pending"]), (0, True, 3))
+
     def test_a_limit_without_another_cli_pauses_the_run(self):
         self.assertEqual(self.run_review({"claude"}, installed=False), 1)
         self.assertEqual(self.calls, ["claude"])

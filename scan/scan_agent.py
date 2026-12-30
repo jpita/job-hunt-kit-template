@@ -1110,7 +1110,7 @@ def review_queue(assess, *, switch=True):
     cache = bodies.load()
     results = json.loads(REVIEWS.read_text()) if REVIEWS.exists() else {}
     queue = []
-    pending = reviewed = timed_out = 0
+    pending = reviewed = timed_out = failed = 0
     paused = ''
     for row in report.load(include_reviews=False):
         url = row["url"]
@@ -1151,17 +1151,22 @@ def review_queue(assess, *, switch=True):
             reviewed += 1
         except TimeoutError:
             pending += 1
+            failed += 1
             timed_out += 1
             reason = f'Posting review timed out after {REVIEW_TIMEOUT_SECONDS} seconds.'
             results[url].update(failure='timeout', reason=reason)
             print(f'Review pending for {url}: {reason}', file=sys.stderr)
         except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
             pending += 1
+            failed += 1
             print(f"Review pending for {url}: {type(exc).__name__}", file=sys.stderr)
         storage.write_json(REVIEWS, results)
-    runlog.record("review", ok=not pending, reviewed=reviewed, pending=pending, timed_out=timed_out,
-                  **({"why": paused} if paused else {}))
-    return int(bool(pending))
+    # The same rule as the agent review: a few failed reviews wait for the next run and do not fail the step.
+    step_failed = bool(paused) or failed >= max(3, reviewed + 1)
+    why = paused or (f'{pending} job(s) awaiting review' if pending else '')
+    runlog.record("review", ok=not step_failed, reviewed=reviewed, pending=pending, timed_out=timed_out,
+                  **({"why": why} if why else {}))
+    return int(step_failed)
 
 
 def review_in_worker(request):
