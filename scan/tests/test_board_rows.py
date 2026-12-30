@@ -41,6 +41,7 @@ class BoardReadTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
         self.seen = self.root / "board-seen.json"
+        self.gone = self.root / "boards-gone.json"
 
     def read_boards(self, boards):
         """Run the board scan. A board answers with its list of jobs, or with an HTTP status number."""
@@ -53,7 +54,7 @@ class BoardReadTests(unittest.TestCase):
         companies = self.root / "companies.txt"
         companies.write_text("".join(f"lever:{slug}\n" for slug in boards))
         with mock.patch.multiple(scan, SEEN=self.seen, BOARD_LOG=self.root / "boards-read.json",
-                                 COMPANIES=companies, DELAY=0), \
+                                 BOARDS_GONE=self.gone, COMPANIES=companies, DELAY=0), \
              mock.patch.object(scan.urllib.request, "urlopen", side_effect=answer), \
              mock.patch.object(scan.salary_rates, "refresh"), mock.patch.object(scan.salary_boards, "observe"), \
              mock.patch.object(scan.salary_boards, "save"), \
@@ -62,6 +63,43 @@ class BoardReadTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             scan.main()
         return json.loads(self.seen.read_text())
+
+    def test_a_board_that_answers_404_for_7_days_closes_its_rows(self):
+        url = link("gone", 1)
+        self.seen.write_text(json.dumps({url: row("gone", DAY(20)), link("live", 1): row("live", DAY(7))}))
+        boards = {"gone": 404, "live": [posting("live", 1)]}
+        # The first 404 is recorded. The rows stay open.
+        rows = self.read_boards(boards)
+        self.assertNotIn("closed", rows[url])
+        self.assertEqual(json.loads(self.gone.read_text()), {"lever:gone": str(TODAY)})
+        # 6 days of 404 are not enough.
+        self.gone.write_text(json.dumps({"lever:gone": DAY(6)}))
+        self.assertNotIn("closed", self.read_boards(boards)[url])
+        self.gone.write_text(json.dumps({"lever:gone": DAY(7)}))
+        rows = self.read_boards(boards)
+        self.assertEqual(rows[url]["closed"], str(TODAY))
+        self.assertEqual(rows[url]["closure_evidence"],
+                         {"board_not_found": True, "since": DAY(7), "proof": f"board answers 404 since {DAY(7)}"})
+        self.assertNotIn("closed", rows[link("live", 1)])
+
+    def test_the_rows_open_again_when_the_board_answers(self):
+        url = link("gone", 1)
+        closed = dict(row("gone", DAY(20)), closed=DAY(1),
+                      closure_evidence={"board_not_found": True, "since": DAY(8)})
+        self.seen.write_text(json.dumps({url: closed}))
+        self.gone.write_text(json.dumps({"lever:gone": DAY(8)}))
+        rows = self.read_boards({"gone": [posting("gone", 1)]})
+        self.assertNotIn("closed", rows[url])
+        self.assertNotIn("closure_evidence", rows[url])
+        self.assertEqual(json.loads(self.gone.read_text()), {})
+
+    def test_a_board_error_that_is_not_404_closes_nothing(self):
+        url = link("down", 1)
+        self.seen.write_text(json.dumps({url: row("down", DAY(20))}))
+        self.gone.write_text(json.dumps({"lever:down": DAY(9)}))
+        rows = self.read_boards({"down": 503})
+        self.assertNotIn("closed", rows[url])
+        self.assertEqual(json.loads(self.gone.read_text()), {"lever:down": DAY(9)})
 
     def test_a_listed_job_whose_title_left_the_role_filter_is_not_called_absent(self):
         listed, absent = link("example", 1), link("example", 2)

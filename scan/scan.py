@@ -14,6 +14,9 @@ import rules
 HERE = config.STATE
 SEEN = HERE / "board-seen.json"
 BOARD_LOG = HERE / "boards-read.json"
+BOARDS_GONE = HERE / "boards-gone.json"
+# A board that answers 404 on two reads this many days apart has its open postings closed.
+GONE_DAYS = 7
 COMPANIES = config.COMPANIES
 UA = {"User-Agent": "Mozilla/5.0"}
 
@@ -56,12 +59,18 @@ def posted_date(value):
             value / 1000, datetime.timezone.utc).date())
     return str(value)[:10]
 
+# The links that answered 404 in the read of the current board.
+NOT_FOUND = set()
+
+
 def get(url):
     time.sleep(DELAY)
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=25) as r:
             return json.load(r)
     except Exception as e:
+        if isinstance(e, urllib.error.HTTPError) and e.code == 404:
+            NOT_FOUND.add(url)
         print(f"  ! {url} -> {e}", file=sys.stderr)
         return None
 
@@ -143,6 +152,34 @@ def boards_read():
         return {}
 
 
+def gone_boards():
+    """"source:slug" -> the first day the board answered 404, with no answer since."""
+    try:
+        return json.loads(BOARDS_GONE.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def close_gone_boards(seen, not_found, gone, today):
+    """Close the open postings of a board that answered 404 today and GONE_DAYS or more days ago.
+
+    They open again when the board answers and lists them: close_missing does that.
+    """
+    closed = []
+    for url, v in seen.items():
+        board = f'{v.get("src")}:{v.get("company")}'
+        since = gone.get(board)
+        if v.get("closed") or board not in not_found or not since:
+            continue
+        if (datetime.date.fromisoformat(today) - datetime.date.fromisoformat(since)).days < GONE_DAYS:
+            continue
+        v["closed"] = today
+        v["closure_evidence"] = {"board_not_found": True, "since": since,
+                                 "proof": f"board answers 404 since {since}"}
+        closed.append(url)
+    return closed
+
+
 def close_missing(seen, answered, today, off_role=None):
     """Mark every posting whose board answered but which it no longer lists.
 
@@ -210,6 +247,7 @@ def main():
         """
         storage.write_json(SEEN, seen, indent=1)
         storage.write_json(BOARD_LOG, asked, indent=1, sort_keys=True)
+        storage.write_json(BOARDS_GONE, gone, indent=1, sort_keys=True)
         bodies.save(store)
         salary_boards.save()
         # A review that read the posting page stays valid for the board's wording of it.
@@ -223,7 +261,7 @@ def main():
     today = str(datetime.date.today())
     fresh, blocked = [], 0
     answered, failed = set(), []
-    off_role = {}
+    gone, not_found, off_role = gone_boards(), set(), {}
     entries = [l.strip() for l in COMPANIES.read_text().splitlines()
                if l.strip() and not l.strip().startswith("#")]
     full = len(entries)
@@ -256,12 +294,16 @@ def main():
             break
         if n % 50 == 0:
             save()
+        NOT_FOUND.clear()
         try:
             jobs = SOURCES[src](slug)
         except Exception as e:
             # One board's bad payload must not end the run.
             print(f"  ! {src}:{slug} -> {e}", file=sys.stderr)
             jobs = None
+        if jobs is None and NOT_FOUND:
+            gone.setdefault(f"{src}:{slug}", today)
+            not_found.add(f"{src}:{slug}")
         # None means the board did not answer. Its postings keep their old
         # verdict and are never called closed on the strength of a failure.
         if jobs is None:
@@ -269,6 +311,7 @@ def main():
             failed.append(f"{src}:{slug}")
             continue
         answered.add((src, slug))
+        gone.pop(f"{src}:{slug}", None)
         salary_boards.observe(line, jobs)
         asked[f"{src}:{slug}"] = today
         for job in jobs:
@@ -308,6 +351,7 @@ def main():
             fresh.append(job)
 
     closed, reopened = close_missing(seen, answered, today, off_role)
+    closed += close_gone_boards(seen, not_found, gone, today)
     save()
 
     if fresh:
