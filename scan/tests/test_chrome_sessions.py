@@ -451,6 +451,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual((saved['screenshot'], saved['resolved_url'], saved['page_title'], saved['http_status']),
                          ('QUJD', 'https://jobs.lever.co/example', 'All jobs', 200))
         self.assertNotIn('body', saved)
+        self.assertRegex(saved['taken_at'], r'^20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}$')
         self.assertIsNone(queue.current)
 
     def test_a_screenshot_request_with_no_picture_is_answered_and_the_queue_moves_on(self):

@@ -527,17 +527,17 @@ def share_with_waiting(first, waiting, share=4):
     return order
 
 
-def save_shots(shots, each=45, most=180):
-    """Save the screenshot Chrome took of each failed page. Wait a short time for the last ones."""
+def save_shots(shots, each=45, most=180, wait=True):
+    """Save the screenshot Chrome took of each failed page. With wait, give the last ones a short time."""
     deadline = time.monotonic() + min(most, each * len(shots))
     while shots:
-        late = time.monotonic() >= deadline
+        late = wait and time.monotonic() >= deadline
         for audit, key in list(shots.items()):
             answer = chrome_bridge.shot(key) or (late and {'error': 'Chrome did not take the screenshot in time'})
             if not answer:
                 continue
             del shots[audit]
-            note = {'taken_at': runlog.now(), 'url': answer.get('url', ''),
+            note = {'taken_at': answer.get('taken_at') or runlog.now(), 'url': answer.get('url', ''),
                     'resolved_url': answer.get('resolved_url', ''), 'page_title': answer.get('page_title', '')}
             try:
                 picture = base64.b64decode(answer['screenshot'], validate=True)
@@ -546,6 +546,8 @@ def save_shots(shots, each=45, most=180):
             except (KeyError, TypeError, ValueError, OSError):
                 note['error'] = str(answer.get('error') or 'Chrome returned no picture')[:160]
             storage.write_json(audit / 'screenshot.json', note, indent=2)
+        if not wait:
+            return
         if shots:
             time.sleep(0.5)
 
@@ -722,7 +724,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     browser_attempts = 0
     model, effort, paused_reason = MODEL, EFFORT, ''
     ahead, pool = {}, ThreadPoolExecutor(max_workers=AHEAD)
-    shots = {}
+    shots, shot_keys = {}, {}
 
     def open_row(key):
         row = rows.get(key)
@@ -745,9 +747,12 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     def keep_failure(key, audit):
         storage.write_json(audit / 'failure.json', pending[key], indent=2)
         row = use_browser and browser_limit == math.inf and rows.get(key)
-        shot = row and browser_reader.ask_shot(row)
-        if shot:
-            shots[audit] = shot
+        if not row:
+            return
+        page = browser_reader.page_url(row)
+        shot_keys[page] = shot_keys.get(page) or browser_reader.ask_shot(row)
+        if shot_keys[page]:
+            shots[audit] = shot_keys[page]
 
     def review_ahead(position):
         for later in targets[position:limit][:AHEAD]:
@@ -792,6 +797,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 pending[key]['last_browser_attempt'] = runlog.now()
                 scan_agent_state.save(pending)
             excluded = None
+            save_shots(shots, wait=False)
             review_ahead(number - 1)
             page_ahead(number - 1)
             if saved_text:

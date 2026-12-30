@@ -578,11 +578,11 @@ class DailyConfirmationTests(unittest.TestCase):
         order = ['page' if call.args[0] in pages else 'saved' for call in saved.call_args_list]
         self.assertEqual(order, ['page', 'saved', 'saved', 'saved', 'saved', 'page', 'saved'])
 
-    def failed_reviews(self, shot, **options):
-        """Two jobs, and the review of job 2 fails after Chrome read its page."""
+    def failed_reviews(self, shot, numbers=(1, 2), failing=('2',), **options):
+        """Jobs whose pages Chrome read. The review of each failing job fails."""
         import browser_reader
         jobs = [self.posting(number, title=f'Senior QA Engineer, group {number}',
-                             body=self.TEXT + f'\nYou join group {number}.') for number in (1, 2)]
+                             body=self.TEXT + f'\nYou join group {number}.') for number in numbers]
         agent.snapshot(self.before)
         self.board_read(*jobs)
         def read(row, *_arguments, **_options):
@@ -591,7 +591,7 @@ class DailyConfirmationTests(unittest.TestCase):
                     'job': dict(url=row['url'], title=row['title'], company='example', loc='', country='',
                                 remote=True, body=self.page(row))}
         def review(source, *_):
-            if source['job']['url'].endswith('2'):
+            if source['job']['url'].endswith(failing):
                 raise ValueError('Could not read the full posting; retained for browser review and retry.')
             return self.output(source)
         with mock.patch.object(browser_reader, 'ask_ahead'), \
@@ -605,7 +605,7 @@ class DailyConfirmationTests(unittest.TestCase):
 
     def test_a_failed_review_keeps_a_screenshot_of_its_page_and_a_list_entry(self):
         answers = iter([None, {'url': 'asked', 'resolved_url': 'https://jobs.lever.co/example', 'page_title': 'All jobs',
-                               'screenshot': 'QUJD', 'media_type': 'image/jpeg'}])
+                               'screenshot': 'QUJD', 'media_type': 'image/jpeg', 'taken_at': '2026-12-29T22:30:00-0300'}])
         result, asked, taken, url = self.failed_reviews(lambda key: next(answers))
         self.assertEqual((result['reviewed'], result['failed']), (1, 1))
         self.assertEqual([call.args[0]['url'] for call in asked.call_args_list], [url])
@@ -615,8 +615,8 @@ class DailyConfirmationTests(unittest.TestCase):
         listed = json.loads((self.before.parent / 'failures.json').read_text())
         self.assertEqual(len(listed), 1)
         entry = listed[0]
-        self.assertEqual((entry['url'], entry['status'], entry['screenshot_url']),
-                         (url, 'failed', 'https://jobs.lever.co/example'))
+        self.assertEqual((entry['url'], entry['status'], entry['screenshot_url'], entry['screenshot_at']),
+                         (url, 'failed', 'https://jobs.lever.co/example', '2026-12-29T22:30:00-0300'))
         self.assertIn('Could not read the full posting', entry['reason'])
         self.assertEqual((self.before.parent / entry['screenshot']).read_bytes(), b'ABC')
         text = page.read_text()
@@ -629,6 +629,23 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual((entry['url'], entry['screenshot'], entry['screenshot_note']),
                          (url, '', 'Chrome returned no result for this page'))
         self.assertIn('No screenshot. Chrome returned no result for this page', pathlib.Path(result['failure_list']).read_text())
+
+    def test_a_screenshot_is_saved_during_the_step_and_two_jobs_on_one_page_share_it(self):
+        import browser_reader
+        folders = []
+        def shot(key):
+            folders.append(len(list(self.before.parent.glob('reviews/*/screenshot.json'))))
+            return {'screenshot': 'QUJD', 'media_type': 'image/png'}
+        with mock.patch.object(browser_reader, 'page_url', return_value='https://jobs.lever.co/example/list'):
+            result, asked, _, _ = self.failed_reviews(shot, numbers=(1, 2, 3), failing=('1', '2'))
+        self.assertEqual((result['reviewed'], result['failed'], asked.call_count), (1, 2, 1))
+        self.assertEqual(folders, [0, 1])
+        listed = json.loads((self.before.parent / 'failures.json').read_text())
+        self.assertEqual(len(listed), 2)
+        for entry in listed:
+            self.assertEqual((self.before.parent / entry['screenshot']).read_bytes(), b'ABC')
+            self.assertTrue(entry['screenshot'].endswith('screenshot.png'))
+        self.assertEqual(len({entry['screenshot'] for entry in listed}), 2)
 
     def test_a_late_screenshot_does_not_hold_the_step(self):
         with mock.patch.object(agent.time, 'monotonic', side_effect=itertools.count(0, 100)):

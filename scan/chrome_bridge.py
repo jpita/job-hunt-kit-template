@@ -459,7 +459,8 @@ class Queue:
                 self.current = None
                 self.reply_due = None
                 self.answer(key, {'id': key, 'url': request['url'], 'screenshot': picture,
-                                  'media_type': evidence.get('media_type', 'image/jpeg'), **self.shot_page})
+                                  'media_type': evidence.get('media_type', 'image/jpeg'),
+                                  'taken_at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), **self.shot_page})
                 self.shot_page = {}
                 return True
             if picture:
