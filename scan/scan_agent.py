@@ -473,8 +473,19 @@ def exclusion_from_saved_text(read_source, audit, shared):
     return None
 
 
+class NoFullPosting(ValueError):
+    """Chrome read the page and the review found no full posting on it."""
+
+
+# What the review holds for a page that the reader turned down, before any model call.
+NOT_JUDGED = dict(bucket='check', access_status='partial', location_eligible='unclear', software_qa='unclear',
+                  arrangement='unclear', legal_restriction=False, reason='', evidence_ids=[], evidence=[],
+                  category='Worth a glance', model='rules', effort='none', seconds=0, usage={})
+
+
 def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, compatible_versions,
                    saved_source=None, tries=0):
+    import browser_reader
     import hybrid_review
 
     source = {}
@@ -482,16 +493,22 @@ def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, c
         excluded = saved_source and exclusion_from_saved_text(saved_source, audit, shared)
         if excluded:
             return excluded
-        source = read_source()
+        turned_down = None
+        try:
+            source = read_source()
+        except browser_reader.IncompletePage as error:
+            turned_down, source = error, error.source
         job = source['job']
-        reviewed = review_decisions.match(job)
+        reviewed = None if turned_down else review_decisions.match(job)
         if (not force and source['access_status'] == 'live' and reviewed
                 and (reviewed.get('bucket') not in ARCHIVE or reviewed.get('luna_review_version') == version)
                 and not row.get('closed') and reviewed.get('luna_review_version') in compatible_versions
                 and not review_conflict(job, reviewed)):
             return {'source': source, 'value': None}
-        value = hybrid_review.shortlist(source, shared) if hybrid else None
-        if value:
+        value = hybrid_review.shortlist(source, shared) if hybrid and not turned_down else None
+        if turned_down:
+            value = dict(NOT_JUDGED)
+        elif value:
             storage.write_json(audit / 'rules.json', value, indent=2)
         else:
             value = classify(source, audit, shared)
@@ -509,8 +526,10 @@ def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, c
                              location_eligible='unclear' if value['location_eligible'] == 'no' else value['location_eligible'],
                              software_qa='unclear' if value['software_qa'] == 'no' else value['software_qa'],
                              arrangement='unclear' if value['arrangement'] == 'onsite' else value['arrangement'])
+            elif turned_down:
+                raise turned_down
             else:
-                raise ValueError('Could not read the full posting; retained for browser review and retry.')
+                raise NoFullPosting('Could not read the full posting; retained for browser review and retry.')
         if value['bucket'] == 'closed' and not source.get('closure_evidence'):
             raise ValueError('No confirmed closure. Keep for Chrome review.')
         conflict = review_conflict(job, value)
@@ -523,7 +542,10 @@ def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, c
     except ClassifierLimit as error:
         return {'pause': str(error)}
     except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.SubprocessError) as error:
-        return {'error': str(error), 'access_status': source.get('access_status')}
+        no_posting = isinstance(error, (NoFullPosting, browser_reader.IncompletePage))
+        return {'error': str(error), 'no_full_posting': no_posting,
+                'access_status': 'partial' if isinstance(error, browser_reader.IncompletePage)
+                else source.get('access_status')}
 
 
 def confirm_in_worker(request):
@@ -826,7 +848,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 pending[key]['browser_attempts'] = pending[key].get('browser_attempts', 0) + 1
                 pending[key]['last_browser_attempt'] = runlog.now()
                 scan_agent_state.save(pending)
-                options['tries'] = pending[key]['browser_attempts']
+                # Only a read where Chrome showed the page counts. A run with no Chrome session reads nothing.
+                options['tries'] = pending[key].get('no_full_posting', 0) + 1
             excluded = None
             save_shots(shots, wait=False)
             review_ahead(number - 1)
@@ -860,6 +883,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 raise ClassifierLimit(assessed['pause'])
             if 'error' in assessed:
                 source['access_status'] = assessed['access_status'] or source.get('access_status')
+                if assessed.get('no_full_posting'):
+                    pending[key]['no_full_posting'] = pending[key].get('no_full_posting', 0) + 1
                 raise ValueError(assessed['error'])
             source, value = assessed['source'], assessed['value']
             assessed_at = time.monotonic()
