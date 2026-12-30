@@ -499,6 +499,10 @@ class QueueTests(unittest.TestCase):
         pump = (pathlib.Path(chrome_bridge.__file__).parent / 'chrome_pump.sh').read_text()
         self.assertIn('the word SCREENSHOT', pump)
 
+    def test_the_session_is_told_to_read_a_page_that_redirects_to_another_site(self):
+        pump = (pathlib.Path(chrome_bridge.__file__).parent / 'chrome_pump.sh').read_text()
+        self.assertIn('A redirect to another site is not a page error. Run the script on the page where the tab ends.', pump)
+
     def test_the_wait_for_a_result_is_short(self):
         self.assertLessEqual(chrome_bridge.REPLY_GRACE, 30)
         self.assertLess(chrome_bridge.REPLY_GRACE, chrome_bridge.TIMEOUT)

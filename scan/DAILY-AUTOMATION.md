@@ -34,6 +34,7 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - The queue puts 4 saved-text reviews after each review that needs a page, so they do not wait behind the page reviews. Measured on 29-12-2026: a saved-text review takes 4.3 s, a page review 34 s. The page wait itself did not get shorter (18 s).
 - The review step asks Chrome for the page of the job in hand and of the next job that needs one. Chrome loads the next page while the model reviews the job in hand. A run with `--browser-limit` asks for no page ahead.
 - A company page that shows a Greenhouse job in a frame has no job text of its own. The page script reports the board of the frame, and the reader takes the job text from the board record of that job id. A record that is not that job leaves the page text as it is.
+- The Chrome session reads a page that redirects to another site. It ran no script on such a page in the review step of 29-12-2026, 22:23 BRT, and the page got no result.
 - A Greenhouse link that gives Chrome no page is closed when the company board no longer lists the job and its record returns 404 or 410. If not, the job stays queued.
 - A Lever, Workable or Breezy link that ends in `/apply` is the application form. Chrome opens the job page above it.
 - A failed review asks Chrome for one screenshot of the job page. Chrome opens the page again and the review step saves the picture as `screenshot.jpg` in the audit folder of the job, with `screenshot.json`.
