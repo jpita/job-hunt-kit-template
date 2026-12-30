@@ -384,7 +384,7 @@ STATE_LIST = re.compile(
 HARD = [
     ("US persons only", re.compile(r"u\.?s\.?\s+persons?|citizens? or lawful permanent|green card holder", re.I)),
     ("US work authorization", re.compile(r"authoriz(ed|ation) to work in the (united states|u\.?s)", re.I)),
-    ("security clearance", re.compile(r"security clearance|ITAR|critical infrastructure protection", re.I)),
+    ("security clearance", re.compile(r"security clearance|\bITAR\b|critical infrastructure protection", re.I)),
     ("US only", re.compile(r"\bUS[- ]only\b|\bU\.S\. only\b|must (be located|reside) in the (united states|us)\b", re.I)),
     ("US-only remote", re.compile(
         r"\bwork(?:ing)?\s+from\s+anywhere(?:\s+you\s+like)?\s+in\s+"
