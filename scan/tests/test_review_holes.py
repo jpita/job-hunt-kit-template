@@ -290,6 +290,21 @@ class VerificationResultTests(unittest.TestCase):
                 self.assertEqual((record['ok'], record['unknown']), (False, verify.CHROME_GONE_ROWS))
                 self.assertIn('Chrome stopped reading pages', record['why'])
 
+    def test_a_page_that_chrome_did_not_read_keeps_the_reason(self):
+        row = dict(url='https://careers.example/open/qa-lead', company='example', title='QA Lead')
+        self.assertIsNone(verify.board_of(row))
+        unread = chrome_bridge.QUICK_END + '; see chrome-pump.log'
+        with mock.patch.object(verify.g, 'read_page', return_value=('unknown', '')), \
+                mock.patch.object(verify.g, 'page_state', return_value=(0, row['url'], '', unread)), \
+                self.assertRaises(verify.Unread) as failure:
+            verify.check(row)
+        self.assertEqual(str(failure.exception), 'link not checked: ' + unread)
+        self.assertTrue(verify.chrome_gone(str(failure.exception)))
+        with mock.patch.object(verify.g, 'read_page', return_value=('unknown', 'Careers')), \
+                mock.patch.object(verify.g, 'page_state', return_value=(200, row['url'], '<p>Careers</p>', '')), \
+                mock.patch.object(verify, 'closure_evidence', return_value=None):
+            self.assertEqual(verify.check(row), ('unknown', '', None))
+
     def test_an_unread_row_keeps_its_earlier_result(self):
         closed = dict(status='closed', link='', date='2026-10-01', closure_evidence={'posting_removed': True})
         moved = dict(status='live', link='https://jobs.example/moved', date='2026-10-02')

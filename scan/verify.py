@@ -188,6 +188,17 @@ def removal_proof(url):
     return None
 
 
+def read_page(url, slug):
+    """g.read_page, where a page that Chrome did not read raises Unread."""
+    state, found = g.read_page(url, slug)
+    if state == "unknown":
+        # The answer of the read above. A stopped session answers at once.
+        unread = g.page_state(url)[3]
+        if unread:
+            raise Unread(f'link not checked: {unread}')
+    return state, found
+
+
 def check(row):
     """Return the status, working link and closure evidence for one row.
 
@@ -198,7 +209,7 @@ def check(row):
     row = {**row, "url": posting_url(row["url"])}
     b = board_of(row)
     if not b:
-        state, _ = g.read_page(row["url"], row.get("company", ""))
+        state, _ = read_page(row["url"], row.get("company", ""))
         if state == "live":
             return "live", row["url"], None
         evidence = closure_evidence(row)
@@ -208,7 +219,7 @@ def check(row):
         job = g.fetch_public(slug, jid, row['url'])
         if job and job.get('title') and job.get('body'):
             return 'live', row['url'], None
-        state, _ = g.read_page(row['url'], slug)
+        state, _ = read_page(row['url'], slug)
         evidence = closure_evidence(row) if state != 'live' else None
         return ('closed' if evidence else state), '', evidence
     try:
@@ -220,7 +231,7 @@ def check(row):
         return "unknown", "", None
     if on_api or link:
         return "live", link, None
-    state, _ = g.read_page(row["url"], slug)
+    state, _ = read_page(row["url"], slug)
     evidence = closure_evidence(row)
     if evidence:
         return 'closed', '', evidence
