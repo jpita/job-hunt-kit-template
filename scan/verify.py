@@ -251,7 +251,7 @@ CHROME_GONE_ROWS = 12
 
 
 def chrome_gone(reason):
-    return chrome_bridge.NO_CALLS in reason or chrome_bridge.GONE in reason
+    return chrome_bridge.NO_CALLS in reason or chrome_bridge.GONE in reason or chrome_bridge.lost(reason)
 
 
 def check_rows(rows, stop_at=None):

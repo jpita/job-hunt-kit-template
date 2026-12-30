@@ -277,6 +277,19 @@ class VerificationResultTests(unittest.TestCase):
         record = [entry for entry in json.loads(runlog.F.read_text()) if entry['kind'] == 'verification'][-1]
         self.assertTrue(record['ok'])
 
+    def test_a_run_whose_claude_login_ended_stops_and_leaves_its_rows_for_the_next_run(self):
+        live = ('live', 'https://jobs.example/0', None, '', False)
+        for text in (chrome_bridge.QUICK_END + '; see /tmp/chrome-pump.log', chrome_bridge.NO_LOGIN, 'WRONG-PROFILE'):
+            with self.subTest(text=text):
+                gone = ('unknown', '', None, 'link not checked: ' + text, False)
+                self.assertTrue(verify.chrome_gone(gone[3]))
+                verify.RESULTS.write_text('{}')
+                saved = self.verify([live] * 3 + [gone] * verify.CHROME_GONE_ROWS)
+                self.assertEqual(len(saved), 3)
+                record = [entry for entry in json.loads(runlog.F.read_text()) if entry['kind'] == 'verification'][-1]
+                self.assertEqual((record['ok'], record['unknown']), (False, verify.CHROME_GONE_ROWS))
+                self.assertIn('Chrome stopped reading pages', record['why'])
+
     def test_an_unread_row_keeps_its_earlier_result(self):
         closed = dict(status='closed', link='', date='2026-10-01', closure_evidence={'posting_removed': True})
         moved = dict(status='live', link='https://jobs.example/moved', date='2026-10-02')
