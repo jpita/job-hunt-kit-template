@@ -1,4 +1,5 @@
-"""Run once per changed scanner revision. launchd serializes invocations."""
+"""Run once per changed scanner revision. Later calls report the saved result."""
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -26,15 +27,29 @@ def fingerprint():
     return digest.hexdigest()
 
 
+def saved_result():
+    lines = (STATE / "latest.log").read_text().splitlines()
+    print(lines[-1])
+    return int(lines[-1] != "Passed")
+
+
 def main():
     STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return check()
+
+
+def check():
     stamp = STATE / "last"
     revision = fingerprint()
     if stamp.exists() and stamp.read_text() == revision:
-        return 0
+        return saved_result()
     time.sleep(3)
     if fingerprint() != revision:
-        return 0
+        print("Files are still changing. Run again.")
+        return 2
+    stamp.unlink(missing_ok=True)
     failures = []
     # Each scanner test module initializes its own search profile on import.
     # Live Chrome and CLI evals stay off unless JOBKIT_LIVE_EVALS=1.
@@ -53,7 +68,7 @@ def main():
                 failures.append(suite.name)
         print("Failed " + ", ".join(failures) if failures else "Passed", file=log)
     stamp.write_text(revision)
-    return int(bool(failures))
+    return saved_result()
 
 
 if __name__ == "__main__":
