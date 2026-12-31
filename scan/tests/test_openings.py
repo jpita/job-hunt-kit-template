@@ -1,0 +1,118 @@
+"""One opening shows once. Two openings with the same title both show."""
+import json
+import unittest
+from unittest import mock
+
+from test_report_holes import HolesCase, listing, marks, report, rule_reports, serve
+
+
+def words(name, count=120):
+    return " ".join(f"{name}{i}" for i in range(count))
+
+
+class OpeningTests(HolesCase):
+    def jobs(self, *jobs):
+        """Each job: url, company, title, place, ad text, and the fields that decide its section."""
+        self.write_board({url: listing(company=company, title=title, loc=loc, **fields)
+                          for url, company, title, loc, _, fields in jobs})
+        report.bodies.load.return_value = {
+            url: dict(title=title, loc=loc, body=body) for url, _, title, loc, body, _ in jobs}
+
+    def rows(self):
+        return {r["url"]: r for r in report.one_section(report.load(dashboard=True))}
+
+    def together(self, *jobs):
+        self.jobs(*[(f"https://a.example/{i}", *job, {}) for i, job in enumerate(jobs)])
+        rows = self.rows()
+        return len({r["opening"] for r in rows.values()}) == 1
+
+    def test_the_company_at_the_end_of_a_tab_title_counts(self):
+        ad = words("ad")
+        self.assertTrue(self.together(("?", "SDET ID100771 | AgileEngine", "", ad),
+                                      ("?", "SDET ID100771 | AgileEngine", "", ad + " Salvador")))
+        self.assertTrue(self.together(("capgemini-insurance", "Senior Analyst", "Brazil", ad),
+                                      ("Capgemini", "Senior Analyst | Capgemini", "", ad + " more")))
+        self.assertFalse(self.together(("?", "QA Engineer | Remote", "", ad),
+                                       ("?", "QA Engineer | Remote", "", words("other"))))
+
+    def test_other_openings_stay_apart(self):
+        ad = words("ad")
+        for one, two in (
+                (("brillio", "Lead QA - R01571973", "India", ad), ("brillio", "Lead QA - R01571974", "India", ad)),
+                (("castelion", "Avionics Test Engineer", "", ad), ("castelion", "Senior Avionics Test Engineer", "", ad)),
+                (("?", "SDET | REF#312994", "", ad), ("?", "SDET | REF#312537", "", ad)),
+                (("jobgether", "Senior QA Engineer", "Brazil", ad),
+                 ("jobgether", "Senior QA Engineer", "Brazil", words("other"))),
+                (("acme", "QA Engineer", "", ad), ("other", "QA Engineer", "", ad)),
+                (("jobgether", "Not found \u2013 404 error", "", ""), ("jobgether", "Not found \u2013 404 error", "", ""))):
+            with self.subTest(one=one[:2], two=two[:2]):
+                self.assertFalse(self.together(one, two))
+
+    def test_an_opening_shows_once_in_its_best_section(self):
+        ad = words("ad")
+        self.jobs(("https://a.example/1", "acme", "QA Lead", "US", ad, dict(blocked=["US only"])),
+                  ("https://a.example/2", "acme", "QA Lead", "Brazil", ad + " Brazil", {}))
+        self.assertEqual([r["bucket"] for r in self.rows().values()], ["clean", "clean"])
+        page = report.render(report.load(dashboard=True), "2026-12-31", report.MAIN)
+        self.assertEqual(page.count('<article class="job'), 1)
+        self.assertIn('data-job-url="https://a.example/2"', page)
+        self.assertIn("https://a.example/1", page)
+
+    def test_a_reported_link_does_not_take_a_link_for_another_place(self):
+        ad = words("ad")
+        for place, section in (("Toronto", "clean"), ("India", "reported")):
+            self.jobs(("https://a.example/1", "acme", "SDET", "India", ad, {}),
+                      ("https://a.example/2", "acme", "SDET", place, ad, {}))
+            rule_reports.load.return_value = [dict(url="https://a.example/1", note="no", open=True)]
+            self.assertEqual({r["bucket"] for r in self.rows().values()}, {section})
+
+    def test_an_application_covers_the_opening_and_not_every_job_with_that_title(self):
+        ad = words("ad")
+        self.jobs(("https://a.example/1", "jobgether", "Senior QA Engineer", "Spain", ad, {}),
+                  ("https://a.example/2", "jobgether", "Senior QA Engineer", "Brazil", ad + " Brazil", {}),
+                  ("https://a.example/3", "jobgether", "Senior QA Engineer", "Brazil", words("other"), {}))
+        marks.set_fields("https://a.example/1", state="applied")
+        rows = self.rows()
+        self.assertEqual([rows[f"https://a.example/{i}"]["state"] for i in (1, 2, 3)], ["applied", "applied", ""])
+        self.assertTrue(rows["https://a.example/3"]["application_warning"])
+
+    def test_a_click_marks_only_the_links_of_the_opening(self):
+        ad = words("ad")
+        self.jobs(("https://a.example/1", "acme", "SDET", "", ad, {}),
+                  ("https://a.example/2", "acme", "SDET", "", ad + " two", {}),
+                  ("https://a.example/3", "acme", "SDET", "", words("other"), {}))
+        page = report.render(report.load(dashboard=True), "2026-12-31", report.MAIN)
+        self.assertEqual(page.count('<article class="job'), 2)
+        for article in page.split("<article")[1:]:
+            self.assertFalse("a.example/1" in article and "a.example/3" in article)
+
+    def test_a_job_like_one_you_passed_on_stays_and_says_so(self):
+        ad = words("ad")
+        self.jobs(("https://a.example/1", "acme", "SDET", "Brazil", ad, {}),
+                  ("https://a.example/2", "acme", "SDET", "Brazil", ad, {}),
+                  ("https://a.example/3", "acme", "SDET", "Brazil", ad + " now in all of LATAM", {}),
+                  ("https://a.example/4", "acme", "SDET", "Brazil", words("other"), {}),
+                  ("https://a.example/5", "other", "SDET", "Brazil", ad, {}))
+        marks.set_fields("https://a.example/1", state="wont")
+        rows = [self.rows()[f"https://a.example/{i}"] for i in range(1, 6)]
+        self.assertEqual([r["state"] for r in rows], ["wont", "wont", "", "", ""])
+        self.assertEqual([bool(r.get("passed_on")) for r in rows], [False, False, True, True, False])
+        page = report.render(report.load(dashboard=True), "2026-12-31", report.MAIN)
+        self.assertEqual(page.count("You said no to a similar opening"), 2)
+
+
+class WrongReportTests(HolesCase):
+    def setUp(self):
+        super().setUp()
+        self.patch(rule_reports, "F", self.root / "rule-reports.json")
+        rule_reports.load.side_effect = lambda: (
+            json.loads(rule_reports.F.read_text()) if rule_reports.F.exists() else [])
+
+    def test_a_report_that_is_sent_again_is_saved_once(self):
+        for key in ("k1", "k1", "k2"):
+            rule_reports.add("https://a.example/1", "clean", note="wrong", key=key)
+        self.assertEqual([i["key"] for i in rule_reports.load()], ["k1", "k2"])
+
+
+if __name__ == "__main__":
+    unittest.main()

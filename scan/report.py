@@ -295,6 +295,81 @@ def role_identity(row):
             " ".join(row["title"].casefold().split()))
 
 
+def role_key(row):
+    """The opening, when load() compared the ads. Else the role."""
+    return row.get("opening") or role_identity(row)
+
+
+# A LinkedIn page repeats its own text around every ad, so two ads look more alike there.
+SAME_TEXT, SAME_TEXT_ELSEWHERE = 0.8, 0.9
+
+
+# What a closed page or a list of jobs has in the place of a title.
+NOT_A_TITLE = re.compile(r"not found\b|(?:open |job |all )?(?:jobs?|roles|openings|positions|careers)\s*(?:\||$)")
+
+
+def name_parts(row):
+    """Company and title. A tab title such as "QA Lead | Acme" gives the company when the row has none."""
+    title, _, tail = (part.strip() for part in row["title"].rpartition("|"))
+    company, end = (re.sub(r"[\W_]+", "", text.casefold()) for text in (row["company"], tail))
+    unknown = row["company"].strip().casefold() in UNKNOWN_COMPANIES
+    if title and end and (unknown or end == company):
+        return end, " ".join(title.casefold().split()), unknown
+    return "" if unknown else company, " ".join(row["title"].casefold().split()), unknown
+
+
+def set_openings(rows, cache):
+    """Compare the ads that have the same title. One opening can have many links.
+
+    The same title at one company can also be two openings, so the texts decide.
+    """
+    found = {}
+    for r in rows:
+        r["opening"], r["text"] = ("link", r["url"]), ""
+        company, title, unknown = name_parts(r)
+        if title and not NOT_A_TITLE.match(title):
+            found.setdefault(title, []).append((r, company, unknown))
+
+    def read(url):
+        words = re.findall(r"\w+", rules.strip((cache.get(url) or {}).get("body") or "").casefold())
+        return words, {tuple(words[i:i + 5]) for i in range(len(words) - 4)}
+
+    def place(r):
+        return " ".join(((cache.get(r["url"]) or {}).get("loc") or r.get("loc") or "").casefold().split())
+
+    for same in found.values():
+        texts = {r["url"]: read(r["url"]) for r, _, _ in same} if len(same) > 1 else {}
+        kept = []
+        for r, company, unknown in sorted(same, key=lambda item: (item[0]["first_seen"], item[0]["url"])):
+            words, text = texts.get(r["url"], ("", ""))
+            board = not set(r["sources"]) - {"boards", "google"}
+            best = (0, None)
+            for old, old_company, old_unknown, old_board in kept:
+                short, long = sorted((company, old_company), key=len)
+                if not short or not long.startswith(short) or (short != long and len(short) < 5):
+                    continue
+                old_words, other = texts[old["url"]]
+                named = short == long and not (unknown or old_unknown) and board and old_board
+                if words and words == old_words:
+                    alike = 1
+                    if place(r) == place(old):
+                        r["text"] = old["text"]
+                elif min(len(text), len(other)) >= 40:
+                    alike = len(text & other) / min(len(text), len(other))
+                    if alike < (SAME_TEXT if named else SAME_TEXT_ELSEWHERE):
+                        continue
+                elif named:
+                    alike = SAME_TEXT
+                else:
+                    continue
+                if alike > best[0]:
+                    best = (alike, old)
+            if best[1]:
+                r["opening"] = best[1]["opening"]
+            r["text"] = r["text"] or r["url"]
+            kept.append((r, company, unknown, board))
+
+
 def is_jobgether(row):
     """Rows from an aggregator named in HIDE_AGGREGATORS are left out of the lists."""
     if not AGGREGATORS:
@@ -551,12 +626,14 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
         if item and r['state'] not in ('applied', 'wont'):
             r.update(agent_pending=True, agent_pending_reason=item.get('reason', ''),
                      soft=r['soft'] + [f'{AGENT_NAME} check pending: '+item.get('reason', '')])
-    # An application is to the role, not one regional/reposted URL. Retain
-    # explicit Won't marks; automatic exclusions must not resurrect a role
-    # already applied to. Historical rows also cover newly discovered URLs.
+    # An application is to the opening, not one regional/reposted URL. Retain
+    # explicit Won't marks; automatic exclusions must not resurrect an opening
+    # already applied to. Another ad with the same title stays, with a warning.
     cache = bodies.load()
     by_job = {job_identity(r["url"]): r for r in rows.values()}
-    applied_roles = set()
+    set_openings(rows.values(), cache)
+    applied_to = {by_job[job_identity(url)]["opening"] for url, mark in marks.items()
+                  if mark["state"] == "applied" and job_identity(url) in by_job}
     applied_companies = {}
     for url, mark in marks.items():
         if mark["state"] != "applied":
@@ -569,14 +646,12 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
         if not company:
             continue
         identity = role_identity({"company": company, "title": title})
-        if title and identity[1] != role_identity({"company": company, "title": company})[1]:
-            applied_roles.add(identity)
         applied_companies.setdefault(identity[0], []).append({
             "url": url, "title": title or company,
             "date": snapshot.get("date") or mark.get("date", "")})
     for r in rows.values():
         r["ranked"] = r["bucket"] in ("clean", "check", "level")
-        if role_identity(r) in applied_roles and r["state"] != "wont":
+        if r["opening"] in applied_to and r["state"] != "wont":
             r.update(state="applied", bucket="handled")
         elif (r["bucket"] in ("clean", "check", "level")
               and r["state"] not in ("applied", "wont")
@@ -588,20 +663,10 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             r["soft"].append(APPLIED_BEFORE)
     # A posting you passed on, put up again under a new link with the same text, is the
     # same decision. A link for another place has another location, so it stays open.
-    def text_print(url):
-        saved = cache.get(url) or {}
-        return (review_decisions.fingerprint(bodies.as_job(url, saved))
-                if (saved.get("body") or "").strip() else "")
-
-    passed = {}
-    for url, mark in marks.items():
-        row = by_job.get(job_identity(url))
-        if mark["state"] == "wont" and row and text_print(url):
-            passed.setdefault(role_identity(row), set()).add(text_print(url))
+    passed = {by_job[job_identity(url)]["text"] for url, mark in marks.items()
+              if mark["state"] == "wont" and job_identity(url) in by_job}
     for r in rows.values():
-        r["text"] = text_print(r["url"]) if dashboard else ""
-        same_role = passed.get(role_identity(r))
-        if same_role and not r["state"] and text_print(r["url"]) in same_role:
+        if not r["state"] and r["text"] in passed:
             r.update(state="wont", bucket="handled")
     if not salary and not dashboard:
         return list(rows.values())
@@ -909,10 +974,11 @@ def group_dupes(items):
     """
     groups = {}
     for r in items:
-        groups.setdefault((role_identity(r), r['url'] if set(r.get('sources', ())) - {'boards', 'google'} else ''), []).append(r)
+        groups.setdefault(role_key(r) if r.get("opening") else
+                          (role_identity(r), r['url'] if set(r.get('sources', ())) - {'boards', 'google'} else ''), []).append(r)
     out = []
     for g in groups.values():
-        g.sort(key=lambda x: (x.get("state") != "applied", x["first_seen"]))
+        g.sort(key=lambda x: (x.get("state") != "applied", bool(x.get("joined")), x["first_seen"]))
         head = dict(g[0])
         head["dupes"] = g[1:]
         seen = [x["first_seen"] for x in g if x["first_seen"]]
@@ -923,6 +989,37 @@ def group_dupes(items):
             head["posted"] = min(posted)
         out.append(head)
     return out
+
+
+def one_section(rows):
+    """Show an opening once, in the best of the sections that its links are in.
+
+    A job like one you passed on, with another text or place, stays and says so.
+    """
+    order = {key: i for i, key in enumerate(source_buckets(rows) + [key for key, _, _ in SECTIONS])}
+    groups, passed = {}, {}
+    for r in rows:
+        if r["bucket"] not in REJECTED:
+            groups.setdefault(role_key(r), []).append(r)
+        elif r.get("state") == "wont":
+            for key in {role_key(r), role_identity(r)}:
+                passed.setdefault(key, r)
+    moved = {}
+    for key, same in groups.items():
+        disputed = {r.get("loc", "") for r in same if r["bucket"] == "reported"}
+        elsewhere = any(r.get("loc", "") not in disputed for r in same)
+        choice = [r for r in same if (r["bucket"] == "reported") != elsewhere]
+        lead = min(choice, key=lambda r: (bool(r.get("agent_pending")), order.get(r["bucket"], len(order))))
+        for r in same:
+            old = passed.get(key) or passed.get(role_identity(r))
+            new = {}
+            if (r["bucket"], bool(r.get("agent_pending"))) != (lead["bucket"], bool(lead.get("agent_pending"))):
+                new.update(bucket=lead["bucket"], agent_pending=lead.get("agent_pending"), joined=True)
+            if old:
+                new["passed_on"] = dict(url=old["url"], title=old["title"], loc=old.get("loc", ""))
+            if new:
+                moved[r["url"]] = dict(r, **new)
+    return [moved.get(r["url"], r) for r in rows]
 
 
 def viable_buckets(rows):
@@ -1009,6 +1106,8 @@ def feedback_box(r):
 
 
 def render(rows, today, sections=None, aside=True, started=0):
+    rows = one_section(rows)
+
     rows = [r for r in rows if not is_jobgether(r)]
     waiting = [r for r in rows if r.get('agent_pending')
                and r.get('state') not in ('applied', 'wont')]
@@ -1017,7 +1116,7 @@ def render(rows, today, sections=None, aside=True, started=0):
         rows = [r for r in rows if r['url'] not in waiting_urls]
     mark_groups = {}
     for row in rows:
-        mark_groups.setdefault(role_identity(row), []).append(row['url'])
+        mark_groups.setdefault(role_key(row), []).append(row['url'])
     def table(items):
         if not items:
             return '<div class="empty">none in this category</div>'
@@ -1063,6 +1162,12 @@ def render(rows, today, sections=None, aside=True, started=0):
                          f'for {html.escape(previous["title"])} '
                          f'({html.escape(previous["date"] or "date unknown")}). '
                          'This opening may be different.</span>')
+            if r.get("passed_on"):
+                old = r["passed_on"]
+                note += (f'<span class="note said">You said no to a similar opening: '
+                         f'<a href="{html.escape(old["url"], quote=True)}" target="_blank" '
+                         f'rel="noopener">{html.escape(old["title"])}</a>'
+                         f'{html.escape(" · " + old["loc"] if old["loc"] else "")}. This one may be different.</span>')
             # The board publishes some postings on the company's own domain,
             # and that URL rots while the posting stays open. Say which link
             # to click rather than leaving you to find the dead one.
@@ -1094,7 +1199,7 @@ def render(rows, today, sections=None, aside=True, started=0):
                      f' data-src="{"both" if len(r["sources"]) == 2 else next(iter(r["sources"]))}"'
                      f' data-mark="{r.get("mark") or "none"}"')
             context = dict(company=r['company'], title=r['title'], state=r.get('state', ''),
-                           urls=mark_groups[role_identity(r)])
+                           urls=mark_groups[role_key(r)])
             attrs += (f' data-job-url="{html.escape(r["url"], quote=True)}"'
                       f' data-state="{html.escape(r.get("state", ""), quote=True)}"'
                       f' data-context="{html.escape(json.dumps(context), quote=True)}"')
@@ -1152,9 +1257,9 @@ def render(rows, today, sections=None, aside=True, started=0):
     if aside:
         sections = [('awaiting', 'Awaiting review',
                      'unfinished checks · retained here until the full posting can be reviewed')] + sections
-        paid = {role_identity(row) for row in rows
+        paid = {role_key(row) for row in rows
                 if compensation.qualifies(row) and row['url'] not in waiting_urls}
-        high = [row for row in rows if role_identity(row) in paid and row['url'] not in waiting_urls
+        high = [row for row in rows if role_key(row) in paid and row['url'] not in waiting_urls
                 and row['bucket'] in ('clean', 'check', 'level') and not row.get('state')]
         high_urls = {row["url"] for row in high}
         parts.append(f'<details class="highsalary" open><summary><span class="chev">›</span>'
@@ -1665,35 +1770,31 @@ def current_rows(built, marks, reports):
         company = saved.get("company") or row.get("company", "")
         return company and role_identity(dict(url=url, company=company,
                                               title=saved.get("title") or row.get("title", "")))
-    text_of = {job_identity(r["url"]): r["text"] for r in rows if r["text"]}
-    applied, reopened, past, passed = set(), set(), {}, set()
+    applied, past, passed = set(), {}, set()
     for url, mark in marks.items():
-        role = role_of(url)
-        if mark["state"] == "wont" and role and text_of.get(job_identity(url)):
-            passed.add((role, text_of[job_identity(url)]))
+        role, row = role_of(url), row_of.get(job_identity(url))
+        if mark["state"] == "wont" and row:
+            passed.add(row["text"])
+        if mark["state"] == "applied" and row:
+            applied.add(row["opening"])
         if mark["state"] == "applied" and role:
-            if role[1] != role_identity({"url": url, "company": role[0], "title": role[0]})[1]:
-                applied.add(role)
             application = mark.get("application") or {}
             past.setdefault(role[0], []).append({
                 "url": url, "title": application.get("title") or application.get("company", ""),
                 "date": application.get("date") or mark.get("date", "")})
-        elif url in changed and not mark["state"] and role:
-            reopened.add(role)
     roles = {role_of(url) for url in changed} | {role_identity(row_of[job]) for job in jobs if job in row_of}
     roles.discard("")
+    openings = {row_of[job]["opening"] for job in jobs if job in row_of}
     companies = {role[0] for role in roles}
 
     def moved(r):
         job, role = job_identity(r["url"]), role_identity(r)
-        if job in jobs or role in roles:
+        if job in jobs or r["opening"] in openings:
             state = mark_of(r["url"]).get("state", "")
-            if state not in ("applied", "wont") and role in applied:
+            if state != "wont" and r["opening"] in applied:
                 state = "applied"
-            if not state and (role, r["text"]) in passed:
+            if not state and r["text"] in passed:
                 state = "wont"
-            if not state and r["state"] and job not in jobs and role not in reopened:
-                state = r["state"]
             if state != r["state"] or (job in reported) != r["reported"]:
                 back = feedback.is_handled(r) or r["reported"]
                 r = dict(built["before"].get(job) or dict(r, bucket="check") if back else r)
