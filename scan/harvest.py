@@ -170,9 +170,11 @@ def apply_url(page, own_host):
 class CardsUnread(ValueError):
     """Some cards of a listing were not read. `found` holds the links of the cards that were."""
 
-    def __init__(self, message, found):
+    def __init__(self, message, found, most):
         super().__init__(message)
         self.found = found
+        # 3 or more unread cards that are more than half of the listing fail the run.
+        self.most = most
 
 
 def cards(listing, own_host, pattern, folder, name):
@@ -196,7 +198,8 @@ def cards(listing, own_host, pattern, folder, name):
             print(f'{name}: {detail} has no employer link', flush=True)
     if unread:
         # No checkpoint: a later run of the same day reads the listing again.
-        raise CardsUnread(f'{unread} of {len(details)} cards unread', found)
+        raise CardsUnread(f'{unread} of {len(details)} cards unread', found,
+                          unread >= 3 and unread * 2 > len(details))
     storage.write_json(out, found)
     print(f'{name}: {len(details)} cards, {len(found)} employer links', flush=True)
     return found
@@ -256,7 +259,8 @@ def main():
         except CardsUnread as error:
             print(f'{name} incomplete: {error}', flush=True)
             jobs += error.found
-            unread.append(name)
+            if error.most:
+                unread.append(name)
         except (ValueError, Blocked, page_read.Unavailable) as error:
             print(f'{name} unavailable: {error}', flush=True)
             unread.append(name)

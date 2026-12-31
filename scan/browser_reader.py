@@ -463,8 +463,11 @@ class Reader:
                         'loc': row.get('loc', ''), 'body': body}}
         linkedin_post = (same_posting and requested.hostname == 'www.linkedin.com'
                          and requested.path.startswith(('/posts/', '/feed/update/')))
-        if ((page.get('http_status') or 0) >= 400
-                or not value['readable'] or not value['title'].strip() or (len(body.strip()) < 600 and not linkedin_post)
+        if (page.get('http_status') or 0) >= 400:
+            # An error page is not a read of the posting. It does not count for the 3 reads.
+            raise ValueError(f"Chrome got HTTP {page['http_status']}: "
+                             + (page['page_title'] or 'empty page') + '; retained for retry')
+        if (not value['readable'] or not value['title'].strip() or (len(body.strip()) < 600 and not linkedin_post)
                 or re.search(r'\[(?:content |page )?truncated\]', body, re.I)):
             raise IncompletePage('Chrome did not expose a complete posting: '
                                  + (page['page_title'] or 'empty page') + '; retained for retry',

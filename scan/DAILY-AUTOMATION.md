@@ -80,7 +80,7 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - Verify checks the rows with the oldest check first. It starts no new row after 3000 s. The rest come first in the next run.
 - A page that Chrome did not read keeps its earlier link result. The entry records the attempt in `tried`.
 - With no earlier result, the page is saved as unknown with the reason. It is never saved as a broken link.
-- Verify records a failed run when more than half of its rows were unread. The step then fails.
+- Verify records a failed run when 3 or more rows have no result and they are more than half. The step then fails.
 - A row whose page Chrome did not read is saved with the reason, also on a board with no API.
 - The posting review starts no new review after 3000 s. One review has 330 s.
 - The daily scan job runs at standard priority. At background priority the save of one review takes 4 times as long (3.9 s and 16.3 s, measured 28-12-2026). An agent installed before that date keeps background priority until `scan/install-launchd.sh` is run again.
@@ -91,7 +91,7 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - `me/scan/google-harvest/<start-seconds>/<n>.json`, one per query. A page with no job link is not saved.
 - A rerun on the same day reads only the missing pages.
 - `me/scan/harvest-YYYY-MM-DD.json` holds the links of every saved page. `failed_searches` lists the queries that failed.
-- A listing with unread cards saves no checkpoint. Its read links are kept, `failed_listings` names it, and the Google run is recorded as failed (exit 4).
+- A listing with unread cards saves no checkpoint and keeps its read links. With 3 or more unread cards that are more than half, `failed_listings` names it and the Google run is recorded as failed (exit 4).
 - One failed query does not stop the others. Three failed queries in a row stop the reading.
 - Exit 4: saved but incomplete. `google_scan.py` judges the links and the Google run is recorded as failed.
 - Exit 3: Google blocked. `google_scan.py --all-known` judges the saved links, then the open known jobs, oldest check first.
@@ -116,8 +116,9 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 
 - A Claude login that ended fails the daily run. The health banner shows `Claude login` first. A login that ends in under 3 days is a warning.
 - `scan/daily-agent.sh --check login` reads the login state.
-- The board scan fails when fewer than half of its boards answered.
-- The reported job check fails when 3 or more jobs were unread and they are more than half.
+- The board scan fails when fewer than half of its boards answered. A day with no board due does not fail.
+- The reported job check fails when the read of 3 or more jobs raised an error and they are more than half.
+- A page that answers with an HTTP error does not count for the 3 reads.
 - A step that failed keeps the reason that the step recorded.
 - The LinkedIn run record is in English.
 - LinkedIn fails when a search or the feed fails, or when it finds under half of the best run of the last 7 days.

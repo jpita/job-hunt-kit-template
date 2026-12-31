@@ -31,7 +31,7 @@ import verify
 
 HERE = config.STATE
 ENABLED = bool(getattr(config.S, "REPORTED_CHECK", False))
-# This many unread jobs, and more than half of all, fail the step.
+# This many jobs whose read raised an error, and more than half of all, fail the step.
 UNREAD_FAILS = 3
 ROLE_NOTES = getattr(config.S, "REPORTED_ROLE_NOTES", "") or (
     r"not (?:a )?" + re.escape(config.ROLE_NOUN) + r"(?: (?:role|position|postion))?|not tech")
@@ -190,10 +190,13 @@ def run(dry_run=False):
             row = dict(rows.get(identity) or item)
             row["url"] = item["url"]
             targets[identity] = row
+    errors = []
+
     def safe_read(row):
         try:
             return read(row)
-        except Exception:
+        except Exception as error:
+            errors.append(error)
             return "unknown", None
     # Small, bounded fan-out against direct ATS endpoints, never Google search.
     with cf.ThreadPoolExecutor(max_workers=4) as pool:
@@ -215,7 +218,8 @@ def run(dry_run=False):
         for *_, check, resolved in results if not resolved)
     for label, count in groups.most_common():
         print(f"  {count} pending: {label}")
-    unread = sum(state == "unknown" for state, _ in evidence.values())
+    # A page that was read and proves nothing is not a failed read.
+    unread = len(errors)
     failed = unread >= UNREAD_FAILS and unread * 2 > len(evidence)
     if not dry_run:
         runlog.record("reported", ok=not failed, checked=len(items), jobs=len(evidence), unread=unread,

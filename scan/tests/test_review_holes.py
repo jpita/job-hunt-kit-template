@@ -281,11 +281,14 @@ class VerificationResultTests(unittest.TestCase):
 
     def test_a_run_where_most_rows_were_not_checked_fails_the_step(self):
         live = ('live', 'https://jobs.example/0', None, '', False)
-        self.verify([live] + [self.TIMEOUT] * 2)
+        self.verify([live] + [self.TIMEOUT] * 3)
         record = json.loads(runlog.F.read_text())[-1]
         self.assertEqual((self.code, record['ok']), (1, False))
-        self.assertIn('2 of 3 rows could not be checked', record['why'])
-        self.verify([live] * 2 + [self.TIMEOUT])
+        self.assertIn('3 of 4 rows could not be checked', record['why'])
+        self.verify([live] * 3 + [self.TIMEOUT] * 3)
+        self.assertEqual((self.code, json.loads(runlog.F.read_text())[-1]['ok']), (0, True))
+        # A run of 1 or 2 rows does not fail the step.
+        self.verify([self.TIMEOUT] * 2)
         self.assertEqual((self.code, json.loads(runlog.F.read_text())[-1]['ok']), (0, True))
 
     def test_a_run_whose_claude_login_ended_stops_and_leaves_its_rows_for_the_next_run(self):
@@ -332,13 +335,14 @@ class VerificationResultTests(unittest.TestCase):
 
     def test_a_run_that_could_not_check_most_rows_is_not_ok(self):
         live = ('live', 'https://jobs.example/0', None, '', False)
-        for results, ok in (([self.TIMEOUT, self.TIMEOUT, live], False), ([self.TIMEOUT, live], True), ([], True)):
+        for results, ok in (([self.TIMEOUT, self.TIMEOUT, self.TIMEOUT, live], False), ([self.TIMEOUT, live], True),
+                            ([], True)):
             with self.subTest(rows=len(results)):
                 self.verify(results)
                 record = runlog.last('verification', ok_only=False)
                 self.assertEqual(record['ok'], ok)
                 if not ok:
-                    self.assertEqual(record['why'], '2 of 3 rows could not be checked (2 timed out)')
+                    self.assertEqual(record['why'], '3 of 4 rows could not be checked (3 timed out)')
 
 
 class RemovalProofTests(unittest.TestCase):

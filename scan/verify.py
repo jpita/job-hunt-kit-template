@@ -261,6 +261,10 @@ def oldest_first(rows, saved):
 CHROME_GONE_ROWS = 12
 
 
+# This many rows with no result, and more than half of the run, fail the step.
+UNKNOWN_FAILS = 3
+
+
 def chrome_gone(reason):
     return chrome_bridge.NO_CALLS in reason or chrome_bridge.GONE in reason or chrome_bridge.lost(reason)
 
@@ -373,7 +377,7 @@ def main():
         print("\ndry run, nothing written")
     else:
         storage.write_json(RESULTS, saved, indent=1)
-        mostly_unread = counts["unknown"] * 2 > done
+        mostly_unread = counts["unknown"] >= UNKNOWN_FAILS and counts["unknown"] * 2 > done
         no_chrome = gone >= CHROME_GONE_ROWS
         why = {"why": f"Chrome stopped reading pages. {len(rows) - done} rows wait for the next run" if no_chrome
                else f"{counts['unknown']} of {done} rows could not be checked ({timed_out} timed out)"}

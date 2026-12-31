@@ -141,9 +141,14 @@ class PersistenceTests(unittest.TestCase):
             items = [dict(self.item, url=URL[:-1] + str(n)) for n in range(total)]
             rule_reports.save(items)
             job = dict(title="Senior QA Engineer", loc="Brazil", remote=True, body="Test software.")
-            states = {item["url"]: ("unknown", None) if n < unread else ("live", job)
-                      for n, item in enumerate(items)}
-            with mock.patch.object(checks, "read", side_effect=lambda row: states[row["url"]]), \
+            failing = {item["url"] for item in items[:unread]}
+
+            def read(row):
+                if row["url"] in failing:
+                    raise OSError("no answer")
+                return "live", job
+
+            with mock.patch.object(checks, "read", side_effect=read), \
                  mock.patch.object(checks, "apply_results"), mock.patch("builtins.print"), \
                  mock.patch.object(checks, "ENABLED", True), mock.patch.object(checks, "HERE", report.BOARD.parent), \
                  mock.patch.object(sys, "argv", ["reported_check.py"]), \
@@ -158,6 +163,12 @@ class PersistenceTests(unittest.TestCase):
         self.assertNotIn("why", record)
         # Under 3 unread jobs, the step does not fail.
         self.assertEqual(run(2, 2)[0], 0)
+        # A page that was read and proves nothing is not a failed read.
+        rule_reports.save([dict(self.item, url=URL[:-1] + str(n)) for n in range(4)])
+        with mock.patch.object(checks, "read", return_value=("unknown", None)), mock.patch("builtins.print"), \
+             mock.patch.object(runlog, "record") as record:
+            self.assertFalse(checks.run()[1])
+        self.assertEqual((record.call_args.kwargs["ok"], record.call_args.kwargs["unread"]), (True, 0))
 
     def test_dry_run_leaves_files_untouched(self):
         paths = [report.BOARD, report.GOOGLE, rule_reports.F]

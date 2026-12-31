@@ -260,12 +260,23 @@ class HarvestFailureTests(unittest.TestCase):
         self.assertIn("7", record.call_args.kwargs["why"])
 
     def test_a_listing_with_unread_cards_is_read_again_and_fails_the_run(self):
+        code, saved, record = self.read_cards(unread=(2, 3, 4))
+        self.assertEqual(code, 4)
+        self.assertEqual(saved, {"jobs": [lever(3), lever(1)], "failed_listings": ["cards"]})
+        self.assertFalse(record.call_args.args[1])
+        self.assertEqual(record.call_args.kwargs["why"], "listing pages not read: cards")
+        # One unread card: the listing is read again, and the run does not fail.
+        code, saved, record = self.read_cards(unread=(2,))
+        self.assertEqual((code, saved), (0, {"jobs": [lever(3), lever(1)]}))
+        record.assert_not_called()
+
+    def read_cards(self, unread):
         listing = "https://cards.example/jobs"
         pages = {listing: {"url": listing, "links": [{"href": f"https://cards.example/job/{n}", "text": ""}
-                                                       for n in (1, 2)]}}
+                                                       for n in (1, 2, 3, 4)]}}
 
         def read(url):
-            if str(url).endswith("/job/2"):
+            if str(url).endswith(tuple(f"/job/{n}" for n in unread)):
                 raise ValueError("Chrome did not read it")
             return pages.get(url) or {"url": url, "links": [{"href": lever(1), "text": "Apply"}]}
 
@@ -286,10 +297,7 @@ class HarvestFailureTests(unittest.TestCase):
                 code = harvest.main()
             saved, = [json.loads(p.read_text()) for p in root.glob("harvest-*.json")]
             self.assertFalse((folder / "cards.json").exists())
-        self.assertEqual(code, 4)
-        self.assertEqual(saved, {"jobs": [lever(3), lever(1)], "failed_listings": ["cards"]})
-        self.assertFalse(record.call_args.args[1])
-        self.assertEqual(record.call_args.kwargs["why"], "listing pages not read: cards")
+        return code, saved, record
 
     def test_unread_listing_pages_are_not_a_google_success(self):
         _code, _rows, record, _pending = scan_google(

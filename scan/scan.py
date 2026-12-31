@@ -379,7 +379,8 @@ def main():
     # A sweep that reached almost no board is a failure, however many rows the
     # report still shows.
     total = len(answered) + len(failed)
-    ok = bool(answered) and len(answered) >= total * 0.5
+    # A day with no board due is not a failure.
+    ok = not entries or (bool(answered) and len(answered) >= total * 0.5)
     runlog.record("boards", ok=ok,
                   boards_ok=len(answered), boards_failed=len(failed),
                   of_all=full, sliced=bool(args.slice),

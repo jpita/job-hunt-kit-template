@@ -62,6 +62,8 @@ class BoardScanExitTests(unittest.TestCase):
         self.assertEqual(self.run_scan({"a": None, "b": None, "c": []}), (1, False))
         self.assertEqual(self.run_scan({"a": None, "b": []}), (0, True))
         self.assertEqual(self.run_scan({"a": [], "b": []}), (0, True))
+        # A day with no board due is not a failure.
+        self.assertEqual(self.run_scan({}), (0, True))
 
 
 class DailyScriptTests(unittest.TestCase):
