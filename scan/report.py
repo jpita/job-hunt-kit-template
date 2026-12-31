@@ -344,30 +344,30 @@ def set_openings(rows, cache):
     def place(r):
         return " ".join(((cache.get(r["url"]) or {}).get("loc") or r.get("loc") or "").casefold().split())
 
+    def alike(company, ad, other_company, other_ad):
+        """The share of the shorter ad that the other one has. 0 is another opening."""
+        short, long = sorted((company, other_company), key=len)
+        if not long.startswith(short) or (short != long and len(short) < 5):
+            return 0
+        fewer, shared = min(len(ad), len(other_ad)), len(ad & other_ad)
+        if fewer < ENOUGH_PIECES or fewer - shared > OWN_PIECES or shared < SAME_SHARE * fewer:
+            return 0
+        return shared / fewer
+
     for same in found.values():
         texts = {r["url"]: read(r["url"]) for r, _ in same} if len(same) > 1 else {}
-        kept = []
+        openings = {}
         for r, company in sorted(same, key=lambda item: (item[0]["first_seen"], item[0]["url"])):
-            words, pieces = texts.get(r["url"], ("", ()))
-            best = (0, None)
-            for old, old_company in kept:
-                short, long = sorted((company, old_company), key=len)
-                if not long.startswith(short) or (short != long and len(short) < 5):
-                    continue
-                old_words, other = texts[old["url"]]
-                fewer = min(len(pieces), len(other))
-                if fewer < ENOUGH_PIECES:
-                    continue
-                shared = len(pieces & other)
-                if fewer - shared > OWN_PIECES or shared < SAME_SHARE * fewer:
-                    continue
-                if words == old_words and place(r) and place(r) == place(old):
-                    r["text"] = old["text"]
-                if shared / fewer > best[0]:
-                    best = (shared / fewer, old)
-            if best[1]:
-                r["opening"] = best[1]["opening"]
-            kept.append((r, company))
+            words, ad = texts.get(r["url"], ("", set()))
+            best = 0
+            for key, links in openings.items():
+                # It must match every link, or small changes one after the other join two jobs.
+                shares = [alike(company, ad, other, texts[old["url"]][1]) for old, other in links]
+                if min(shares) > 0 and max(shares) > best:
+                    best, r["opening"] = max(shares), key
+                    r["text"] = next((old["text"] for old, _ in links if place(r) and place(r) == place(old)
+                                      and words == texts[old["url"]][0]), r["url"])
+            openings.setdefault(r["opening"], []).append((r, company))
 
 
 def is_jobgether(row):
@@ -1602,9 +1602,10 @@ async function sendMarks(){
  try{
   let next;
   while(next=[...marks].find(([,m])=>!m.saved&&!tried.has(m.id))){
-   const [url,m]=next;tried.add(m.id);
+   const [url,m]=next,again=!!m.sent;tried.add(m.id);
+   m.sent=true;keepMark(url,m);
    let answer,problem;
-   try{answer=await post('/mark',{url,state:m.state,context:m.context,id:m.id,undo:m.undo,age:Math.max(0,Date.now()-(m.clicked||0))})}catch(err){problem=err}
+   try{answer=await post('/mark',{url,state:m.state,context:m.context,id:m.id,again,undo:m.undo,age:Math.max(0,Date.now()-(m.clicked||0))})}catch(err){problem=err}
    if(marks.get(url)?.id!==m.id) continue;
    if(answer){
     keepMark(url,{...m,saved:answer.at||Date.now()});

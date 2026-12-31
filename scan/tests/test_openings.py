@@ -57,6 +57,15 @@ class OpeningTests(HolesCase):
         self.assertTrue(self.together(("acme", "Senior QA Engineer", "Peru", company + " based in Peru"),
                                       ("acme", "Senior QA Engineer", "Chile", company + " based in Chile")))
 
+    def test_small_changes_one_after_the_other_do_not_join_two_openings(self):
+        ad = [f"ad{i}" for i in range(400)]
+        middle = ad[:100] + [f"x{i}" for i in range(24)] + ad[124:]
+        last = middle[:200] + [f"y{i}" for i in range(24)] + middle[224:]
+        self.jobs(*[(f"https://a.example/{i}", "acme", "SDET", "Brazil", " ".join(text), {})
+                    for i, text in enumerate((ad, middle, last))])
+        marks.set_fields("https://a.example/0", state="applied")
+        self.assertEqual([r["state"] for r in self.rows().values()], ["applied", "applied", ""])
+
     def test_too_little_text_joins_nothing(self):
         for text in ("", "Apply now"):
             for place in ("India", "Brazil"):
@@ -149,8 +158,8 @@ class UndoTests(HolesCase):
         super().setUp()
         self.write_board({self.A: listing(), self.B: listing()})
 
-    def click(self, url, state, key, was=""):
-        serve.mark_with_undo(url, key, state=state, context=dict(
+    def click(self, url, state, key, was="", again=False):
+        serve.mark_with_undo(url, key, again=again, state=state, context=dict(
             company="circle", title="Senior Quality Engineer", state=was, urls=[self.A, self.B]))
 
     def states(self):
@@ -197,14 +206,28 @@ class UndoTests(HolesCase):
         serve.undo_mark("k4")
         self.assertEqual(self.states(), ["", ""])
 
+    def test_undo_of_a_reopen_on_a_link_with_no_mark_of_its_own(self):
+        for state in ("applied", "wont"):
+            marks.F.unlink(missing_ok=True)
+            marks.set_fields(self.A, state=state, row=listing())
+            self.click(self.B, "", "reopen " + state, was=state)
+            self.assertEqual(self.states()[0], "")
+            serve.undo_mark("reopen " + state)
+            self.assertEqual(self.states()[0], state)
+
     def test_a_click_sent_again_after_a_restart_cannot_be_undone(self):
         self.click(self.A, "wont", "k5")
         serve._undo.clear()
         time.sleep(0.002)
-        self.click(self.A, "wont", "k5")
+        self.click(self.A, "wont", "k5", again=True)
         with self.assertRaisesRegex(ValueError, "too old"):
             serve.undo_mark("k5")
         self.assertEqual(self.states(), ["wont", "wont"])
+
+    def test_a_click_that_first_arrives_after_a_restart_can_be_undone(self):
+        self.click(self.A, "wont", "k8", again=True)
+        serve.undo_mark("k8")
+        self.assertEqual(self.states(), ["", ""])
 
     def test_undo_keeps_a_note_that_came_after_the_click(self):
         self.click(self.A, "wont", "k6")

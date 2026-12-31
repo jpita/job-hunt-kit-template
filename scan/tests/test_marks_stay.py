@@ -158,6 +158,11 @@ class PageTests(unittest.TestCase):
                             "sent[1].ok(9);await settle();log.push(hidden(),!!undo)")
         self.assertEqual(out["log"], [[True], [False], ["wont", ""], True, [False], False])
 
+    def test_the_page_says_when_it_sends_a_click_again(self):
+        out = self.run_page("click(0,'wont');await settle();sent[0].lost();await settle();again();await settle();"
+                            "log.push(...sent.map(s=>s.body.again),sent[0].body.id===sent[1].body.id)")
+        self.assertEqual(out["log"], [False, True, True])
+
     def test_a_refused_undo_hides_the_job_again(self):
         out = self.run_page("click(0,'wont');await settle();sent[0].ok(5);await settle();undo();await settle();"
                             "sent[1].status(400,'too old');await settle();log.push(hidden(),says.pop())")

@@ -136,20 +136,27 @@ _undo, _started = {}, {}
 _undo_lock = threading.Lock()
 
 
-def mark_with_undo(url, key, **fields):
-    """Save a click and keep what it changed, so that undo gives back exactly that."""
+def mark_with_undo(url, key, *, again=False, **fields):
+    """Save a click and keep what it changed, so that undo gives back exactly that.
+
+    `again` is a click that the page sent before. After a restart it can find its own mark.
+    """
     if not key:
         return set_mark(url, **fields)
     with _undo_lock:
         if key in _undo:
             return None
         # A click that failed halfway is sent again. Undo goes back to before its first try.
+        lost = again and key not in _started
         before, times = _started.setdefault(key, (marks.read(), set()))
         fields["at"] = fields.get("at") or marks.now()
         times.add(fields["at"])
         set_mark(url, **fields)
-        _undo[key] = url, {u: (before.get(u), item) for u, item in marks.read().items()
-                           if item.get("at") in times and item != before.get(u)}
+        if lost and (before.get(url) or {}).get("state", "") == fields.get("state", ""):
+            _undo[key] = url, {}
+        else:
+            _undo[key] = url, {u: (before.get(u), item) for u, item in marks.read().items()
+                               if item.get("at") in times and item != before.get(u)}
         for store in (_undo, _started):
             while len(store) > (200 if store is _undo else 20):
                 store.pop(next(iter(store)))
@@ -161,9 +168,7 @@ def undo_mark(key):
         url, changed = _undo.get(key) or (None, {})
         if changed is None:
             return
-        old, new = changed.get(url) or (None, None)
-        # After a restart, a click that is sent again finds its own mark. The mark before it is not known.
-        if not new or (old or {}).get("state", "") == new["state"]:
+        if not changed:
             raise ValueError("This click is too old to undo. Reopen the job on the Done with page.")
         with _mark_lock:
             if url not in marks.put_back(changed):
@@ -412,7 +417,8 @@ class Handler(BaseHTTPRequestHandler):
                 if data.get('undo'):
                     undo_mark(str(data['undo']))
                 else:
-                    mark_with_undo(url, str(data.get('id') or ''), context=data.get('context'), at=at, **fields)
+                    mark_with_undo(url, str(data.get('id') or ''), again=bool(data.get('again')),
+                                   context=data.get('context'), at=at, **fields)
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
             except OSError as e:
