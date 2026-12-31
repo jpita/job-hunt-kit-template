@@ -89,7 +89,7 @@ class DailyConfirmationTests(unittest.TestCase):
     def output(self, source, bucket='clean'):
         decision = dict(bucket=bucket, access_status=source['access_status'],
                         location_eligible='no' if bucket == 'country' else 'yes',
-                        software_qa='yes', arrangement='remote', legal_restriction=False,
+                        software_qa='no' if bucket == 'notqa' else 'yes', arrangement='remote', legal_restriction=False,
                         reason='Software QA with explicitly advertised hiring scope.',
                         evidence_ids=list(self.shared.evidence_registry(source['job']))[:3])
         if bucket == 'closed':
@@ -288,6 +288,8 @@ class DailyConfirmationTests(unittest.TestCase):
         return f"Back to jobs {saved['title']} {saved['loc']} Apply {saved['body']} Submit application"
 
     def by_place(self, source, *_):
+        if 'Technician' in source['job']['title']:
+            return self.output(source, 'notqa')
         return self.output(source, 'country' if 'Germany only' in source['job']['body'] else 'clean')
 
     def daily_run(self, *jobs, **options):
@@ -303,12 +305,13 @@ class DailyConfirmationTests(unittest.TestCase):
         del item['scan_fingerprints']
         if evidence:
             item['evidence'] = evidence
-        review_decisions.F.write_text(json.dumps(store))
         cache = bodies.load()
         row = dict(url=url)
         cache[url] = dict(cache[url], title=f"Job Application for {cache[url]['title']} at example", loc='',
                           body=self.page(row))
         bodies.save(cache)
+        item['fingerprint'] = review_decisions.fingerprint(bodies.as_job(url, cache[url]))
+        review_decisions.F.write_text(json.dumps(store))
         board = json.loads(self.board.read_text())
         board[url].update(title=cache[url]['title'], loc='')
         self.board.write_text(json.dumps(board))
@@ -477,6 +480,48 @@ class DailyConfirmationTests(unittest.TestCase):
         result, call, reader = self.daily_run(job)
         self.assertEqual((call.call_count, result['pending']), (0, 0))
 
+    HARDWARE = ('Own the integration and test of flight motors and actuators in our clean room. '
+                'Develop test automation and data acquisition for motor test stands. ' * 3)
+
+    def hardware_verdict(self, source, *_):
+        verdict = self.output(source, 'notqa')
+        verdict['reason'] = 'Hardware test role: "integration and test of flight motors and actuators"'
+        return verdict
+
+    def test_a_quoted_wrong_role_verdict_stands_when_the_posting_names_test_tools(self):
+        for body in (self.HARDWARE, self.HARDWARE + ' Selenium and Playwright are a plus.'):
+            job = dict(title='Integration & Test Engineer II', loc='Example City, CA', body=body)
+            decision = dict(bucket='notqa', location_eligible='unclear', arrangement='onsite', software_qa='no',
+                            legal_restriction=False,
+                            reason='"integration and test of flight motors and actuators"')
+            self.assertEqual(agent.guard_exclusion(job, decision), decision)
+            self.assertEqual(agent.review_conflict(job, decision), '')
+
+    def test_a_wrong_role_verdict_with_no_posting_quote_keeps_a_software_qa_job_visible(self):
+        job = dict(title='Senior QA Engineer', loc='Remote LATAM', body=self.TEXT + ' Selenium test automation.')
+        for reason in ('Not a software QA role.', 'Hardware role: "bench testing of motors and actuators"'):
+            decision = dict(bucket='notqa', location_eligible='yes', arrangement='remote', software_qa='no',
+                            legal_restriction=False, reason=reason)
+            guarded = agent.guard_exclusion(job, decision)
+            self.assertEqual((guarded['bucket'], guarded['software_qa']), ('check', 'unclear'))
+
+    def test_a_role_the_removed_tool_rule_put_back_is_judged_again_once(self):
+        job = self.posting(title='Integration & Test Engineer II', loc='', body=self.HARDWARE)
+        self.daily_run(job)
+        store = review_decisions.load()
+        store[self.url].update(bucket='check', reason=agent.ROLE_OVERRIDE, location_eligible='unclear')
+        review_decisions.F.write_text(json.dumps(store))
+        marks.set_fields(self.url, state='')
+        agent.snapshot(self.before)
+        self.board_read(job)
+        result, call, reader = self.run_with_chrome(self.hardware_verdict)
+        self.assertEqual((call.call_count, reader.call_count, result['archived']), (1, 0, 1))
+        self.assertEqual(self.row()['bucket'], 'luna_filtered')
+        agent.snapshot(self.before)
+        self.board_read(job)
+        result, call, reader = self.run_with_chrome(self.hardware_verdict)
+        self.assertEqual((call.call_count, result['pending']), (0, 0))
+
     def test_the_quote_check_reads_the_words_and_not_the_spacing_case_or_punctuation(self):
         def guard(bucket, reason, body, **fields):
             decision = dict(bucket=bucket, location_eligible='no', arrangement='onsite', software_qa='no',
@@ -522,7 +567,7 @@ class DailyConfirmationTests(unittest.TestCase):
         return result, call, page
 
     def excluded_by_the_rules(self, number=1):
-        job = self.posting(number, loc='United States', body=self.GERMANY)
+        job = self.posting(number, title='Hardware Test Technician', loc='United States', body=self.GERMANY)
         agent.snapshot(self.before)
         self.board_read(job)
         self.assertTrue(self.row(job['url'])['hard'])
@@ -543,7 +588,7 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual((call.call_count, page.call_count, result['pending']), (0, 0, 0))
 
     def excluded_jobs(self, count):
-        jobs = [self.posting(number, title=f'Senior QA Engineer, team {number}', loc='United States',
+        jobs = [self.posting(number, title=f'Hardware Test Technician, team {number}', loc='United States',
                              body=self.GERMANY + f'\nYou join team {number}.') for number in range(1, count + 1)]
         agent.snapshot(self.before)
         self.board_read(*jobs)
@@ -561,7 +606,7 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual((call.call_count, page.call_count), (4, 0))
         self.assertEqual((result['reviewed'], result['no_page_read'], result['pending']), (4, 4, 0))
         reviews = review_decisions.load()
-        self.assertEqual([reviews[job['url']]['bucket'] for job in jobs], ['country'] * 4)
+        self.assertEqual([reviews[job['url']]['bucket'] for job in jobs], ['notqa'] * 4)
 
     def test_saved_text_reviews_fill_the_pause_between_two_page_reads(self):
         self.assertEqual(agent.fill_page_gaps(list('abcdefgh'), set('cdefgh'), share=2), list('acdbefgh'))
@@ -570,7 +615,7 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual(agent.fill_page_gaps(list('abcd'), set('d')), list('adbc'))
         open_jobs = [self.posting(number, title=f'Senior QA Engineer, group {number}',
                                   body=self.TEXT + f'\nYou join group {number}.') for number in (1, 2)]
-        excluded = [self.posting(number, title=f'Senior QA Engineer, team {number}', loc='United States',
+        excluded = [self.posting(number, title=f'Hardware Test Technician, team {number}', loc='United States',
                                  body=self.GERMANY + f'\nYou join team {number}.') for number in range(3, 8)]
         agent.snapshot(self.before)
         self.board_read(*open_jobs, *excluded)
@@ -667,12 +712,12 @@ class DailyConfirmationTests(unittest.TestCase):
             again, call = self.run_check(review, use_browser=True)
         self.assertEqual((again['failed'], again['pending'], call.call_count), (0, 0, 0))
 
-    def three_reads(self, read, review=None):
+    def three_reads(self, read, review=None, runs=agent.READ_TRIES):
         """Run the review once per READ_TRIES with this page reader. Return each (reviewed, failed, pending)."""
         import browser_reader
         import verify
         outcomes = []
-        for _ in range(agent.READ_TRIES):
+        for _ in range(runs):
             with mock.patch.object(browser_reader, 'ask_ahead'), mock.patch.object(browser_reader, 'ask_shot', return_value=None), \
                     mock.patch.object(verify, 'closure_evidence', return_value=None), \
                     mock.patch.object(agent, 'browser_source', side_effect=read), \
@@ -713,8 +758,9 @@ class DailyConfirmationTests(unittest.TestCase):
                 {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Connected Chrome',
                  'read_at': '2026-12-28T10:00:00+00:00',
                  'job': dict(url=row['url'], title=row['title'], company='example', loc='', body='Sign in to continue.')})
-        outcomes, result, call = self.three_reads(sign_in_page)
-        self.assertEqual((outcomes, call.call_count), ([(0, 1, 1), (0, 1, 1), (1, 0, 0)], 0))
+        # One run reads the page twice, so the third read is the first one of the next run.
+        outcomes, result, call = self.three_reads(sign_in_page, runs=2)
+        self.assertEqual((outcomes, call.call_count), ([(0, 1, 1), (1, 0, 0)], 0))
         self.assertEqual((result['results'][0]['bucket'], result['results'][0]['reason']), ('check', agent.NO_FULL_POSTING))
         self.assertEqual(state.load(), {})
 
@@ -785,8 +831,8 @@ class DailyConfirmationTests(unittest.TestCase):
         import browser_reader
         open_jobs = [self.posting(number, title=f'Senior QA Engineer, group {number}',
                                   body=self.TEXT + f'\nYou join group {number}.') for number in (1, 2, 3)]
-        excluded = self.posting(4, title='Senior QA Engineer, team 4', loc='United States', body=self.GERMANY)
-        disputed = self.posting(5, title='Senior QA Engineer, team 5', loc='United States',
+        excluded = self.posting(4, title='Hardware Test Technician, team 4', loc='United States', body=self.GERMANY)
+        disputed = self.posting(5, title='Hardware Test Engineer, team 5', loc='United States',
                                 body=self.TEXT + '\nYou join team 5.')
         agent.snapshot(self.before)
         self.board_read(*open_jobs, excluded, disputed)
@@ -877,20 +923,21 @@ class DailyConfirmationTests(unittest.TestCase):
         self.board_read(dict(job, loc='Remote LATAM',
                              body=self.TEXT + ' This role hires in Germany only. Applicants need a German address.'))
         self.assertFalse(agent.script_verdict(self.row(), bodies.load())['hard'])
-        def onsite(source, *_):
-            return dict(self.output(source), bucket='onsite', arrangement='onsite',
-                        category=agent_review.LABELS['onsite'])
-        result, call, page = self.run_with_chrome(onsite)
+        result, call, page = self.run_with_chrome(self.by_place)
         self.assertEqual((call.call_count, page.call_count, result['no_page_read']), (1, 0, 1))
 
-    def test_the_page_is_read_when_the_posting_contradicts_the_exclusion_from_the_saved_text(self):
+    def test_only_the_page_can_exclude_a_job_for_its_place_or_office(self):
         job = self.excluded_by_the_rules()
         self.run_with_chrome(self.by_place)
         agent.snapshot(self.before)
         self.board_read(dict(job, loc='Remote LATAM',
                              body=self.TEXT + ' This role hires in Germany only. Applicants need a German address.'))
-        result, call, page = self.run_with_chrome(self.by_place)
-        self.assertEqual((call.call_count, page.call_count, result['no_page_read']), (2, 1, 0))
+        for bucket in ('country', 'onsite'):
+            def exclude(source, *_):
+                value = self.output(source, 'country')
+                return value if bucket == 'country' else dict(value, bucket=bucket, location_eligible='yes', arrangement='onsite')
+            result, call, page = self.run_with_chrome(exclude, urls=[self.url], recheck=True)
+            self.assertEqual((call.call_count, page.call_count, result['no_page_read']), (2, 1, 0))
 
     def test_the_review_step_fails_when_failed_reviews_outnumber_finished_ones(self):
         jobs = [self.posting(number, title=f'QA Engineer {number}') for number in range(1, 6)]

@@ -31,7 +31,13 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - A board read that saves text the review already read in full keeps the review. One added or changed line starts a new review.
 - A saved exclusion stands while every line it quoted is in the saved text. No page is read.
 - A saved exclusion also stands when the rules exclude the new text.
-- A job that the rules or a saved review exclude is reviewed from its saved text first. The page is read only when that text does not confirm the exclusion.
+- The page of every job is read in Chrome once. Only a job with the wrong title, or one a saved review calls the wrong role, is reviewed from its saved text first. Its page is read when that text does not confirm the wrong role.
+- A page that does not open is tried again at the end of the run. After that the job waits under Awaiting review with the reason. A page that shows no posting in 3 reads stays there too.
+- `places.py` settles the place from the page with no model call, after the review:
+  - A place abroad and no offer of remote work is Wrong country.
+  - A job marked remote in a place on your list, or in a `REMOTE_COUNTRIES` country, is a match. A posting that asks for residence or work authorization in that country is not.
+  - A remote job that names another market is in Other hiring locations. Location unclear is for a page that gives no place.
+- Each run applies the same rules to the reviews already saved. It copies the changed files to `before-place-rules/` in the run folder first, and it never changes a job you marked.
 - The queue puts 4 saved-text reviews after each review that needs a page, so they do not wait behind the page reviews. Measured on 29-12-2026: a saved-text review takes 4.3 s, a page review 34 s. The page wait itself did not get shorter (18 s).
 - The review step asks Chrome for the page of the job in hand and of the next job that needs one. Chrome loads the next page while the model reviews the job in hand. A run with `--browser-limit` asks for no page ahead.
 - A company page that shows a Greenhouse job in a frame has no job text of its own. The page script reports the board of the frame, and the reader takes the job text from the board record of that job id. A record that is not that job leaves the page text as it is.
@@ -61,6 +67,7 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - A positive review whose saved text changed is queued for a new review.
 - A new link at the same company with the same text takes the saved review. A Won't mark also covers that link.
 - An exclusion needs a quote that is in the posting. The check ignores case, spacing and punctuation. An exclusion the older check turned down is judged again once.
+- A `notqa` verdict with a verified quote stands, also when the posting names test tools. A job that the older tool rule put back on the list is judged again once.
 
 ## Chrome sessions and tabs
 

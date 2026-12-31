@@ -103,6 +103,11 @@ def record(store, key, new):
     return bool(new)
 
 
+def page_was_read(item):
+    """The review read the posting page in Chrome. Reviews saved before the flag name their reader only."""
+    return bool(item.get("location_page_checked") or "Chrome" in (item.get("reader") or ""))
+
+
 def carry(replaced):
     """Keep a review when a scan saves a text that the review has read in full.
 

@@ -10,6 +10,7 @@ import time
 from urllib.parse import urlsplit
 
 import chrome_bridge
+import places
 from posting_url import posting_url
 import scan_agent
 import storage
@@ -59,6 +60,11 @@ def page_url(row):
 def ask_ahead(row):
     """Queue the posting page of a job that a later review reads."""
     return chrome_bridge.ask(page_url(row))
+
+
+def read_again(row):
+    """Load the posting page of a job once more at its next read."""
+    chrome_bridge.read_again(page_url(row))
 
 
 def ask_shot(row):
@@ -467,7 +473,7 @@ class Reader:
             # An error page is not a read of the posting. It does not count for the 3 reads.
             raise ValueError(f"Chrome got HTTP {page['http_status']}: "
                              + (page['page_title'] or 'empty page') + '; retained for retry')
-        if (not value['readable'] or not value['title'].strip() or (len(body.strip()) < 600 and not linkedin_post)
+        if (not value['readable'] or places.walled(page['page_title'], body) or not value['title'].strip() or (len(body.strip()) < 600 and not linkedin_post)
                 or re.search(r'\[(?:content |page )?truncated\]', body, re.I)):
             raise IncompletePage('Chrome did not expose a complete posting: '
                                  + (page['page_title'] or 'empty page') + '; retained for retry',

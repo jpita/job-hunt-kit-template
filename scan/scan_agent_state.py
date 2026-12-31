@@ -5,6 +5,9 @@ import config
 import storage
 from review_decisions import identity
 
+READ_TRIES = 3
+# Chrome opened the page and never got the posting. The report keeps the job under "Awaiting review" for you.
+NO_FULL_POSTING = f"The page did not show the full posting in {READ_TRIES} reads. Open the link to check it."
 F = config.STATE / "agent-check-pending.json"
 
 

@@ -264,6 +264,22 @@ def _fixture_page(path, url):
                 http_status=page.get('status', 404) if page else 404)
 
 
+def page_key(url):
+    """The queue name of a page. After read_again(url) it is a new name, so the saved answer does not count."""
+    key = hashlib.sha256(url.encode()).hexdigest()
+    directory = os.environ.get(DIRECTORY)
+    if directory and (Path(directory) / f'{key}.again').exists():
+        return hashlib.sha256(('again ' + url).encode()).hexdigest()
+    return key
+
+
+def read_again(url):
+    """Let the next read(url) load the page once more. The page session keeps one answer for each page."""
+    directory = os.environ.get(DIRECTORY)
+    if directory and Path(directory).is_dir():
+        (Path(directory) / f'{hashlib.sha256(url.encode()).hexdigest()}.again').touch()
+
+
 def read(url):
     try:
         parts = urlsplit(url)
@@ -278,7 +294,7 @@ def read(url):
     if not enabled():
         ensure_pages()
     path = Path(os.environ[DIRECTORY])
-    key = hashlib.sha256(url.encode()).hexdigest()
+    key = page_key(url)
     request = path / f'{key}.request'
     response = path / f'{key}.response'
     dispatched = path / f'{key}.dispatched'
@@ -342,7 +358,7 @@ def _ask(url, key, **extra):
 
 def ask(url):
     """Queue a page in the open page session and return at once. A later read(url) takes the result."""
-    return _ask(url, hashlib.sha256(url.encode()).hexdigest())
+    return _ask(url, page_key(url))
 
 
 def ask_shot(url):
