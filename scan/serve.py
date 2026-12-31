@@ -133,32 +133,42 @@ def set_mark(url, *, context=None, at=None, **fields):
 
 
 _undo, _started = {}, {}
+_undo_lock = threading.Lock()
 
 
 def mark_with_undo(url, key, **fields):
     """Save a click and keep what it changed, so that undo gives back exactly that."""
     if not key:
         return set_mark(url, **fields)
-    if key in _undo:
-        return None
-    # A click that failed halfway is sent again. Undo goes back to before its first try.
-    before, times = _started.setdefault(key, (marks.read(), set()))
-    fields["at"] = fields.get("at") or marks.now()
-    times.add(fields["at"])
-    set_mark(url, **fields)
-    _undo[key] = {u: (before.get(u), item) for u, item in marks.read().items()
-                  if item.get("at") in times and item != before.get(u)}
-    for store in (_undo, _started):
-        while len(store) > (200 if store is _undo else 20):
-            store.pop(next(iter(store)))
-    _started.pop(key, None)
+    with _undo_lock:
+        if key in _undo:
+            return None
+        # A click that failed halfway is sent again. Undo goes back to before its first try.
+        before, times = _started.setdefault(key, (marks.read(), set()))
+        fields["at"] = fields.get("at") or marks.now()
+        times.add(fields["at"])
+        set_mark(url, **fields)
+        _undo[key] = url, {u: (before.get(u), item) for u, item in marks.read().items()
+                           if item.get("at") in times and item != before.get(u)}
+        for store in (_undo, _started):
+            while len(store) > (200 if store is _undo else 20):
+                store.pop(next(iter(store)))
+        _started.pop(key, None)
 
 
 def undo_mark(key):
-    if key not in _undo:
-        raise ValueError("This click is too old to undo. Reopen the job on the Done with page.")
-    with _mark_lock:
-        marks.put_back(_undo[key])
+    with _undo_lock:
+        url, changed = _undo.get(key) or (None, {})
+        if changed is None:
+            return
+        old, new = changed.get(url) or (None, None)
+        # After a restart, a click that is sent again finds its own mark. The mark before it is not known.
+        if not new or (old or {}).get("state", "") == new["state"]:
+            raise ValueError("This click is too old to undo. Reopen the job on the Done with page.")
+        with _mark_lock:
+            if url not in marks.put_back(changed):
+                raise ValueError("This job changed again after the click. Reopen it on the Done with page.")
+        _undo[key] = url, None
 
 
 def schedule_rebuild():

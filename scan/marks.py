@@ -141,13 +141,23 @@ def set_fields(url, *, row=None, by_review=False, at=None, **fields):
 
 
 def put_back(changed):
-    """Undo a click: {link: (entry before, entry after)}. A link that changed again since then stays."""
+    """Undo a click: {link: (entry before, entry after)}. Returns the links that got their mark back.
+
+    A link with a newer decision stays. A newer note stays too.
+    """
+    done = set()
     with locked():
         marks = read()
         for url, (before, after) in changed.items():
-            if marks.get(url) == after:
-                marks[url] = dict(before or _entry({}), at=now())
+            entry = marks.get(url) or {}
+            if (entry.get("state"), entry.get("at")) != (after["state"], after.get("at")):
+                continue
+            back = dict(before or _entry({}), at=now())
+            back.update({k: entry[k] for k in ("verdict", "note") if entry[k] != after[k]})
+            marks[url] = back
+            done.add(url)
         save(marks)
+    return done
 
 
 def is_handled(entry):
