@@ -113,7 +113,7 @@ def fetch_lever(slug, jid, url):
         return None
     cats = d.get("categories") or {}
     return dict(
-        title=d.get("text", ""), url=url, company=slug,
+        title=d.get("text", ""), url=url, company=slug, board_url=d.get("hostedUrl") or "",
         loc=" / ".join(cats.get("allLocations") or [cats.get("location", "")]),
         country=d.get("country") or "",
         remote=(d.get("workplaceType") == "remote"),
@@ -128,7 +128,7 @@ def fetch_greenhouse(slug, jid, url):
     if not d:
         return None
     return dict(
-        title=d.get("title", ""), url=url, company=slug,
+        title=d.get("title", ""), url=url, company=slug, board_url=d.get("absolute_url") or "",
         loc=(d.get("location") or {}).get("name", ""), country="",
         body=rules.strip_greenhouse(d.get("content")), pay="",
         posted=posted_date(d.get("first_published")))
@@ -147,7 +147,7 @@ def fetch_ashby(slug, jid, url):
             locs = [j.get("location", "")] + [
                 s.get("location", "") for s in (j.get("secondaryLocations") or [])]
             return dict(
-                title=j.get("title", ""), url=url, company=slug,
+                title=j.get("title", ""), url=url, company=slug, board_url=j.get("jobUrl") or "",
                 loc=" / ".join(x for x in locs if x), country="",
                 remote=j.get("isRemote"),
                 body=rules.strip(j.get("descriptionHtml")),

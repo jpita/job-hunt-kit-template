@@ -75,6 +75,17 @@ def link_works(url, jid):
     return jid in final
 
 
+def on_board_page(job, jid, url):
+    """True when the board API lists the job and says its page is on the board's own site.
+
+    Such a page opens as long as the API lists the job, so Chrome is not needed. A job that
+    the board shows on the employer's site can have a dead link, so Chrome reads that one.
+    """
+    hosts = [(urlsplit(link).hostname or "").lower() for link in (url, (job or {}).get("board_url") or "")]
+    return (all(host.endswith((".greenhouse.io", ".lever.co", ".ashbyhq.com")) for host in hosts)
+            and jid in url and jid in job["board_url"])
+
+
 def working_link(src, slug, jid, current):
     """The first link that actually opens the posting, or "" when none does."""
     if link_works(current, jid):
@@ -223,7 +234,10 @@ def check(row):
         evidence = closure_evidence(row) if state != 'live' else None
         return ('closed' if evidence else state), row['url'] if state == 'live' else '', evidence
     try:
-        on_api = bool(g.FETCH[src](slug, jid, row["url"]))
+        job = g.FETCH[src](slug, jid, row["url"])
+        on_api = bool(job)
+        if on_board_page(job, jid, row["url"]):
+            return "live", row["url"], None
         link = working_link(src, slug, jid, row["url"])
     except Unread:
         raise
