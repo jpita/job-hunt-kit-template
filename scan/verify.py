@@ -288,6 +288,19 @@ def chrome_gone(reason):
     return chrome_bridge.NO_CALLS in reason or chrome_bridge.GONE in reason or chrome_bridge.lost(reason)
 
 
+def checked(row):
+    """check(), and whether the row asked Chrome for a page."""
+    before = g.page_read.asked
+    return [*check(row), g.page_read.asked > before]
+
+
+def gone_in_a_row(gone, result):
+    """A row that did not ask Chrome for a page says nothing about the session."""
+    if chrome_gone(result[3]):
+        return gone + 1
+    return gone if result[5:] == (False,) else 0
+
+
 def check_rows(rows, stop_at=None):
     # Reuse Chrome sessions and let an available worker take the next posting.
     available = SimpleQueue()
@@ -296,8 +309,8 @@ def check_rows(rows, stop_at=None):
         worker = available.get()
         try:
             request = {key: row[key] for key in ('url', 'company', 'src', 'alt_url') if key in row}
-            status, link, evidence = worker.request(request)
-            return status, link, evidence, "", False
+            status, link, evidence, *chrome = worker.request(request)
+            return (status, link, evidence, "", False, *chrome)
         except TimeoutError as error:
             return "unknown", "", None, str(error), True
         except (OSError, ValueError) as error:
@@ -322,7 +335,7 @@ def check_rows(rows, stop_at=None):
             for future in done:
                 row = pending.pop(future)
                 result = future.result()
-                gone = gone + 1 if chrome_gone(result[3]) else 0
+                gone = gone_in_a_row(gone, result)
                 halted = gone >= CHROME_GONE_ROWS or (stop_at and time.monotonic() >= stop_at)
                 next_row = None if halted else next(remaining, None)
                 if next_row is not None:
@@ -360,8 +373,8 @@ def main():
     gone = 0
     for number, (row, result) in enumerate(check_rows(rows, stop_at), 1):
         done = number
-        status, link, evidence, reason, expired = result
-        gone = gone + 1 if chrome_gone(reason) else 0
+        status, link, evidence, reason, expired = result[:5]
+        gone = gone_in_a_row(gone, result)
         url = row["url"]
         counts[status] += 1
         timed_out += expired
@@ -414,7 +427,7 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--link-worker"]:
-        serve_links(check)
+        serve_links(checked)
         sys.exit(0)
     with (HERE / ".verification.lock").open("a+") as lock:
         try:

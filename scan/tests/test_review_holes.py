@@ -274,6 +274,9 @@ class VerificationResultTests(unittest.TestCase):
         self.assertFalse(record['ok'])
         self.assertEqual(self.code, 1)
         self.assertIn('Chrome stopped reading pages', record['why'])
+        # Rows that asked Chrome for nothing do not end the streak.
+        self.verify([gone, (*live, False)] * verify.CHROME_GONE_ROWS)
+        self.assertEqual(self.code, 1)
         saved = self.verify([live] * 20 + [gone] * 3)
         record = [entry for entry in json.loads(runlog.F.read_text()) if entry['kind'] == 'verification'][-1]
         self.assertTrue(record['ok'])
