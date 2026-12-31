@@ -20,7 +20,7 @@ files or me/search.py changes. To start it again by hand:
 
   launchctl kickstart -k gui/$(id -u)/com.$(whoami).job-scan-server
 """
-import argparse, datetime, json, os, pathlib, subprocess, sys, threading, time, traceback, webbrowser
+import argparse, datetime, json, os, pathlib, pickle, subprocess, sys, threading, time, traceback, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import config
@@ -34,10 +34,11 @@ CODE = pathlib.Path(__file__).resolve().parent
 PAGE = HERE / "report.html"
 ASIDE = HERE / "report-rejected.html"
 SALARY = HERE / "salary-boards.html"
-# Any of these changing means the page is out of date.
+ROWS = HERE / "report-rows.pickle"
+# Any of these changing means the page is out of date. Your clicks are not here: page() puts them on it.
 WATCH = [HERE / n for n in (
-    "work/linkedin/results.json", "board-seen.json", "google-seen.json", "feedback.json",
-    "rule-reports.json", "runs.json", "agent-check-pending.json",
+    "work/linkedin/results.json", "board-seen.json", "google-seen.json",
+    "runs.json", "agent-check-pending.json",
     "link-checks.json", "posting-reviews.json",
     "salary-boards.json", "salary-rates.json")] + [
     CODE / n for n in (
@@ -110,11 +111,9 @@ def set_mark(url, *, context=None, at=None, **fields):
         if not isinstance(variants, list) or any(not isinstance(u, str) or len(u) > MAX_URL
                 or not u.startswith(('https://', 'http://')) for u in variants):
             raise ValueError('Invalid grouped job links')
-        role = report.role_identity({**row, 'url': url})
         identities = {report.job_identity(u) for u in [url, *variants]}
-        applied = {u for u, item in saved.items() if item['state'] == 'applied'
-                   and (report.job_identity(u) in identities
-                        or (item.get('application') and report.role_identity({**item['application'], 'url': u}) == role))}
+        applied = {u for u, item in saved.items()
+                   if item['state'] == 'applied' and report.job_identity(u) in identities}
         targets = {url}
         if state in ('applied', 'wont'):
             protected = {report.job_identity(u) for u, item in saved.items()
@@ -133,13 +132,57 @@ def set_mark(url, *, context=None, at=None, **fields):
         return entry
 
 
-def schedule_rebuild(delay=0.5):
-    """Coalesce quick clicks and rebuild after the save has been acknowledged."""
+_undo, _started = {}, {}
+_undo_lock = threading.Lock()
+
+
+def mark_with_undo(url, key, *, again=False, **fields):
+    """Save a click and keep what it changed, so that undo gives back exactly that.
+
+    `again` is a click that the page sent before. After a restart it can find its own mark.
+    """
+    if not key:
+        return set_mark(url, **fields)
+    with _undo_lock:
+        if key in _undo:
+            return None
+        # A click that failed halfway is sent again. Undo goes back to before its first try.
+        lost = again and key not in _started
+        before, times = _started.setdefault(key, (marks.read(), set()))
+        fields["at"] = fields.get("at") or marks.now()
+        times.add(fields["at"])
+        set_mark(url, **fields)
+        if lost and (before.get(url) or {}).get("state", "") == fields.get("state", ""):
+            _undo[key] = url, {}
+        else:
+            _undo[key] = url, {u: (before.get(u), item) for u, item in marks.read().items()
+                               if item.get("at") in times and item != before.get(u)}
+        for store in (_undo, _started):
+            while len(store) > (200 if store is _undo else 20):
+                store.pop(next(iter(store)))
+        _started.pop(key, None)
+
+
+def undo_mark(key):
+    with _undo_lock:
+        url, changed = _undo.get(key) or (None, {})
+        if changed is None:
+            return
+        if not changed:
+            raise ValueError("This click is too old to undo. Reopen the job on the Done with page.")
+        with _mark_lock:
+            if url not in marks.put_back(changed):
+                raise ValueError("This job changed again after the click. Reopen it on the Done with page.")
+        _undo[key] = url, None
+
+
+def schedule_rebuild():
+    """One more build for all inputs that change in the meantime."""
     global _refresh_timer
     with _refresh_lock:
         if _refresh_timer:
             _refresh_timer.cancel()
-        _refresh_timer = threading.Timer(delay, lambda: build_if_stale(force=True))
+        _refresh_timer = threading.Timer(REBUILD_INTERVAL, lambda: build_if_stale(force=True))
         _refresh_timer.daemon = True
         _refresh_timer.start()
 
@@ -213,11 +256,6 @@ def inputs_version():
     return files, [run for run in runlog.load() if run.get("kind") != "report"][-1:]
 
 
-def saved_version():
-    """The files that hold what you clicked."""
-    return [f.stat().st_mtime_ns if f.exists() else 0 for f in (marks.F, rule_reports.F)]
-
-
 def page_version():
     return "-".join(str(f.stat().st_mtime_ns if f.exists() else 0)
                     for f in (PAGE, ASIDE, SALARY))
@@ -242,7 +280,7 @@ def build_if_stale(which=None, *, force=False):
         return which.read_bytes()
     try:
         newest = max(f.stat().st_mtime_ns for f in watched() if f.exists())
-        stale = [f for f in (PAGE, ASIDE, SALARY)
+        stale = [f for f in (PAGE, ASIDE, SALARY, ROWS)
                  if not f.exists() or f.stat().st_mtime_ns < newest]
         refresh = force or (stale and time.monotonic() - _last_build >= REBUILD_INTERVAL)
     except BaseException:
@@ -254,7 +292,7 @@ def build_if_stale(which=None, *, force=False):
 
     def rebuild():
         global _last_build
-        before, clicks = inputs_version(), saved_version()
+        before = inputs_version()
         try:
             build_report()
         except Exception:
@@ -263,14 +301,39 @@ def build_if_stale(which=None, *, force=False):
             _last_build = time.monotonic()
             _build_lock.release()
             # The page that was just built does not have what was saved during the build.
-            # A scan saves many times, so only your own clicks are built at once.
-            if saved_version() != clicks:
+            # A scan saves many times, so the next build waits.
+            if inputs_version() != before:
                 schedule_rebuild()
-            elif inputs_version() != before:
-                schedule_rebuild(REBUILD_INTERVAL)
 
     threading.Thread(target=rebuild, daemon=True).start()
     return which.read_bytes()
+
+
+_page_lock = threading.Lock()
+_pages = {}
+
+
+def page(which):
+    """The page of the last build with every saved mark on it."""
+    static = build_if_stale(which)
+    if which == SALARY or not ROWS.exists():
+        return static
+    # The state of the files is read before the files: a later save gives a new page.
+    key = [f.stat().st_mtime_ns if f.exists() else 0 for f in (ROWS, marks.F, rule_reports.F, runlog.F)]
+    key.append(int(time.time() // 60))
+    with _page_lock:
+        if _pages.get(which, (None,))[0] != key:
+            started = time.time_ns()
+            try:
+                rows = report.current_rows(pickle.loads(ROWS.read_bytes()), marks.read(), rule_reports.load())
+                text = report.render(rows, str(datetime.date.today()), report.MAIN if which == PAGE else report.ASIDE,
+                                     aside=which == PAGE, started=started)
+            except Exception:
+                # The browser still hides what you marked after this older page was built.
+                traceback.print_exc()
+                return static
+            _pages[which] = key, text.encode()
+        return _pages[which][1]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -319,7 +382,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"version": version()})
         if path in ("/", "/report.html", "/report-rejected.html", "/salary-boards.html"):
             try:
-                html = build_if_stale(
+                html = page(
                     SALARY if path == "/salary-boards.html" else ASIDE if path == "/report-rejected.html" else PAGE)
             except Exception as e:
                 return self._send(500, f"could not build the report: {e}",
@@ -351,16 +414,16 @@ class Handler(BaseHTTPRequestHandler):
             age = data.get('age')
             at = marks.now() - int(age) if isinstance(age, (int, float)) and age >= 0 else None
             try:
-                set_mark(url, context=data.get('context'), at=at, **fields)
+                if data.get('undo'):
+                    undo_mark(str(data['undo']))
+                else:
+                    mark_with_undo(url, str(data.get('id') or ''), again=bool(data.get('again')),
+                                   context=data.get('context'), at=at, **fields)
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
             except OSError as e:
                 return self._send(500, {"error": str(e)})
-            try:
-                self._send(200, {'saved': True, 'at': marks.now()})
-            finally:
-                schedule_rebuild()
-            return
+            return self._send(200, {'saved': True, 'at': marks.now()})
 
         if path == "/rule-report":
             if not (data.get("note") or "").strip() and not data.get("expected"):
@@ -387,14 +450,12 @@ class Handler(BaseHTTPRequestHandler):
                     reasons=context["reasons"],
                     company=context["company"],
                     title=context["title"],
-                    note=str(data.get("note", "")))
-            except (ValueError, TypeError, OSError) as e:
+                    note=str(data.get("note", "")), key=str(data.get("key") or ""))
+            except (ValueError, TypeError) as e:
                 return self._send(400, {"error": str(e)})
-            try:
-                self._send(200, {"item": item, "version": previous_version})
-            finally:
-                schedule_rebuild()
-            return
+            except OSError as e:
+                return self._send(500, {"error": str(e)})
+            return self._send(200, {"item": item, "version": previous_version})
         self.send_error(404)
 
 

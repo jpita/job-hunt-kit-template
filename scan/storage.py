@@ -7,10 +7,14 @@ import tempfile
 
 
 def write_text(path, value):
+    write_bytes(path, value.encode("utf-8"))
+
+
+def write_bytes(path, value):
     path = pathlib.Path(path)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".jobscan-tmp-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
+        with os.fdopen(fd, "wb") as out:
             out.write(value)
         os.replace(tmp, path)
     except BaseException:

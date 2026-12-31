@@ -39,6 +39,9 @@ import rule_reports
 import serve
 
 
+AD = ' '.join(f'word{i}' for i in range(80))
+
+
 class GroupedApplicationTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -90,6 +93,7 @@ class GroupedApplicationTests(unittest.TestCase):
         new = 'https://jobs.ashbyhq.com/circle/new-copy'
         self.data[new] = {**self.data[self.urls[1]], 'title':' Senior Quality Engineer '}
         self.write_board()
+        self.save_texts({self.urls[0]: ('Canada', AD), new: ('Brazil', AD), self.other: ('Canada', AD)})
         rows = self.rows()
         self.assertEqual(rows[new]['state'], 'applied')
         self.assertEqual(rows[new]['bucket'], 'handled')
@@ -129,7 +133,7 @@ class GroupedApplicationTests(unittest.TestCase):
         repost, regional, edited = self.urls[1], self.urls[2], 'https://jobs.ashbyhq.com/circle/edited'
         self.data[edited] = self.data[self.urls[0]].copy()
         self.write_board()
-        text = 'Test the payments platform. Candidates must reside in Canada.'
+        text = AD + ' Candidates must reside in Canada.'
         self.save_texts({self.urls[0]: ('Canada', text), repost: ('Canada', text), regional: ('Brazil', text),
                          edited: ('Canada', text + ' Now open to Latin America.'),
                          self.other: ('Canada', text)})
@@ -143,7 +147,7 @@ class GroupedApplicationTests(unittest.TestCase):
 
     def test_reopening_a_repost_covered_by_a_wont_reopens_it(self):
         repost = self.urls[1]
-        text = 'Test the payments platform. Candidates must reside in Canada.'
+        text = AD + ' Candidates must reside in Canada.'
         self.save_texts({self.urls[0]: ('Canada', text), repost: ('Canada', text)})
         marks.set_fields(self.urls[0], state='wont', note='Not for me')
         row = self.rows()[repost]

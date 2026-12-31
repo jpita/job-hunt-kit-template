@@ -32,7 +32,7 @@ def load():
     try:
         d = json.loads(F.read_text())
         return d if isinstance(d, list) else []
-    except (json.JSONDecodeError, OSError):
+    except json.JSONDecodeError:
         return []
 
 
@@ -48,8 +48,8 @@ def save(items):
 
 
 def add(url, bucket_now, expected="", reasons=(), company="", title="",
-        note=""):
-    """Record one wrong-bucket report. Returns it."""
+        note="", key=""):
+    """Record one wrong-bucket report. Returns it. The page sends a report again with the same key."""
     if expected not in BUCKETS:
         raise ValueError(f"expected must be one of {BUCKETS}")
     item = dict(url=url, company=company[:80], title=title[:200],
@@ -58,9 +58,12 @@ def add(url, bucket_now, expected="", reasons=(), company="", title="",
                 note=note[:1000], date=str(datetime.date.today()), open=True)
     with locked():
         items = load()
-        items.append(item)
+        known = next((i for i in items if key and i.get("key") == key and i["url"] == url), None)
+        if known:
+            return known
+        items.append(dict(item, key=key[:80]) if key else item)
         save(items)
-    return item
+    return items[-1]
 
 
 NO_REASON = "(no reason recorded)"
