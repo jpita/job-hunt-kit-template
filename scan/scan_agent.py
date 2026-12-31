@@ -397,7 +397,7 @@ COUNTRY_QUOTE = re.compile(
     r'\b(?:hire|hiring|employ|open to|residents?|applicants?|candidates?|based|located|residing|residir|candidatos)\b'
     r'|\b(?:remote|work(?:ing)?)(?: work)?[ :(,-]+(?:from )?within (?!.*(?:hours?|time ?zones?|miles?|km)\b)\w+'
     r'|\b(?:US|USA|UK|Canada|United States|Germany|India)[ -]only\b'
-    r'|\blooking for\b.{0,120}\bbased in\b|\bnot based in\b.{0,80}\bnot a fit\b'
+    r'|\bnot based in\b.{0,80}\bnot a fit\b'
     r'|\blocals only\b|\b(?:necessary|required|need) to live\b', re.I)
 # A posting states the work arrangement as a one or two word label.
 ONSITE_LABEL = re.compile(r'\b(?:hybrid|h[íi]brid[oa]|on[- ]?site|presencial|in[- ]office)\b', re.I)

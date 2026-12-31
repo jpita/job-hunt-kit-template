@@ -20,7 +20,7 @@ files or me/search.py changes. To start it again by hand:
 
   launchctl kickstart -k gui/$(id -u)/com.$(whoami).job-scan-server
 """
-import argparse, datetime, json, os, pathlib, sys, threading, time, traceback, webbrowser
+import argparse, datetime, json, os, pathlib, subprocess, sys, threading, time, traceback, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import config
@@ -57,6 +57,9 @@ def watched():
 _build_lock = threading.Lock()
 _last_build = 0.0
 REBUILD_INTERVAL = 30
+MAX_URL = 2000
+# A click carries every link of its role.
+MAX_BODY = 1 << 20
 _mark_lock = threading.Lock()
 _refresh_lock = threading.Lock()
 _refresh_timer = None
@@ -69,13 +72,19 @@ def other_spellings(url, saved):
             if u != url and marks.is_handled(item) and report.job_identity(u) == job]
 
 
-def set_mark(url, *, context=None, **fields):
+def set_mark(url, *, context=None, at=None, **fields):
     """Apply, pass on or reopen a grouped role while retaining individual notes."""
     with _mark_lock:
         state = fields.get('state')
         if state not in ('applied', 'wont', ''):
             return marks.set_fields(url, **fields)
+        at = at or marks.now()
         saved = marks.load()
+        job = report.job_identity(url)
+        newer = [item for u, item in saved.items() if item.get('at', 0) > at and item['state'] != state
+                 and report.job_identity(u) == job]
+        if newer:
+            return newer[0]
         row = context if isinstance(context, dict) else None
         variants = []
         if row is None:
@@ -90,22 +99,22 @@ def set_mark(url, *, context=None, **fields):
                             if report.role_identity(item) == report.role_identity(row)]
         if not row or not all(isinstance(row.get(k), str) and row[k].strip()
                               for k in ('company', 'title')):
-            if state == 'applied':
+            if state == 'applied' and not (row and all(isinstance(row.get(k), str) for k in ('company', 'title'))):
                 raise ValueError('Refresh the page and try marking Applied again')
-            entry = marks.set_fields(url, **fields)
+            entry = marks.set_fields(url, row=row, at=at, **fields)
             if state == '':
                 for other in other_spellings(url, saved):
-                    marks.set_fields(other, state=state)
+                    marks.set_fields(other, at=at, state=state)
             return entry
         variants = row.get('urls', variants)
-        if not isinstance(variants, list) or any(not isinstance(u, str) or len(u) > 500
+        if not isinstance(variants, list) or any(not isinstance(u, str) or len(u) > MAX_URL
                 or not u.startswith(('https://', 'http://')) for u in variants):
             raise ValueError('Invalid grouped job links')
-        role = report.role_identity(row)
+        role = report.role_identity({**row, 'url': url})
         identities = {report.job_identity(u) for u in [url, *variants]}
         applied = {u for u, item in saved.items() if item['state'] == 'applied'
                    and (report.job_identity(u) in identities
-                        or (item.get('application') and report.role_identity(item['application']) == role))}
+                        or (item.get('application') and report.role_identity({**item['application'], 'url': u}) == role))}
         targets = {url}
         if state in ('applied', 'wont'):
             protected = {report.job_identity(u) for u, item in saved.items()
@@ -118,19 +127,19 @@ def set_mark(url, *, context=None, **fields):
                            if item['state'] == 'wont' and report.job_identity(u) in identities)
         if state == '':
             targets.update(other_spellings(url, saved))
-        entry = marks.set_fields(url, row=row, **fields)
-        for other in sorted(targets - {url}):
-            marks.set_fields(other, row=row, state=state)
+        entry = marks.set_fields(url, row=row, at=at, **fields)
+        for other in sorted(u for u in targets - {url} if saved.get(u, {}).get('at', 0) <= at):
+            marks.set_fields(other, row=row, at=at, state=state)
         return entry
 
 
-def schedule_rebuild():
+def schedule_rebuild(delay=0.5):
     """Coalesce quick clicks and rebuild after the save has been acknowledged."""
     global _refresh_timer
     with _refresh_lock:
         if _refresh_timer:
             _refresh_timer.cancel()
-        _refresh_timer = threading.Timer(0.5, lambda: build_if_stale(force=True))
+        _refresh_timer = threading.Timer(delay, lambda: build_if_stale(force=True))
         _refresh_timer.daemon = True
         _refresh_timer.start()
 
@@ -182,7 +191,7 @@ def restart_on_new_code(now=None):
     if "--no-open" not in args:
         args.append("--no-open")
     # No mark and no report is half written when the process is replaced.
-    with _mark_lock, _build_lock:
+    with _build_lock, _mark_lock:
         print(f"{datetime.datetime.now():%H:%M:%S} code changed ({', '.join(f.name for f in changed)}). "
               f"Starting again.", flush=True)
         os.execv(sys.executable, [sys.executable, *args[1:]])
@@ -204,9 +213,19 @@ def inputs_version():
     return files, [run for run in runlog.load() if run.get("kind") != "report"][-1:]
 
 
+def saved_version():
+    """The files that hold what you clicked."""
+    return [f.stat().st_mtime_ns if f.exists() else 0 for f in (marks.F, rule_reports.F)]
+
+
 def page_version():
     return "-".join(str(f.stat().st_mtime_ns if f.exists() else 0)
                     for f in (PAGE, ASIDE, SALARY))
+
+
+def build_report():
+    """Build in another process. Threads share one processor, so a click would wait for the build."""
+    subprocess.run([sys.executable, str(CODE / "report.py")], check=True)
 
 
 def build_if_stale(which=None, *, force=False):
@@ -216,7 +235,7 @@ def build_if_stale(which=None, *, force=False):
     if not which.exists():
         with _build_lock:
             if not which.exists():
-                report.main()
+                build_report()
                 _last_build = time.monotonic()
         return which.read_bytes()
     if not _build_lock.acquire(blocking=False):
@@ -235,17 +254,20 @@ def build_if_stale(which=None, *, force=False):
 
     def rebuild():
         global _last_build
-        before = inputs_version()
+        before, clicks = inputs_version(), saved_version()
         try:
-            report.main()
+            build_report()
         except Exception:
             traceback.print_exc()
         finally:
             _last_build = time.monotonic()
             _build_lock.release()
             # The page that was just built does not have what was saved during the build.
-            if inputs_version() != before:
+            # A scan saves many times, so only your own clicks are built at once.
+            if saved_version() != clicks:
                 schedule_rebuild()
+            elif inputs_version() != before:
+                schedule_rebuild(REBUILD_INTERVAL)
 
     threading.Thread(target=rebuild, daemon=True).start()
     return which.read_bytes()
@@ -311,14 +333,14 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            if n > 16384:
+            if n > MAX_BODY:
                 raise ValueError("payload too large")
             data = json.loads(self.rfile.read(n) or b"{}")
         except (ValueError, json.JSONDecodeError) as e:
             return self._send(400, {"error": str(e)})
 
         url = (data.get("url") or "").strip()
-        if not url.startswith(("http://", "https://")) or len(url) > 500:
+        if not url.startswith(("http://", "https://")) or len(url) > MAX_URL:
             return self._send(400, {"error": "url must be a job page link"})
 
         if path == "/mark":
@@ -326,12 +348,16 @@ class Handler(BaseHTTPRequestHandler):
                       if k in ("verdict", "state", "note")}
             if not fields:
                 return self._send(400, {"error": "nothing to change"})
+            age = data.get('age')
+            at = marks.now() - int(age) if isinstance(age, (int, float)) and age >= 0 else None
             try:
-                set_mark(url, context=data.get('context'), **fields)
-            except (ValueError, OSError) as e:
+                set_mark(url, context=data.get('context'), at=at, **fields)
+            except ValueError as e:
                 return self._send(400, {"error": str(e)})
+            except OSError as e:
+                return self._send(500, {"error": str(e)})
             try:
-                self._send(200, {'saved': True})
+                self._send(200, {'saved': True, 'at': marks.now()})
             finally:
                 schedule_rebuild()
             return

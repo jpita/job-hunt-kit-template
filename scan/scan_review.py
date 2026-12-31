@@ -225,15 +225,15 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
         raise ValueError('Incomplete posting evidence cannot change routing')
     if manual_mark(url):
         return dict(status='manual_mark_preserved', changed=False)
-    identity = report.job_identity(url)
+    identity = report.link_identity(url)
     today = datetime.datetime.now(_zone()).date().isoformat()
     bucket = decision['bucket']
     reason = f'{NAME}: {decision["reason"]}'
     soft = [review_decisions.PREFIX+bucket, reason] if bucket != 'closed' else [reason]
     board = json.loads(report.BOARD.read_text()) if report.BOARD.exists() else {}
     google = json.loads(report.GOOGLE.read_text()) if report.GOOGLE.exists() else []
-    aliases = {key for key in board if report.job_identity(key) == identity}
-    aliases.update(item['url'] for item in google if report.job_identity(item['url']) == identity)
+    aliases = {key for key in board if report.link_identity(key) == identity}
+    aliases.update(item['url'] for item in google if report.link_identity(item['url']) == identity)
     if not aliases:
         google.append(dict(url=url, company=job.get('company') or row.get('company') or '?',
             title=posting_title(url, job['title'], job.get('company') or row.get('company'), job.get('body')),
@@ -299,7 +299,7 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
             fields['state'] = 'luna_filtered'
         elif entry.get('state') == 'luna_filtered':
             fields['state'] = ''
-        marks.set_fields(key, **fields)
+        marks.set_fields(key, by_review=True, **fields)
     if rebuild:
         with contextlib.redirect_stdout(io.StringIO()):
             report.main()
@@ -308,13 +308,13 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
         with rule_reports.locked():
             reports = rule_reports.load()
             for item in reports:
-                if report.job_identity(item['url']) == identity and item.get('open'):
+                if report.link_identity(item['url']) == identity and item.get('open'):
                     item.update(open=False, resolved=today, resolution=f'{NAME} one-shot review: '+LABELS[bucket])
             storage.write_json(rule_reports.F, reports, indent=1)
         if rebuild:
             with contextlib.redirect_stdout(io.StringIO()):
                 report.main()
-    actual = next(r for r in report.load(salary=False) if report.job_identity(r['url']) == identity)
+    actual = next(r for r in report.load(salary=False) if report.link_identity(r['url']) == identity)
     expected = 'luna_filtered' if bucket in ARCHIVE else bucket
     if bucket != 'closed':
         saved = review_decisions.load().get(review_decisions.identity(url), {})
@@ -334,7 +334,7 @@ def review(url, *, dry_run=False, force=False, evidence=None):
     manual = manual_mark(url)
     if manual:
         return dict(url=url, status='manual_mark_preserved', changed=False, state=manual['state'])
-    row = next((r for r in report.load() if report.job_identity(r['url']) == report.job_identity(url)), None)
+    row = next((r for r in report.load() if report.link_identity(r['url']) == report.link_identity(url)), None)
     if row:
         url = row['url']
     else:
@@ -342,7 +342,7 @@ def review(url, *, dry_run=False, force=False, evidence=None):
         row = dict(url=url, company=parsed[1] if parsed else '', title='', loc='')
     if evidence:
         job = json.loads(pathlib.Path(evidence).read_text())
-        if report.job_identity(job.get('url','')) != report.job_identity(url):
+        if report.link_identity(job.get('url','')) != report.link_identity(url):
             raise ValueError('Browser evidence must identify the requested job URL')
         if not job.get('title') or not job.get('body'):
             raise ValueError('Browser evidence needs title and full body')

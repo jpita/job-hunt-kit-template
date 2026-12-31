@@ -1,0 +1,324 @@
+"""A job that you marked must not come back."""
+import base64
+import json
+import pathlib
+import shutil
+import subprocess
+import threading
+import time
+import unittest
+from http.client import HTTPConnection
+from unittest import mock
+
+from test_report_holes import HolesCase, listing, marks, report, serve
+
+NODE = shutil.which("node")
+UUID = "403b3f43-a48d-4e5b-b22f-521fabd98a0e"
+# A small stand-in for the page. Each step of a scenario is a line of JavaScript.
+BROWSER = r"""
+const fs=require('fs');
+const input=JSON.parse(fs.readFileSync(0,'utf8'));
+const disk={...input.disk};
+const localStorage=new Proxy({
+ getItem:k=>k in disk?disk[k]:null,setItem:(k,v)=>{disk[k]=String(v)},removeItem:k=>{delete disk[k]}},
+ {ownKeys:()=>Object.keys(disk),getOwnPropertyDescriptor:()=>({enumerable:true,configurable:true})});
+function element(){
+ const names=new Set();
+ return {textContent:'',dataset:{},before(){},appendChild(){},querySelectorAll:()=>[],
+  classList:{add:(...n)=>n.forEach(x=>names.add(x)),remove:(...n)=>n.forEach(x=>names.delete(x)),
+   contains:n=>names.has(n),toggle:(n,on)=>on?names.add(n):names.delete(n)}};
+}
+const rows=input.rows.map(r=>Object.assign(element(),{
+ dataset:{jobUrl:r.url,state:r.state||'',context:JSON.stringify({company:'c',title:'t',urls:r.urls||[r.url]})},closest:()=>null}));
+const events={},wins={},timers=[],sent=[];
+const document={body:{dataset:{built:String(input.built)}},createElement:element,
+ querySelector:()=>element(),querySelectorAll:s=>s==='.job'?rows:[],
+ addEventListener:(n,f)=>(events[n]=events[n]||[]).push(f)};
+const window={addEventListener:(n,f)=>{wins[n]=f}};
+const says=[];const say=m=>says.push(m);
+const live=true,applyFilter=()=>{},saveView=()=>{},bumpCount=()=>{},location={reload(){}};
+const setTimeout=(f,ms)=>{timers.push({f,ms});return timers.length},clearTimeout=()=>{},setInterval=()=>{};
+const fetch=(path,o)=>new Promise((yes,no)=>sent.push({body:JSON.parse(o.body),
+ ok:at=>yes({ok:true,status:200,json:async()=>({saved:true,at})}),
+ status:(s,error)=>yes({ok:false,status:s,json:async()=>({error})}),lost:()=>no(new Error('timeout'))}));
+const settle=async()=>{for(let i=0;i<20;i++)await new Promise(r=>setImmediate(r))};
+const click=(i,state)=>{
+ const b={dataset:{mark:state,url:rows[i].dataset.jobUrl},closest:s=>s==='.job'?rows[i]:s.includes('data-mark')?b:null};
+ events.click.forEach(f=>f({target:b}));
+};
+const again=()=>timers.filter(t=>t.f.name==='sendMarks').pop().f();
+const hidden=()=>rows.map(r=>r.classList.contains('hidden'));
+const states=()=>sent.map(s=>s.body.state);
+eval(input.script+`;(async()=>{const log=[];${input.steps};
+ process.stdout.write(JSON.stringify({log,disk,says}))})()`);
+"""
+
+
+@unittest.skipUnless(NODE, "the page script tests need node")
+class PageTests(unittest.TestCase):
+    URL = "https://a.example/1"
+
+    @classmethod
+    def setUpClass(cls):
+        page = report.render([], "2026-12-31", report.MAIN)
+        cls.script = page[page.index("let known=null;"):page.rindex("</script>")]
+
+    def run_page(self, steps, rows=None, built=1000, disk=None):
+        done = subprocess.run([NODE, "-e", BROWSER], capture_output=True, text=True, timeout=30, input=json.dumps(dict(
+            script=self.script, steps=steps, rows=rows or [dict(url=self.URL)], built=built, disk=disk or {})))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def saved(self, **mark):
+        return {"mark:" + self.URL: json.dumps(dict(state="applied", context={}, id="x", **mark))}
+
+    def test_a_lost_answer_does_not_put_the_job_back_and_the_mark_is_sent_again(self):
+        out = self.run_page("""click(0,'applied');await settle();sent[0].lost();await settle();log.push(hidden());
+            again();await settle();sent[1].ok(2000);await settle();log.push(hidden(),states())""")
+        self.assertEqual(out["log"], [[True], [True], ["applied", "applied"]])
+        self.assertEqual(json.loads(out["disk"]["mark:" + self.URL])["saved"], 2000)
+
+    def test_a_server_error_does_not_put_the_job_back(self):
+        out = self.run_page("click(0,'wont');await settle();sent[0].status(500,'disk');await settle();log.push(hidden())")
+        self.assertEqual(out["log"], [[True]])
+
+    def test_a_refused_mark_puts_the_job_back_with_the_reason(self):
+        out = self.run_page("click(0,'wont');await settle();sent[0].status(400,'bad link');await settle();log.push(hidden())")
+        self.assertEqual(out["log"], [[False]])
+        self.assertIn("bad link", out["says"][-1])
+        self.assertEqual(out["disk"], {})
+
+    def test_quick_clicks_are_all_sent_one_after_the_other(self):
+        rows = [dict(url=f"https://a.example/{i}") for i in range(12)]
+        out = self.run_page("""for(let i=0;i<12;i++)click(i,'applied');await settle();log.push(sent.length);
+            for(let i=0;i<12;i++){sent[i].ok(2000);await settle()}log.push(sent.length,hidden().every(Boolean))""", rows)
+        self.assertEqual(out["log"], [1, 12, True])
+
+    def test_one_failing_mark_does_not_stop_the_others(self):
+        rows = [dict(url="https://a.example/1"), dict(url="https://a.example/2")]
+        out = self.run_page("""click(0,'applied');click(1,'wont');await settle();sent[0].lost();await settle();
+            sent[1].ok(2000);await settle();log.push(states())""", rows)
+        self.assertEqual(out["log"], [["applied", "wont"]])
+
+    def test_an_unsaved_mark_is_sent_when_the_page_opens_again(self):
+        out = self.run_page("await settle();log.push(hidden(),states())", disk=self.saved())
+        self.assertEqual(out["log"], [[True], ["applied"]])
+
+    def test_a_report_built_before_the_save_does_not_show_the_job(self):
+        for built, hidden in ((1000, True), (2000, True), (2001, False)):
+            with self.subTest(built=built):
+                out = self.run_page("await settle();log.push(hidden(),states())", built=built, disk=self.saved(saved=2000))
+                self.assertEqual(out["log"], [[hidden], []])
+                self.assertEqual(bool(out["disk"]), hidden)
+
+    def test_the_job_stays_hidden_when_another_link_leads_its_group(self):
+        rows = [dict(url="https://a.example/9", urls=["https://a.example/9", self.URL])]
+        out = self.run_page("await settle();log.push(hidden())", rows, disk=self.saved(saved=2000))
+        self.assertEqual(out["log"], [[True]])
+
+    def test_the_last_click_on_a_job_wins(self):
+        rows = [dict(url=self.URL), dict(url=self.URL, state="applied")]
+        out = self.run_page("""click(0,'applied');await settle();rows[1].classList.remove('going','hidden');click(1,'');
+            await settle();sent[0].ok(2000);await settle();sent[1].ok(2001);await settle();log.push(states())""", rows)
+        self.assertEqual(out["log"], [["applied", ""]])
+        self.assertEqual(json.loads(out["disk"]["mark:" + self.URL])["state"], "")
+
+    def test_a_mark_in_another_tab_hides_the_job_here(self):
+        out = self.run_page("wins.storage({key:'mark:'+rows[0].dataset.jobUrl,newValue:"
+                            "JSON.stringify({state:'wont',context:{},id:'y',saved:2000})});log.push(hidden())")
+        self.assertEqual(out["log"], [[True]])
+
+
+    OTHER_TAB = "const tab=(state,more)=>wins.storage({key:'mark:'+rows[0].dataset.jobUrl,newValue:state===null?null:" \
+                "JSON.stringify({state,context:{},id:state+'1',...more})});"
+
+    def test_another_tab_that_closes_leaves_its_mark_to_this_one(self):
+        out = self.run_page(self.OTHER_TAB + "tab('wont');again();await settle();log.push(hidden(),states())")
+        self.assertEqual(out["log"], [[True], ["wont"]])
+
+    def test_a_refusal_or_a_reopen_in_another_tab_shows_the_job_here(self):
+        out = self.run_page(self.OTHER_TAB + "tab('wont');tab(null);log.push(hidden());"
+                            "tab('wont',{saved:2000});tab('',{saved:2001});log.push(hidden())")
+        self.assertEqual(out["log"], [[False], [False]])
+
+    def test_a_newer_page_in_another_tab_does_not_show_the_job_here(self):
+        out = self.run_page(self.OTHER_TAB + "tab('wont',{saved:2000});tab(null);log.push(hidden())")
+        self.assertEqual(out["log"], [[True]])
+
+
+class SameJobTests(HolesCase):
+    def test_every_link_to_one_posting_is_one_job(self):
+        gupy = base64.urlsafe_b64encode(b'{"jobId":13000167,"source":"gupy_portal"}').decode().rstrip("=")
+        for same in (
+                ("https://acme.gupy.io/jobs/13000167", f"https://acme.gupy.io/job/{gupy}=?jobBoardSource=x"),
+                ("https://boards.greenhouse.io/acme/jobs/6146737004", "https://acme.example/careers?gh_jid=6146737004",
+                 "https://boards.greenhouse.io/embed/job_app?for=acme&token=6146737004"),
+                (f"https://jobs.ashbyhq.com/acme/{UUID}", f"https://jobs.ashbyhq.com/{UUID[::-1]}/{UUID}/application"),
+                (f"https://ats.rippling.com/acme/jobs/{UUID}", f"https://ats.rippling.com/en-GB/acme/jobs/{UUID}"),
+                ("https://acme.wd3.myworkdayjobs.com/en-US/Jobs/job/SDET-1_R-54961",
+                 "https://acme.wd3.myworkdayjobs.com/jobs/job/Lisbon/SDET-1_r-54961"),
+                ("https://www.linkedin.com/jobs/view/4487026087", "https://pt.linkedin.com/jobs/view/qa-at-acme-4487026087/")):
+            self.assertEqual(len({report.job_identity(u) for u in same}), 1, same)
+
+    def test_other_postings_stay_apart(self):
+        for a, b in (("https://acme.gupy.io/jobs/1", "https://acme.gupy.io/jobs/2"),
+                     ("https://acme.gupy.io/jobs/1", "https://other.gupy.io/jobs/1"),
+                     ("https://acme.gupy.io/job/abc", "https://acme.gupy.io/job/abd"),
+                     ("https://a.wd3.myworkdayjobs.com/J/job/QA_R-1", "https://a.wd3.myworkdayjobs.com/J/job/QA_R-2"),
+                     ("https://a.wd3.myworkdayjobs.com/J/job/QA_JR_1001", "https://a.wd3.myworkdayjobs.com/J/job/Data_R_1001"),
+                     ("https://a.wd3.myworkdayjobs.com/J/job/QA_REQ_2025_0012", "https://a.wd3.myworkdayjobs.com/J/job/SDET_REQ_2026_0012"),
+                     ("https://a.wd3.myworkdayjobs.com/J/job/QA_R-1", "https://b.wd3.myworkdayjobs.com/J/job/QA_R-1")):
+            self.assertNotEqual(report.job_identity(a), report.job_identity(b))
+
+    def test_a_wont_holds_for_the_other_link_with_another_title(self):
+        board, site = "https://boards.greenhouse.io/acme/jobs/6146737004", "https://acme.example/jobs?gh_jid=6146737004"
+        self.write_board({board: listing(), site: listing(title="Careers at Acme")})
+        serve.set_mark(board, context=dict(company="circle", title="Senior Quality Engineer", state="", urls=[board]), state="wont")
+        self.assertEqual({r["state"] for r in report.load()}, {"wont"})
+
+    def test_a_filter_verdict_on_another_link_does_not_hide_the_job(self):
+        board, site = "https://boards.greenhouse.io/acme/jobs/6146737004", "https://acme.example/jobs?gh_jid=6146737004"
+        self.write_board({board: listing(), site: listing()})
+        marks.set_fields(site, state="luna_filtered")
+        self.assertEqual([(r["url"], r["state"]) for r in report.load(dashboard=True)], [(board, "")])
+
+    def test_an_application_holds_when_the_company_name_is_spelled_with_spaces(self):
+        self.write_board({"https://a.example/1": listing(company="Torc Robotics"),
+                          "https://b.example/2": listing(company="torcrobotics")})
+        marks.set_fields("https://a.example/1", row=dict(company="Torc Robotics", title="Senior Quality Engineer"), state="applied")
+        self.assertEqual({r["state"] for r in report.load()}, {"applied"})
+
+
+class SaveTests(HolesCase):
+    URL = "https://a.example/1"
+
+    def test_a_job_without_a_title_can_be_marked_applied(self):
+        serve.set_mark(self.URL, context=dict(company="circle", title="", state="", urls=[self.URL]), state="applied")
+        self.assertEqual(marks.load()[self.URL]["state"], "applied")
+
+    def test_a_review_does_not_replace_your_mark(self):
+        marks.set_fields(self.URL, state="wont")
+        marks.set_fields(self.URL, by_review=True, state="luna_filtered", note="excluded")
+        self.assertEqual((marks.load()[self.URL]["state"], marks.load()[self.URL]["note"]), ("wont", ""))
+
+    def test_a_file_that_cannot_be_read_now_does_not_lose_the_other_marks(self):
+        marks.set_fields(self.URL, state="wont")
+        real, reads = pathlib.Path.read_text, []
+
+        def busy_at_first(path, *args, **options):
+            reads.append(path)
+            if len(reads) <= 2:
+                raise OSError("busy")
+            return real(path, *args, **options)
+
+        with mock.patch.object(pathlib.Path, "read_text", busy_at_first), self.assertRaises(OSError):
+            marks.set_fields("https://a.example/2", state="wont")
+        self.assertEqual(marks.load()[self.URL]["state"], "wont")
+
+    def test_a_late_mark_does_not_replace_a_newer_decision(self):
+        context = dict(company="circle", title="QA", state="", urls=[self.URL])
+        marks.set_fields(self.URL, row=context, state="applied")
+        serve.set_mark(self.URL, context=context, at=marks.now() - 60000, state="wont")
+        self.assertEqual(marks.load()[self.URL]["state"], "applied")
+        serve.set_mark(self.URL, context={**context, "state": "applied"}, at=marks.now() + 1, state="")
+        self.assertEqual(marks.load()[self.URL]["state"], "")
+
+    def test_a_late_mark_does_not_replace_a_newer_decision_on_another_link(self):
+        urls = [self.URL, "https://a.example/2"]
+        context = dict(company="circle", title="QA", state="applied", urls=urls)
+        marks.set_fields(urls[1], row=context, state="applied")
+        serve.set_mark(urls[0], context=context, at=marks.now() - 60000, state="")
+        self.assertEqual(marks.load()[urls[1]]["state"], "applied")
+
+    def test_a_retry_after_half_a_save_marks_the_other_links(self):
+        urls = [self.URL, "https://a.example/2"]
+        context, clicked = dict(company="circle", title="QA", state="", urls=urls), marks.now()
+        marks.set_fields(urls[0], row=context, at=clicked, state="wont")
+        serve.set_mark(urls[0], context=context, at=clicked - 1, state="wont")
+        self.assertEqual([marks.load()[u]["state"] for u in urls], ["wont", "wont"])
+
+    def test_the_age_of_a_click_reaches_the_save(self):
+        save = mock.Mock()
+        self.post(dict(url=self.URL, state="wont", age=60000), save)
+        self.assertAlmostEqual(save.call_args.kwargs["at"], marks.now() - 60000, delta=5000)
+
+    def test_reopening_a_job_without_a_company_leaves_the_others(self):
+        urls = ["https://a.example/1", "https://b.example/2"]
+        for url in urls:
+            serve.set_mark(url, context=dict(company="?", title="QA", state="", urls=[url]), state="applied")
+        serve.set_mark(urls[0], context=dict(company="?", title="QA", state="applied", urls=urls[:1]), state="")
+        self.assertEqual([marks.load()[u]["state"] for u in urls], ["", "applied"])
+
+    def post(self, body, save=None):
+        server = serve.Server(("127.0.0.1", 0), serve.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with mock.patch.object(serve, "schedule_rebuild"), mock.patch.object(serve.Handler, "log_message"), \
+                mock.patch.object(serve, "set_mark", save or serve.set_mark):
+            link = HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+            self.addCleanup(link.close)
+            link.request("POST", "/mark", json.dumps(body))
+            answer = link.getresponse()
+            return answer.status, json.loads(answer.read())
+
+    def test_the_answer_says_when_the_mark_was_saved(self):
+        before = time.time_ns() // 10**6
+        status, body = self.post(dict(url=self.URL, state="wont", context=dict(
+            company="circle", title="QA", state="", urls=[self.URL] + [f"https://a.example/{'x' * 90}{i}" for i in range(400)])))
+        self.assertEqual((status, body["saved"]), (200, True))
+        self.assertGreaterEqual(body["at"], before)
+
+    def test_a_disk_error_asks_the_page_to_try_again(self):
+        status, _ = self.post(dict(url=self.URL, state="wont"), mock.Mock(side_effect=OSError("disk")))
+        self.assertEqual(status, 500)
+
+
+class BuildTests(HolesCase):
+    def setUp(self):
+        super().setUp()
+        for name in ("OUT", "OUT_NO", "OUT_SALARY"):
+            patch = mock.patch.object(report, name, self.root / f"{name}.html")
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_page_built_while_a_mark_was_saved_counts_as_old(self):
+        real = report.load
+
+        def load(**options):
+            rows = real(**options)
+            time.sleep(0.02)
+            marks.set_fields("https://a.example/1", state="wont")
+            return rows
+
+        with mock.patch.object(report, "load", load), mock.patch.object(report.runlog, "record"):
+            report.main()
+        self.assertLess(report.OUT.stat().st_mtime_ns, marks.F.stat().st_mtime_ns)
+        with mock.patch.object(report.runlog, "record"):
+            report.main()
+        self.assertGreater(report.OUT.stat().st_mtime_ns, marks.F.stat().st_mtime_ns)
+
+    def test_marks_that_cannot_be_read_stop_the_build(self):
+        report.OUT.write_text("the last good page")
+        with mock.patch.object(marks, "read", side_effect=OSError("busy")), self.assertRaises(OSError):
+            report.main()
+        self.assertEqual(report.OUT.read_text(), "the last good page")
+
+    def test_two_builds_do_not_run_at_the_same_time(self):
+        running, most = [], []
+
+        def build():
+            running.append(1)
+            most.append(len(running))
+            time.sleep(0.05)
+            running.pop()
+
+        with mock.patch.object(report, "build", build):
+            threads = [threading.Thread(target=report.main) for _ in range(3)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+        self.assertEqual(most, [1, 1, 1])
+
+
+if __name__ == "__main__":
+    unittest.main()

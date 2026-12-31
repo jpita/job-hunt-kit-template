@@ -11,8 +11,8 @@ run, and this merges them.
 Nothing is hidden. Every job either scanner saw appears here, tagged with where
 it came from and the day it first showed up.
 """
-import functools
-import datetime, html, json, pathlib, re
+import base64, contextlib, fcntl, functools
+import datetime, html, json, os, pathlib, re, time
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -241,17 +241,46 @@ def plain_url(url):
     return parts._replace(netloc=host, path=path, query=query).geturl()
 
 
+_UUID = r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
+# The number stays the same when the link has another language, slug, employer name or host.
+POSTING_IDS = [(site, re.compile(pattern, re.I)) for site, pattern in (
+    ("greenhouse", r"https?://(?:job-)?boards(?:\.eu)?\.greenhouse\.io/[^/]+/jobs/(\d+)(?:[/?#]|$)"),
+    ("greenhouse", r"https?://(?:job-)?boards(?:\.eu)?\.greenhouse\.io/embed/job_app\?(?:[^#]*&)?token=(\d+)"),
+    ("greenhouse", r"https?://[^?#]+\?(?:[^#]*&)?gh_jid=(\d+)"),
+    ("ashby", r"https?://jobs\.ashbyhq\.com/[^/]+/" + _UUID),
+    ("lever", r"https?://jobs(?:\.eu)?\.lever\.co/[^/]+/" + _UUID),
+    ("rippling", r"https?://ats\.rippling\.com/(?:[^/]+/)+jobs/" + _UUID),
+    ("workday", r"https?://([^/]+\.myworkdayjobs\.com)/(?:[^/?#]+/)*job/(?:[^/?#]+/)*[^/?#_]*_([^/?#]*\d[^/?#]*)/?(?:[?#]|$)"),
+    ("gupy", r"https?://([^/]+\.gupy\.io)/jobs/(\d+)"),
+    ("linkedin", r"https?://(?:[^/]+\.)?linkedin\.com/jobs/view/(?:[^/?#]*-)?(\d{6,})(?:[/?#]|$)"),
+)]
+GUPY_LINK = re.compile(r"https?://([^/]+\.gupy\.io)/job/([\w-]+)", re.I)
+
+
 @functools.lru_cache(maxsize=None)
 def job_identity(url):
-    """Treat every spelling of one link, and both Greenhouse hosts, as one posting."""
+    """Treat every link to one posting as one posting: the number that the job site gave it."""
     url = plain_url(url)
-    m = re.match(
-        r"https://(?:job-)?boards(?:\.eu)?\.greenhouse\.io/([^/]+)/jobs/(\d+)(?:[/?#]|$)",
-        url, re.I)
-    return ("greenhouse", m.group(1).lower(), m.group(2)) if m else ("url", url)
+    for site, pattern in POSTING_IDS:
+        m = pattern.match(url)
+        if m:
+            return (site, *(part.lower() for part in m.groups()))
+    m = GUPY_LINK.match(url)
+    if m:
+        try:
+            job = json.loads(base64.urlsafe_b64decode(m[2] + "=" * (-len(m[2]) % 4)))["jobId"]
+            return ("gupy", m[1].lower(), str(job))
+        except (ValueError, KeyError, TypeError):
+            pass
+    return ("url", url)
 
 
 UNKNOWN_COMPANIES = ("", "?", "not stated", "não informada")
+
+
+def link_identity(url):
+    """Every spelling of one link. A filter verdict covers this much, your own mark covers the posting."""
+    return review_decisions.identity(plain_url(url))
 
 
 def role_identity(row):
@@ -259,7 +288,8 @@ def role_identity(row):
     if row.get("url") and (not row["title"].strip()
                            or row["company"].strip().casefold() in UNKNOWN_COMPANIES):
         return (row["url"], "")
-    return (row["company"].strip().casefold(),
+    company = row["company"].strip().casefold()
+    return (re.sub(r"[\W_]+", "", company) or company,
             " ".join(row["title"].casefold().split()))
 
 
@@ -307,16 +337,16 @@ def source_buckets(rows):
 def load(include_verification=True, include_reviews=True, *, dashboard=False, review_sources=False, salary=True):
     """Merge history, saved reviews and, when requested, discovered postings."""
     marks = feedback.load()
-    marks_by_job = {}
+    marks_by_job, marks_by_link = {}, {}
     # A mark you made beats a filter verdict, and a newer mark beats an older one.
     def weight(mark):
         return (feedback.is_handled(mark), mark.get("state") != "luna_filtered",
                 mark.get("date", ""))
 
     for url, mark in marks.items():
-        key = job_identity(url)
-        if key not in marks_by_job or weight(mark) >= weight(marks_by_job[key]):
-            marks_by_job[key] = mark
+        for found, key in ((marks_by_job, job_identity(url)), (marks_by_link, link_identity(url))):
+            if key not in found or weight(mark) >= weight(found[key]):
+                found[key] = mark
     rows = {}
 
     if BOARD.exists():
@@ -465,6 +495,8 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
         if r["reported"] and not r.get("closed"):
             r["bucket"] = "reported"
         alias = marks_by_job.get(identity) or {}
+        if alias.get("state") not in ("applied", "wont"):
+            alias = marks_by_link.get(link_identity(url)) or {}
         m = alias if feedback.is_handled(alias) else (marks.get(url) or alias)
         r["mark"] = m.get("verdict", "")
         r["state"] = m.get("state", "")
@@ -604,7 +636,7 @@ def one_per_posting(rows):
         found.setdefault(job_identity(r['url']), []).append(r)
     out = []
     for same in found.values():
-        same.sort(key=lambda r: (not r.get('state'), r['bucket'] == 'failed', bool(r.get('agent_pending')),
+        same.sort(key=lambda r: (r.get('state') not in ('applied', 'wont'), r.get('state') == 'luna_filtered', r['bucket'] == 'failed', bool(r.get('agent_pending')),
                                  'boards' not in r['sources'], len(r['url'])))
         head = same[0]
         if len(same) > 1:
@@ -950,7 +982,7 @@ def feedback_box(r):
             f'<button type="submit" class="send">send</button></div></form>')
 
 
-def render(rows, today, sections=None, aside=True):
+def render(rows, today, sections=None, aside=True, started=0):
     rows = [r for r in rows if not is_jobgether(r)]
     waiting = [r for r in rows if r.get('agent_pending')
                and r.get('state') not in ('applied', 'wont')]
@@ -1301,16 +1333,14 @@ function bumpCount(row,delta=-1){
 
 let known=null;
 let pendingWrites=0;
-let localMarks={};
-try{localMarks=JSON.parse(store.getItem('localMarks')||'{}')}catch(e){}
-function rememberMarks(){try{store.setItem('localMarks',JSON.stringify(localMarks))}catch(e){}}
 async function post(path,body){
  const controller=path==='/mark'?new AbortController():null;
  const timer=controller&&setTimeout(()=>controller.abort(),30000);
+ const text=JSON.stringify(body);
  try{
-  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:controller?.signal});
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:text,keepalive:path==='/mark'&&text.length<20000,signal:controller?.signal});
   const d=await r.json().catch(()=>({}));
-  if(!r.ok) throw new Error(d.error||('http '+r.status));
+  if(!r.ok) throw Object.assign(new Error(d.error||('http '+r.status)),{refused:r.status>=400&&r.status<500});
   if(path==='/mark'&&d.saved!==true) throw new Error('Save was not confirmed');
   if(path==='/rule-report'&&d.item?.url!==body.url) throw new Error('Save was not confirmed');
   if(d.version) known=d.version;
@@ -1363,38 +1393,98 @@ document.addEventListener('keydown',e=>{
  }
 });
 
-document.addEventListener('click',async e=>{
+// ---------- marks
+// A mark stays in the browser until a report that was built after the save is open.
+// Only a refusal from the server puts a job back. No answer means: send it again.
+const built=+document.body.dataset.built||0;
+const marks=new Map();
+const waiting=document.createElement('div');waiting.className='offline hidden';
+document.querySelector('.bar').before(waiting);
+function keepMark(url,m){marks.set(url,m);try{localStorage.setItem('mark:'+url,JSON.stringify(m))}catch(e){}}
+function dropMark(url){marks.delete(url);try{localStorage.removeItem('mark:'+url)}catch(e){}}
+function rowsOf(url){
+ return [...document.querySelectorAll('.job')].filter(row=>
+  row.dataset.jobUrl===url||(JSON.parse(row.dataset.context).urls||[]).includes(url));
+}
+function hideMarked(url,state){
+ rowsOf(url).forEach(row=>{
+  if(row.dataset.state===state||row.classList.contains('going')) return;
+  row.classList.add('going','hidden');bumpCount(row);
+ });
+}
+function restoreRows(url){
+ rowsOf(url).forEach(row=>{
+  if(!row.classList.contains('going')) return;
+  row.classList.remove('going','hidden');bumpCount(row,1);
+  row.querySelectorAll('button[data-mark]').forEach(b=>b.disabled=false);
+ });
+ applyFilter();
+}
+function showWaiting(){
+ const n=[...marks.values()].filter(m=>!m.saved&&m.tries).length;
+ waiting.classList.toggle('hidden',!n);
+ waiting.textContent=n?n+(n===1?' mark is':' marks are')+' not saved yet. This page sends '+(n===1?'it':'them')+' again until the server answers.':'';
+}
+let sending=false,retryTimer,failedRounds=0;
+async function sendMarks(){
+ if(sending||!live) return;
+ sending=true;pendingWrites++;clearTimeout(retryTimer);
+ const tried=new Set();
+ try{
+  let next;
+  while(next=[...marks].find(([,m])=>!m.saved&&!tried.has(m.id))){
+   const [url,m]=next;tried.add(m.id);
+   let answer,problem;
+   try{answer=await post('/mark',{url,state:m.state,context:m.context,age:Math.max(0,Date.now()-(m.clicked||0))})}catch(err){problem=err}
+   if(marks.get(url)?.id!==m.id) continue;
+   if(answer){
+    keepMark(url,{...m,saved:answer.at||Date.now()});
+    say(m.state?'Marked '+(m.state==='wont'?"won't apply":'applied')+', and moved to Handled.':'Reopened.');
+   }else if(problem.refused){
+    dropMark(url);restoreRows(url);
+    say('Not saved. The job is back in the list. '+problem.message,true);
+   }else keepMark(url,{...m,tries:(m.tries||0)+1});
+   showWaiting();
+  }
+ }finally{sending=false;pendingWrites--}
+ if([...marks.values()].some(m=>!m.saved)) retryTimer=setTimeout(sendMarks,Math.min(30000,2000*2**failedRounds++));
+ else failedRounds=0;
+}
+document.addEventListener('click',e=>{
  const b=e.target.closest('button[data-mark]');
  if(!b) return;
  if(!live){say('Writes need serve.py. See the note above.',true);return}
- const row=b.closest('.job'), state=b.dataset.mark;
+ const row=b.closest('.job'), state=b.dataset.mark, url=b.dataset.url;
  if(row.classList.contains('going')) return;
- b.disabled=true;
- pendingWrites++;
- localMarks[b.dataset.url]=state;rememberMarks();
- row.classList.add('going','hidden');bumpCount(row);
+ keepMark(url,{state,context:JSON.parse(row.dataset.context),clicked:Date.now(),id:Date.now()+'-'+Math.random()});
+ hideMarked(url,state);
  say(state==='applied'?'Saving Applied…':state==='wont'?"Saving Won’t apply…":'Reopening…');
- try{
-  await post('/mark',{url:b.dataset.url,state:state,context:JSON.parse(row.dataset.context)});
-  if(state){
-   say('Marked '+(state==='wont'?"won't apply":'applied')+', and moved to Handled.');
-  }
-  else{say('Reopened.')}
- }catch(err){
-  delete localMarks[b.dataset.url];rememberMarks();
-  row.classList.remove('going','hidden');bumpCount(row,1);applyFilter();
-  say('Could not confirm save. Row restored; try again. '+err.message,true);b.disabled=false;
- }finally{pendingWrites--}
+ sendMarks();
 });
+function takeMark(key,text){
+ if(!key||!key.startsWith('mark:')) return;
+ const url=key.slice(5);
+ let m=null;
+ try{m=JSON.parse(text)}catch(e){}
+ if(!m){
+  // Another tab dropped it: refused, or saved and shown by a newer report that this tab loads next.
+  const old=marks.get(url);marks.delete(url);
+  if(old&&!old.saved) restoreRows(url);
+  return;
+ }
+ if(m.saved&&built>m.saved){dropMark(url);return}
+ const old=marks.get(url);
+ if(old&&old.state!==m.state) restoreRows(url);
+ marks.set(url,m);hideMarked(url,m.state);
+}
+try{Object.keys(localStorage).forEach(key=>takeMark(key,localStorage.getItem(key)))}catch(e){}
+window.addEventListener('storage',e=>{
+ takeMark(e.key,e.newValue);showWaiting();
+ if(!sending&&[...marks.values()].some(m=>!m.saved)){clearTimeout(retryTimer);retryTimer=setTimeout(sendMarks,5000)}
+});
+sendMarks();
 
 // ---------- refresh when a scan finishes
-document.querySelectorAll('.job').forEach(row=>{
- const url=row.dataset.jobUrl;
- if(!Object.prototype.hasOwnProperty.call(localMarks,url)) return;
- if(localMarks[url]===row.dataset.state){delete localMarks[url]}
- else{row.classList.add('going','hidden');bumpCount(row)}
-});
-rememberMarks();
 if(live){
  setInterval(async()=>{
   if(pendingWrites) return;
@@ -1410,7 +1500,8 @@ if(live){
     home_title = (' title="' + html.escape(HOME_CHIP_TITLE, quote=True) + '"') if HOME_CHIP_TITLE else ""
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>{head_title} · {date_label}</title><style>{CSS}</style></head><body>'
+            f'<title>{head_title} · {date_label}</title><style>{CSS}</style></head>'
+            f'<body data-built="{started // 10**6}">'
             f'<main class="page"><header class="masthead"><div>'
             f'<div class="eyebrow">{date_label}</div><h1>{head_title}</h1>'
             + job_finished_html() +
@@ -1481,17 +1572,36 @@ def salary_board_page():
             + '</main></body></html>')
 
 
+@contextlib.contextmanager
+def one_build():
+    """One build at a time in all processes. A slow one must not put its older page over a newer one."""
+    with OUT.with_name(".report.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def main():
+    with one_build():
+        build()
+
+
+def build():
+    started = time.time_ns()
+    feedback.read()
     rows = [r for r in load(dashboard=True) if not is_jobgether(r)]
     today = str(datetime.date.today())
-    main_page = render(rows, today, MAIN, aside=True)
-    archive_page = render(rows, today, ASIDE, aside=False)
+    main_page = render(rows, today, MAIN, aside=True, started=started)
+    archive_page = render(rows, today, ASIDE, aside=False, started=started)
     extra = [(b, b.replace("_", " ").capitalize(), "") for b in private_buckets(rows)]
     runlog.record("report", ok=True, rows=len(rows),
                   viable=viable_count(rows))
     storage.write_text(OUT, main_page)
     storage.write_text(OUT_NO, archive_page)
     storage.write_text(OUT_SALARY, salary_board_page())
+    if feedback.F.exists() and feedback.F.stat().st_mtime_ns > started:
+        # These pages do not have that mark. With this older time the server builds them again.
+        for page in (OUT, OUT_NO, OUT_SALARY):
+            os.utime(page, ns=(started, started))
     for key, name, _ in extra + SECTIONS:
         items = [r for r in rows if r["bucket"] == key]
         grouped = group_dupes(items)

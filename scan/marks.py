@@ -14,7 +14,7 @@ existed is lost. It is rewritten in the new shape on the next write.
 No network, no rendering. mark.py, report.py and serve.py all come through
 here so the shape is defined once.
 """
-import fcntl, json, pathlib, datetime, os, tempfile
+import fcntl, json, pathlib, datetime, os, tempfile, time
 from contextlib import contextmanager
 
 import config
@@ -34,6 +34,8 @@ def _entry(v):
         return {"verdict": v, "state": "", "note": "", "date": ""}
     entry = {"verdict": v.get("verdict", ""), "state": v.get("state", ""),
              "note": v.get("note", ""), "date": v.get("date", "")}
+    if isinstance(v.get("at"), int):
+        entry["at"] = v["at"]
     if isinstance(v.get("application"), dict):
         entry["application"] = v["application"].copy()
     return entry
@@ -41,11 +43,23 @@ def _entry(v):
 
 def load():
     """url -> entry. Missing or unreadable file reads as empty, never raises."""
-    if not F.exists():
+    try:
+        return read()
+    except OSError:
         return {}
+
+
+def now():
+    return time.time_ns() // 10**6
+
+
+def read():
+    """The saved marks. A file that cannot be read now raises: a save must not start from an empty store."""
     try:
         return {u: _entry(v) for u, v in json.loads(F.read_text()).items()}
-    except (json.JSONDecodeError, OSError, AttributeError):
+    except FileNotFoundError:
+        return {}
+    except (ValueError, AttributeError):
         return {}
 
 
@@ -79,8 +93,11 @@ def save(marks):
         raise
 
 
-def set_fields(url, *, row=None, **fields):
+def set_fields(url, *, row=None, by_review=False, at=None, **fields):
     """Change only the named fields of one job. Returns the stored entry.
+
+    With by_review, a job that you marked in the meantime keeps your mark.
+    `at` is the time of your click in milliseconds, now by default.
 
     Reads the live file first, so a click in the browser cannot overwrite a
     mark made from the terminal a second earlier.
@@ -100,8 +117,10 @@ def set_fields(url, *, row=None, **fields):
         import report
         row = report.row_for(url)
     with locked():
-        marks = load()
+        marks = read()
         entry = marks.get(url) or _entry({})
+        if by_review and entry["state"] in ("applied", "wont"):
+            return entry
         if unsaved(entry) and row:
             import bodies
             title = row["title"]
@@ -114,6 +133,8 @@ def set_fields(url, *, row=None, **fields):
         entry.update({k: v for k, v in fields.items()
                       if k in ("verdict", "state", "note")})
         entry["date"] = str(datetime.date.today())
+        if "state" in fields and not by_review:
+            entry["at"] = at or now()
         marks[url] = entry
         save(marks)
     return entry

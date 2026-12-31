@@ -259,7 +259,7 @@ def _fixture_page(path, url):
              for href, label in re.findall(r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', raw, re.I | re.S)]
     json_ld = re.findall(r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', raw, re.I | re.S)
     return dict(resolved_url=url, page_title=(title.group(1).strip() if title else ''),
-                body=' '.join(text.split()), html=raw, links=links, json_ld=json_ld,
+                body='\n'.join(filter(None, (' '.join(line.split()) for line in text.splitlines()))), html=raw, links=links, json_ld=json_ld,
                 ashby_null=bool(re.search(r'window\.__appData', raw) and re.search(r'"posting"\s*:\s*null', raw)),
                 http_status=page.get('status', 404) if page else 404)
 
