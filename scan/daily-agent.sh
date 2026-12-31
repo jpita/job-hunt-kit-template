@@ -85,10 +85,10 @@ fi
 # finishes. The file cannot, so it is only the fallback for a server that is down.
 open_report() {
   [[ ${JOBKIT_DRY_RUN_FIXTURE:-} != 1 ]] || return 0
-  local page="$REPORT" end=$((SECONDS + 30))
+  local page="$REPORT" end=$((SECONDS + 30)) left
   # The server can be slow or starting again right after a scan.
-  while (( SECONDS < end )); do
-    if /usr/bin/curl -sf -m $((end - SECONDS)) -o /dev/null "http://127.0.0.1:$PORT/version"; then
+  while left=$((end - SECONDS)); (( left > 0 )); do
+    if /usr/bin/curl -sf -m "$left" -o /dev/null "http://127.0.0.1:$PORT/version"; then
       page="http://127.0.0.1:$PORT/"
       break
     fi
