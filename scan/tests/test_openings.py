@@ -49,6 +49,46 @@ class OpeningTests(HolesCase):
             with self.subTest(one=one[:2], two=two[:2]):
                 self.assertFalse(self.together(one, two))
 
+    def test_shared_company_text_does_not_join_two_openings(self):
+        company = words("company", 400)
+        for own in (70, 35):
+            self.assertFalse(self.together(("acme", "Senior QA Engineer", "Brazil", company + " " + words("pay", own)),
+                                           ("acme", "Senior QA Engineer", "Brazil", company + " " + words("infra", own))))
+        self.assertTrue(self.together(("acme", "Senior QA Engineer", "Peru", company + " based in Peru"),
+                                      ("acme", "Senior QA Engineer", "Chile", company + " based in Chile")))
+
+    def test_too_little_text_joins_nothing(self):
+        for text in ("", "Apply now"):
+            for place in ("India", "Brazil"):
+                self.assertFalse(self.together(("acme", "QA Engineer", "Brazil", text), ("acme", "QA Engineer", place, text)))
+        ad = words("ad")
+        self.assertFalse(self.together(("flex", "Flex", "", ad), ("flex", "Flex", "", ad)))
+
+    def test_only_the_ad_of_a_linkedin_page_counts(self):
+        def page(ad, near):
+            return f"Jobs\n{words(near, 90)}\nAbout the job\n{ad}\nSet alert for similar jobs\n{words(near + 'x', 200)}"
+        one, two = "https://www.linkedin.com/jobs/view/1/", "https://www.linkedin.com/jobs/view/2/"
+        for other, openings in ((words("ad"), 1), (words("other"), 2)):
+            self.jobs((one, "acme", "SDET", "", page(words("ad"), "a"), {}), (two, "acme", "SDET", "", page(other, "b"), {}))
+            self.assertEqual(len({r["opening"] for r in self.rows().values()}), openings)
+        self.jobs((one, "acme", "SDET", "", page(words("ad"), "a"), {}), (two, "acme", "SDET", "", page(words("ad"), "b"), {}))
+        marks.set_fields(one, state="wont")
+        self.assertEqual(self.rows()[two]["state"], "")
+        self.assertTrue(self.rows()[two]["passed_on"])
+
+    def test_a_wont_on_a_page_with_no_title_hides_no_other_job(self):
+        self.jobs(("https://a.example/1", "acme", "Careers", "", "", {}),
+                  ("https://b.example/2", "other", "Jobs", "", "", {}),
+                  ("https://c.example/3", "zed", "Open Positions", "", words("ad"), {}))
+        marks.set_fields("https://a.example/1", state="wont")
+        self.assertEqual([r["state"] for r in self.rows().values()], ["wont", "", ""])
+
+    def test_a_link_that_waits_for_a_review_is_not_ruled_out_by_its_twin(self):
+        rows = [dict(url=str(i), company="acme", title="SDET", opening="x", loc=loc, bucket=bucket, state="",
+                     agent_pending=pending) for i, (loc, bucket, pending) in enumerate(
+                         (("US", "blocked", False), ("Brazil", "clean", True)))]
+        self.assertEqual([(r["bucket"], r["agent_pending"]) for r in report.one_section(rows)], [("clean", True)] * 2)
+
     def test_an_opening_shows_once_in_its_best_section(self):
         ad = words("ad")
         self.jobs(("https://a.example/1", "acme", "QA Lead", "US", ad, dict(blocked=["US only"])),
@@ -156,6 +196,29 @@ class UndoTests(HolesCase):
         self.assertEqual(self.states(), ["wont", "wont"])
         serve.undo_mark("k4")
         self.assertEqual(self.states(), ["", ""])
+
+    def test_a_click_sent_again_after_a_restart_cannot_be_undone(self):
+        self.click(self.A, "wont", "k5")
+        serve._undo.clear()
+        time.sleep(0.002)
+        self.click(self.A, "wont", "k5")
+        with self.assertRaisesRegex(ValueError, "too old"):
+            serve.undo_mark("k5")
+        self.assertEqual(self.states(), ["wont", "wont"])
+
+    def test_undo_keeps_a_note_that_came_after_the_click(self):
+        self.click(self.A, "wont", "k6")
+        marks.set_fields(self.A, note="call them")
+        serve.undo_mark("k6")
+        self.assertEqual((self.states(), marks.load()[self.A]["note"]), (["", ""], "call them"))
+
+    def test_undo_of_a_job_that_changed_again_says_so(self):
+        self.click(self.A, "wont", "k7")
+        time.sleep(0.002)
+        marks.set_fields(self.A, state="applied", row=listing())
+        with self.assertRaisesRegex(ValueError, "changed again"):
+            serve.undo_mark("k7")
+        self.assertEqual(self.states()[0], "applied")
 
     def test_a_click_from_before_a_restart_says_so(self):
         with self.assertRaisesRegex(ValueError, "too old"):

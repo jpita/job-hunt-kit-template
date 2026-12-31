@@ -300,8 +300,11 @@ def role_key(row):
     return row.get("opening") or role_identity(row)
 
 
-# A LinkedIn page repeats its own text around every ad, so two ads look more alike there.
-SAME_TEXT, SAME_TEXT_ELSEWHERE = 0.8, 0.9
+# Two copies of one ad can name another city. Two openings of one company share most of their
+# text too, so what counts is how many five-word pieces the shorter ad has of its own.
+OWN_PIECES, SAME_SHARE, ENOUGH_PIECES = 30, 0.9, 40
+LINKEDIN_AD = re.compile(r"\n\s*(?:About the job|Sobre a vaga)\s*\n(.*?)(?=\n\s*(?:Set alert for similar jobs|"
+                         r"About the company|Sobre a empresa)\s*\n|\Z)", re.S)
 
 
 # What a closed page or a list of jobs has in the place of a title.
@@ -322,52 +325,49 @@ def set_openings(rows, cache):
     """Compare the ads that have the same title. One opening can have many links.
 
     The same title at one company can also be two openings, so the texts decide.
+    With no text to compare, both show.
     """
     found = {}
     for r in rows:
-        r["opening"], r["text"] = ("link", r["url"]), ""
+        r["opening"], r["text"] = ("link", r["url"]), r["url"]
         company, title, unknown = name_parts(r)
-        if title and not NOT_A_TITLE.match(title):
-            found.setdefault(title, []).append((r, company, unknown))
+        name = re.sub(r"[\W_]+", "", title)
+        if title and company and name != company and not NOT_A_TITLE.match(title):
+            found.setdefault(title, []).append((r, company))
 
     def read(url):
-        words = re.findall(r"\w+", rules.strip((cache.get(url) or {}).get("body") or "").casefold())
+        text = rules.strip((cache.get(url) or {}).get("body") or "")
+        ad = LINKEDIN_AD.search(text) if "linkedin.com/" in url else None
+        words = re.findall(r"\w+", (ad[1] if ad else text).casefold())
         return words, {tuple(words[i:i + 5]) for i in range(len(words) - 4)}
 
     def place(r):
         return " ".join(((cache.get(r["url"]) or {}).get("loc") or r.get("loc") or "").casefold().split())
 
     for same in found.values():
-        texts = {r["url"]: read(r["url"]) for r, _, _ in same} if len(same) > 1 else {}
+        texts = {r["url"]: read(r["url"]) for r, _ in same} if len(same) > 1 else {}
         kept = []
-        for r, company, unknown in sorted(same, key=lambda item: (item[0]["first_seen"], item[0]["url"])):
-            words, text = texts.get(r["url"], ("", ""))
-            board = not set(r["sources"]) - {"boards", "google"}
+        for r, company in sorted(same, key=lambda item: (item[0]["first_seen"], item[0]["url"])):
+            words, pieces = texts.get(r["url"], ("", ()))
             best = (0, None)
-            for old, old_company, old_unknown, old_board in kept:
+            for old, old_company in kept:
                 short, long = sorted((company, old_company), key=len)
-                if not short or not long.startswith(short) or (short != long and len(short) < 5):
+                if not long.startswith(short) or (short != long and len(short) < 5):
                     continue
                 old_words, other = texts[old["url"]]
-                named = short == long and not (unknown or old_unknown) and board and old_board
-                if words and words == old_words:
-                    alike = 1
-                    if place(r) == place(old):
-                        r["text"] = old["text"]
-                elif min(len(text), len(other)) >= 40:
-                    alike = len(text & other) / min(len(text), len(other))
-                    if alike < (SAME_TEXT if named else SAME_TEXT_ELSEWHERE):
-                        continue
-                elif named:
-                    alike = SAME_TEXT
-                else:
+                fewer = min(len(pieces), len(other))
+                if fewer < ENOUGH_PIECES:
                     continue
-                if alike > best[0]:
-                    best = (alike, old)
+                shared = len(pieces & other)
+                if fewer - shared > OWN_PIECES or shared < SAME_SHARE * fewer:
+                    continue
+                if words == old_words and place(r) and place(r) == place(old):
+                    r["text"] = old["text"]
+                if shared / fewer > best[0]:
+                    best = (shared / fewer, old)
             if best[1]:
                 r["opening"] = best[1]["opening"]
-            r["text"] = r["text"] or r["url"]
-            kept.append((r, company, unknown, board))
+            kept.append((r, company))
 
 
 def is_jobgether(row):
@@ -1001,6 +1001,7 @@ def one_section(rows):
     A job like one you passed on, with another text or place, stays and says so.
     """
     order = {key: i for i, key in enumerate(source_buckets(rows) + [key for key, _, _ in SECTIONS])}
+    viable = set(viable_buckets(rows))
     groups, passed = {}, {}
     for r in rows:
         if r["bucket"] not in REJECTED:
@@ -1013,7 +1014,9 @@ def one_section(rows):
         disputed = {r.get("loc", "") for r in same if r["bucket"] == "reported"}
         elsewhere = any(r.get("loc", "") not in disputed for r in same)
         choice = [r for r in same if (r["bucket"] == "reported") != elsewhere]
-        lead = min(choice, key=lambda r: (bool(r.get("agent_pending")), order.get(r["bucket"], len(order))))
+        # A link that waits for a review comes before one that is ruled out for another place.
+        lead = min(choice, key=lambda r: (1 if r.get("agent_pending") else 0 if r["bucket"] in viable else 2,
+                                          order.get(r["bucket"], len(order))))
         for r in same:
             old = passed.get(key) or passed.get(role_identity(r))
             new = {}
@@ -1805,7 +1808,7 @@ def current_rows(built, marks, reports):
             if not state and r["text"] in passed:
                 state = "wont"
             if state != r["state"] or (job in reported) != r["reported"]:
-                back = feedback.is_handled(r) or r["reported"]
+                back = feedback.is_handled(r) or r["reported"] or r.get("application_warning")
                 r = dict(built["before"].get(job) or dict(r, bucket="check") if back else r)
                 r.update(state=state, reported=job in reported)
                 if state in ("applied", "wont"):
@@ -1814,15 +1817,14 @@ def current_rows(built, marks, reports):
                     r["bucket"] = "luna_filtered"
                 elif job in reported and not r.get("closed"):
                     r.update(bucket="reported", reported_note=reported[job])
-        if role[0] in companies and not r["state"]:
-            old = r.get("application_warning")
+        if role[0] in companies and r["state"] not in ("applied", "wont") and not r["reported"]:
             new = max(past.get(role[0], []), key=lambda a: a["date"], default=None)
-            if old and not new and not r["reported"]:
-                r = dict(built["before"].get(job) or r, application_warning=None)
-            elif bool(old) != bool(new) and (old or r["ranked"]):
+            if r.get("application_warning"):
+                r = dict(built["before"].get(job) or r, state=r["state"], application_warning=None)
+            if new and r["ranked"]:
                 r = dict(r, application_warning=new,
-                         soft=[s for s in r["soft"] if s != APPLIED_BEFORE] + [APPLIED_BEFORE] * bool(new))
-                if new and r["bucket"] == "clean":
+                         soft=[s for s in r["soft"] if s != APPLIED_BEFORE] + [APPLIED_BEFORE])
+                if r["bucket"] == "clean":
                     r["bucket"] = "check"
         if job in remarks:
             mark = mark_of(r["url"])

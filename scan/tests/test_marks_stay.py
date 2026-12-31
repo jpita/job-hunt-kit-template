@@ -231,6 +231,8 @@ class SameJobTests(HolesCase):
     def test_an_application_holds_when_the_company_name_is_spelled_with_spaces(self):
         self.write_board({"https://a.example/1": listing(company="Torc Robotics"),
                           "https://b.example/2": listing(company="torcrobotics")})
+        ad = dict(title="Senior Quality Engineer", loc="", body=" ".join(f"word{i}" for i in range(80)))
+        report.bodies.load.return_value = {"https://a.example/1": ad, "https://b.example/2": ad}
         marks.set_fields("https://a.example/1", row=dict(company="Torc Robotics", title="Senior Quality Engineer"), state="applied")
         self.assertEqual({r["state"] for r in report.load()}, {"applied"})
 
@@ -408,6 +410,18 @@ class ClickTests(HolesCase):
             self.assertEqual(self.place("https://a.example/8"), [("OUT.html", "check")])
             self.click("https://a.example/4", state)
             self.assertEqual(self.place("https://a.example/8"), [("OUT.html", "clean")])
+
+    def test_the_warning_names_the_newest_application(self):
+        urls = [f"https://a.example/{i}" for i in (4, 5, 6)]
+        self.write_board({u: listing(title=title) for u, title in zip(urls, ("QA Lead", "SDET", "QA Architect"))})
+        self.click(urls[0], "applied")
+        report.main()
+        self.click(urls[1], "applied")
+        self.click(urls[0], "")
+        built = report.pickle.loads(report.ROWS.read_bytes())
+        for rows in (report.current_rows(built, marks.load(), []), report.load(dashboard=True)):
+            found = {r["url"]: (r.get("application_warning") or {}).get("url") for r in rows}
+            self.assertEqual(found, {urls[0]: urls[1], urls[1]: None, urls[2]: urls[1]})
 
     def test_a_note_from_the_terminal_shows_without_a_build(self):
         marks.set_fields("https://a.example/4", verdict="bad", note="pays too little")
