@@ -314,11 +314,17 @@ class ServerCodeTests(unittest.TestCase):
              mock.patch.object(serve.runlog, "F", state / "runs.json"), \
              mock.patch.object(serve.runlog, "LOCK", state / ".runs.lock"), \
              mock.patch.object(serve.threading, "Thread", Now), \
-             mock.patch.object(serve.report, "main", side_effect=during), \
+             mock.patch.object(serve, "build_report", side_effect=during), \
              mock.patch.object(serve, "schedule_rebuild") as again:
             serve.build_if_stale(force=True)
             self.assertFalse(serve._build_lock.locked())
         return again
+
+    def test_the_report_is_built_in_another_process(self):
+        with mock.patch.object(serve.subprocess, "run") as run, \
+             mock.patch.object(serve.report, "main", side_effect=AssertionError("must not block the server")):
+            serve.build_report()
+        run.assert_called_once_with([sys.executable, str(serve.CODE / "report.py")], check=True)
 
     def test_an_input_saved_during_a_build_starts_one_more_build(self):
         def new_time(file):

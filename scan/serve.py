@@ -20,7 +20,7 @@ files or me/search.py changes. To start it again by hand:
 
   launchctl kickstart -k gui/$(id -u)/com.$(whoami).job-scan-server
 """
-import argparse, datetime, json, os, pathlib, sys, threading, time, traceback, webbrowser
+import argparse, datetime, json, os, pathlib, subprocess, sys, threading, time, traceback, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import config
@@ -209,6 +209,11 @@ def page_version():
                     for f in (PAGE, ASIDE, SALARY))
 
 
+def build_report():
+    """Build in another process. Threads share one processor, so a click would wait for the build."""
+    subprocess.run([sys.executable, str(CODE / "report.py")], check=True)
+
+
 def build_if_stale(which=None, *, force=False):
     """Serve completed pages while refreshing stale data in the background."""
     global _last_build
@@ -216,7 +221,7 @@ def build_if_stale(which=None, *, force=False):
     if not which.exists():
         with _build_lock:
             if not which.exists():
-                report.main()
+                build_report()
                 _last_build = time.monotonic()
         return which.read_bytes()
     if not _build_lock.acquire(blocking=False):
@@ -237,7 +242,7 @@ def build_if_stale(which=None, *, force=False):
         global _last_build
         before = inputs_version()
         try:
-            report.main()
+            build_report()
         except Exception:
             traceback.print_exc()
         finally:
