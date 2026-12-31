@@ -976,6 +976,31 @@ class WorkerTests(unittest.TestCase):
 
 
 class ScriptTests(unittest.TestCase):
+    def opened(self, answers):
+        """What open_report opens when the server answers on try number `answers`. 0: it never answers."""
+        text = (SCAN / 'daily-agent.sh').read_text()
+        body = 'open_report() {' + text.partition('open_report() {')[2].partition('\n}')[0] + '\n}\n'
+        for command in ('/usr/bin/curl', '/usr/bin/open'):
+            self.assertIn(command, body)
+            body = body.replace(command, 'fake_' + command.rpartition('/')[2])
+        body = body.replace('>/dev/null || true', '|| true')
+        script = f"""PORT=8777 REPORT=/me/scan/report.html tries=0
+limit() {{ shift 2; "$@"; }}
+sleep() {{ SECONDS=$((SECONDS + $1)); }}
+fake_curl() {{ tries=$((tries + 1)); (( {answers} && tries >= {answers} )); }}
+fake_open() {{ echo "$1"; }}
+{body}open_report"""
+        env = {name: value for name, value in os.environ.items() if name != 'JOBKIT_DRY_RUN_FIXTURE'}
+        return subprocess.run(['/bin/bash', '-uc', script], env=env, capture_output=True, text=True,
+                              timeout=20).stdout.strip()
+
+    def test_the_report_opens_from_the_server_also_when_it_answers_late(self):
+        self.assertEqual(self.opened(1), 'http://127.0.0.1:8777/')
+        self.assertEqual(self.opened(4), 'http://127.0.0.1:8777/')
+
+    def test_the_report_opens_as_a_file_only_when_the_server_never_answers(self):
+        self.assertEqual(self.opened(0), '/me/scan/report.html')
+
     def test_the_daily_run_sweeps_tabs_at_both_ends(self):
         text = (SCAN / 'daily-agent.sh').read_text()
         self.assertIn('step 60 chrome_tabs.py --sweep', text)
