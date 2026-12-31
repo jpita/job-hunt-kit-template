@@ -483,7 +483,7 @@ def salary(structured="", body=""):
     return "" if _JUNK_PAY.match(out) else out[:60]
 
 
-REMOTE_WORD = r'remote|remotely|remot[oa]s?|home[ -]office|teletrabalho|teletrabajo|[àa] dist[aâ]nc(?:e|ia)'
+REMOTE_WORD = r'remote|zdaln\w+|remotely|remot[oa]s?|home[ -]office|teletrabalho|teletrabajo|[àa] dist[aâ]nc(?:e|ia)'
 OFFICE_WORD = r'hybrid|h[íi]brid[oa]|on[- ]?site|presencial|in[- ]office|in[- ]person'
 # In a location field these words mean remote work too. In a title or a text they can mean something else.
 REMOTE_PLACE = REMOTE_WORD + r'|work(?:ing)? (?:from|at) home|home[- ]based|wfh|distributed|virtual(?:ly)?|telecommut\w*|telework\w*'

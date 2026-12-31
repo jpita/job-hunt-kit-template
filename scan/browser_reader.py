@@ -113,7 +113,7 @@ class DesktopChrome:
             api = read_url(endpoint)
             storage.write_json(self.audit / f'{index}-board.json', api, indent=2)
             page = greenhouse_description(page, api)
-        embedded = embedded_greenhouse(url, value, dest)
+        embedded = embedded_greenhouse(url, value, dest) or unshown_greenhouse(row, url, page, dest)
         if embedded and page.get('http_status') == 200:
             api = read_url(f'https://boards-api.greenhouse.io/v1/boards/{embedded[0]}/jobs/{embedded[1]}')
             storage.write_json(self.audit / f'{index}-board.json', api, indent=2)
@@ -139,6 +139,22 @@ def embedded_greenhouse(url, value, dest):
     link = re.search(r'[?&]gh_jid=(\d+)', url)
     job = link[1] if link else str(frame.get('token') or '')
     return (board, job) if re.fullmatch(r'[\w-]+', board) and re.fullmatch(r'\d+', job) else None
+
+
+def unshown_greenhouse(row, url, page, dest):
+    """(board, job id) when a company page of a Greenhouse job came back without the job, only with its menu."""
+    link = re.search(r'[?&]gh_jid=(\d+)', url) or re.fullmatch(
+        r'https://(?:job-boards|boards)\.greenhouse\.io/[\w-]+/jobs/(\d+)/?(?:\?.*)?', url)
+    host = (dest.hostname or '').removeprefix('www.')
+    title = ' '.join((row.get('title') or '').split(' | ')[0].split()).casefold()
+    if not link or not host or host.endswith('greenhouse.io') or title and title in ' '.join(page['body'].split()).casefold():
+        return None
+    own = re.match(r'https://(?:job-boards|boards)\.greenhouse\.io/([\w-]+)/', url)
+    # A job found on Google has no board name. The company's domain is the usual one, and the job id must match.
+    board = own[1] if own else row.get('company') or ''
+    if not own and (not re.fullmatch(r'[\w-]+', board) or row.get('src') not in (None, '', 'greenhouse')):
+        board = re.sub(r'(?:\.(?:com?|org|net))?\.[a-z]+$', '', host).split('.')[-1]
+    return (board, link[1]) if re.fullmatch(r'[\w-]+', board) else None
 
 
 def greenhouse_description(page, api, job_id=None):

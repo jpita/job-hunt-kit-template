@@ -498,6 +498,9 @@ class RipplingJobListTests(unittest.TestCase):
                 return verify.closure_evidence(row)
         proof = check('https://ats.rippling.com/example-careers/jobs', self.LIST)
         self.assertEqual((proof['posting_removed'], proof['quote']), (True, 'Here are our current job openings.'))
+        # Some employers have no sentence above the list.
+        self.assertEqual(check('https://ats.rippling.com/example-careers/jobs', 'Example\n10 roles across\nall departments')['quote'],
+                         '10 roles across')
         self.assertIsNone(check(self.JOB, self.LIST))
         self.assertIsNone(check('https://ats.rippling.com/another-employer/jobs', self.LIST))
         self.assertIsNone(check('https://ats.rippling.com/example-careers/jobs', 'QA Manager. Test the product.'))

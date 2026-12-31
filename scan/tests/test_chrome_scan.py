@@ -423,15 +423,16 @@ class VerificationOrderTests(unittest.TestCase):
         full = browser_reader.greenhouse_description(page, {"http_status": 200, "body": record, "resolved_url": "api"})
         self.assertIn("x" * 700, full["body"])
 
-    def embedded(self, api, frame={'board': 'example', 'token': ''}, link='https://www.example.com/careers/job/?gh_jid=77'):
-        outer = {'resolved_url': link.split('?')[0], 'page_title': 'Job Listing', 'http_status': 200,
-                 'body': 'Careers at Example. Find your place here.', 'greenhouse_embed': frame}
+    def embedded(self, api, frame={'board': 'example', 'token': ''}, link='https://www.example.com/careers/job/?gh_jid=77',
+                 body='Careers at Example. Find your place here.', shown='', **row):
+        outer = {'resolved_url': shown or link.split('?')[0], 'page_title': 'Job Listing', 'http_status': 200,
+                 'body': body, 'greenhouse_embed': frame}
         asked = []
         def read(url):
             asked.append(url)
             return outer if url == link else api
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(browser_reader, 'read_url', side_effect=read):
-            page = browser_reader.DesktopChrome(pathlib.Path(folder)).read({'url': link, 'title': 'QA Engineer'}, 0)
+            page = browser_reader.DesktopChrome(pathlib.Path(folder)).read({'url': link, 'title': 'QA Engineer', **row}, 0)
         return page, asked
 
     def test_a_company_page_with_a_greenhouse_frame_takes_the_job_text_from_the_board_record(self):
@@ -446,6 +447,23 @@ class VerificationOrderTests(unittest.TestCase):
         self.assertEqual(asked[1], 'https://boards-api.greenhouse.io/v1/boards/example/jobs/77')
         self.assertIn('Test the product', page['body'])
 
+    def test_a_company_page_that_shows_only_its_menu_takes_the_job_text_from_the_board_record(self):
+        record = json.dumps({'id': 77, 'title': 'QA Engineer', 'location': {'name': 'Toronto, ON, Canada'},
+                             'content': 'Test the product and report the defects. ' * 20})
+        api = {'http_status': 200, 'body': record, 'resolved_url': 'api'}
+        for case, board in ((dict(src='greenhouse', company='exampleinc'), 'exampleinc'),
+                            (dict(company='Example Inc.'), 'example'), (dict(src='google', company='?'), 'example'),
+                            (dict(company='Example Inc.', shown='https://www.example.com.br/vagas/'), 'example'),
+                            (dict(src='google', link='https://boards.greenhouse.io/exampleinc/jobs/77', shown='https://www.example.com/careers/job/'), 'exampleinc')):
+            with self.subTest(case=case):
+                page, asked = self.embedded(api, frame=None, **case)
+                self.assertEqual(asked[1:], [f'https://boards-api.greenhouse.io/v1/boards/{board}/jobs/77'])
+                self.assertTrue(page['body'].startswith('QA Engineer\nToronto, ON, Canada\nTest the product'))
+        for case in (dict(body='Openings\nQA  Engineer\nToronto\nThe full text.'), dict(link='https://www.example.com/careers/77')):
+            with self.subTest(case=case):
+                page, asked = self.embedded(api, frame=None, **case)
+                self.assertEqual((len(asked), 'description_url' in page), (1, False))
+
     def test_a_page_keeps_its_own_text_when_the_board_record_is_not_the_job(self):
         other = json.dumps({'id': 78, 'title': 'QA Engineer', 'content': 'x' * 700})
         for api in ({'http_status': 200, 'body': other, 'resolved_url': 'api'},
@@ -453,7 +471,7 @@ class VerificationOrderTests(unittest.TestCase):
                     {'error': 'Chrome returned no result for this page'}):
             page, asked = self.embedded(api)
             self.assertEqual((len(asked), page['body']), (2, 'Careers at Example. Find your place here.'))
-        for frame, link in [(None, 'https://www.example.com/careers/job/?gh_jid=77'),
+        for frame, link in [(None, 'https://www.example.com/careers/77'),
                             ({'board': 'example', 'token': ''}, 'https://www.example.com/careers/open-positions/'),
                             ({'board': '../x', 'token': '77'}, 'https://www.example.com/careers/77'),
                             ({'board': 'example', 'token': '77'}, 'https://job-boards.greenhouse.io/example/jobs/77')]:

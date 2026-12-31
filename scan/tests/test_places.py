@@ -27,7 +27,7 @@ class SettleTests(unittest.TestCase):
                 self.assertEqual(self.settle("San Jose, CA", LONG + text), "elsewhere")
 
     def test_any_offer_of_remote_work_keeps_the_job_in_view(self):
-        for text in ("You can work from home.", "This role is remote.", "We hire globally.",
+        for text in ("You can work from home.", "Praca zdalna.", "This role is remote.", "We hire globally.",
                      "Candidates across Latin America are welcome.", "Work from the European Union region is required."):
             with self.subTest(text=text):
                 self.assertEqual(self.settle("Taipei", LONG + text), "")
@@ -47,6 +47,10 @@ class SettleTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.settle("Remote, Argentina", LONG + text), "")
         self.assertEqual(self.settle("Remote, Argentina", LONG + "Must reside in the United States."), "")
+
+    def test_the_page_repeating_its_own_label_is_not_a_hiring_offer(self):
+        self.assertEqual(self.settle("EMEA - Israel", "QA Engineer\nLocation\nEMEA - Israel\nEmployment Type\n" + LONG), "elsewhere")
+        self.assertEqual(self.settle("EMEA - Israel", "Location\nEMEA - Israel\n" + LONG + "We hire across Europe."), "")
 
     def test_home_with_no_remote_label_asks_about_the_arrangement_only(self):
         self.assertEqual(self.settle("São Paulo, Brazil"), "home")
@@ -142,6 +146,34 @@ class FindTests(unittest.TestCase):
                 ("https://jobs.lever.co/a/1", "QA Engineer\nRemote\nThis is a U.S. based remote position.", "Remote / United States")):
             with self.subTest(url=url):
                 self.assertEqual(self.find(url, body), place)
+
+    def test_the_place_is_read_whatever_the_words_around_it(self):
+        smart = "https://jobs.smartrecruiters.com/a/1"
+        for url, body, place in (
+                ("https://job-boards.greenhouse.io/a/jobs/1", "Back to jobs\nQA Engineer\nCambridge, UK\nStart your application\nText", "Cambridge, UK"),
+                ("https://a.breezy.hr/p/1", "Company\nQA Engineer\nSingapore, SGFull-Time\nJob Openings\nText", "Singapore, SG"),
+                ("https://a.recruitee.com/o/1", "Jobs\nQA Engineer\nRemote\nCork, Munster, Ireland\nJob details", "Remote / Cork, Munster, Ireland"),
+                ("https://a.recruitee.com/o/1", "QA Engineer\nZdalnie\nKraków, małopolskie, Polska\nOpis", "Remote / Kraków, małopolskie, Polska"),
+                ("https://a.teamtailor.com/jobs/1", "Share page\nSAAS · CIO · BUDAPEST\nQA Engineer\nText", "Budapest"),
+                ("https://jobs.example.com/1", "Openings\nQA Engineer\nLOCATIONSAN FRANCISCO, CA\nAbout", "SAN FRANCISCO, CA"),
+                (smart, "QA Engineer\nFull-time\nI'm interested\nText\nQA Engineer\nLviv, Ukraine\nQA Engineer\nToronto, Canada\nFull-time\nI'm interested",
+                 "Toronto, Canada"),
+                (smart, "QA Engineer\nToàn thời gian\nText\nQA Engineer\nTân Bình, Hồ Chí Minh, Việt Nam\nToàn thời gian\nTôi quan tâm",
+                 "Tân Bình, Hồ Chí Minh, Việt Nam"),
+                ("https://jobs.example.com/1", "Menu\nText\nAvailable in\nRedlands, CA\nJob Category\nIT", "Redlands, CA")):
+            with self.subTest(body=body):
+                self.assertEqual(self.find(url, body), place)
+
+    def test_words_near_the_title_that_only_look_like_a_place(self):
+        far = "We test software for many teams.\n" * 60
+        for body in ("QA Engineer\nAbout US\nText", "QA Engineer\nWe opened a new site in Toronto, Canada\nText",
+                     "QA Engineer\nBank of America\nText", "QA Engineer\nAir Canada\nText", "QA Engineer\nCanada Systems, Inc.\nText",
+                     "QA Engineer\nApply\nText\nSimilar jobs\nQA Engineer\nKyiv, Ukraine\nApply",
+                     "Search\nLocations\nSingapore\nUnited States\nQA Engineer\nText",
+                     "QA Engineer\nOur team in India builds the product\nText",
+                     "QA Engineer\nText\n" + far + "Similar jobs\nQA Engineer\nKyiv, Ukraine\nApply"):
+            with self.subTest(body=body[:60]):
+                self.assertEqual(self.find("https://jobs.example.com/1", body), "")
 
     def test_a_saved_place_stays_and_takes_the_remote_label_of_the_page_or_the_board(self):
         url = "https://job-boards.greenhouse.io/a/jobs/1"
