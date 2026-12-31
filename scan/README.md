@@ -26,6 +26,7 @@ Finds remote jobs that fit you, every day, and shows them on one page.
 2. Edit `me/search.py`. Each key has a comment. Set your role, level, places and queries.
 3. Try it: `python3 scan/scan.py --slice`, then `python3 scan/report.py`.
 4. Run `python3 scan/serve.py`. It opens the report at `http://127.0.0.1:<PORT>`. Port 8777 is the default. The buttons cannot save when you open the file itself.
+   Stop it with Ctrl+C before you load the daily schedule, which starts its own server on the same port.
 
 ## Daily schedule
 

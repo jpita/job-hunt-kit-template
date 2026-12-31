@@ -90,6 +90,8 @@ Write the interview into, in this order:
 - Ask before the first run. Then run `python3 scan/scan.py --slice` and
   `python3 scan/report.py`. Then run `python3 scan/serve.py`, which opens the report at
   `http://127.0.0.1:<PORT>`. Do not open the file itself: its buttons cannot save.
+- `scan/serve.py` runs until you stop it. Start it in the background. Stop it before you load the daily
+  schedule, which starts its own server on the same port.
 - `me/.venv` is only for the CV builder. Setup creates it. The scanner uses `python3`.
 - Ask before installing the daily schedule: `scan/install-launchd.sh --load`.
 - Public job pages are read from the board API or the signed-in Chrome profile. Claude in Chrome is required for those pages.
