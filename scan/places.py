@@ -6,6 +6,7 @@ wrong location. A job marked remote in a place you can work from is valid.
 Only what these rules leave open goes to the model or stays "Location unclear".
 """
 import re
+import unicodedata
 from urllib.parse import urlsplit
 
 import config
@@ -14,7 +15,7 @@ import rules
 # The posting names a place on your list and also restricts hiring. Only you can settle that.
 DISPUTED = 'Hiring scope may include an eligible location. Check the restriction.'
 # Raise it when a rule changes, so the saved reviews get the new rules once.
-VERSION = 1
+VERSION = 2
 REMOTE, OFFICE = 'Remote', 'Hybrid'
 names_place = rules.names_place
 _REMOTE_WORD, _OFFICE_WORD = rules.REMOTE_WORD, rules.OFFICE_WORD
@@ -35,7 +36,7 @@ _OTHER_REMOTE = re.compile(
     r'|\bdeep work\b[^.\n]{0,40}\bfrom anywhere\b'
     r'|\b(?:work from home|remote work) (?:flexibility|days?|allowance|stipend|benefit)|\bremote (?:jobs|roles|positions) that can be performed', re.I)
 REMOTE_TEXT = re.compile(
-    r'\b(?:remote|remotely|remot[oa]s?|home[ -]office|teletrabalho|teletrabajo|(?:work|working|works) (?:from|at) home|wfh|telecommut\w*|telework\w*'
+    r'\b(?:remote|zdaln\w+|remotely|remot[oa]s?|home[ -]office|teletrabalho|teletrabajo|(?:work|working|works) (?:from|at) home|wfh|telecommut\w*|telework\w*'
     r'|(?:work\w*|live|based|hire|remote) (?:\w+ ){0,3}from anywhere|anywhere in|location[- ]agnostic|distributed company|trabalh\w+ de casa)\b', re.I)
 # "Work from the European Union region is required" hires in a whole region you can work in.
 REGION_WORK = (re.compile(
@@ -76,8 +77,109 @@ def _first(pattern, text, flags=re.I):
     return match[1].strip() if match else ''
 
 
+_JOB_TYPE = re.compile(r'(?:full|part)[- ]?time|contract(?:or)?|permanent|temporary|internship', re.I)
+_SMALL_WORDS = {'and', 'or', 'of', 'the', 'de', 'do', 'da', 'dos', 'del', 'la', 'el', 'di', 'remote', 'hybrid', 'office', 'any', 'in', 'on', 'site'}
+
+
+# The headings above a list of other jobs.
+_OTHER_JOBS = re.compile(r'^(?:similar|related|other|more|recommended|vagas? (?:similares|relacionadas)|empleos similares)\b.{0,40}$', re.I)
+
+
+def _plain(text):
+    """The text without accents."""
+    return ''.join(c for c in unicodedata.normalize('NFD', text) if not unicodedata.combining(c))
+
+
+def _words(text):
+    return re.sub(r'\W+', ' ', text or '').casefold().strip()
+
+
+def _place_line(line):
+    """The place, when the whole line is one: "LOCATIONSan Francisco, CA" or "Singapore, SGFull-Time"."""
+    line = re.sub(r'^(?:LOCATION|Location)(?=[A-Z])', '', line)
+    kind = _JOB_TYPE.search(line)
+    line = clean(line[:kind.start()] if kind else line)
+    if len(line) > 160 or re.search(r'[.!?:]$|[“”"@]|^(?:about|join|why|contact|meet)\b', line, re.I):
+        return ''
+    # Words in lower case make a sentence. "Kraków, małopolskie, Polska" has a region in lower case.
+    if any(word[0].islower() and word not in _SMALL_WORDS for word in re.findall(r"[^\W\d_][\w'’-]*", re.sub(r'(?<=, )[^\W\d_]+(?=, )', '', line))):
+        return ''
+    # "SaaS · CIO · BUDAPEST": the place is one part of the line.
+    return next((part for part in line.split(' · ') if names_place(part) and known(part) and not _employer(part)), '')
+
+
+_FIRM = re.compile(r'\b(?:inc|llc|ltd|limited|gmbh|corp|corporation|co|company|group|bank|airlines?|university|s\.?a|plc|holdings?|partners|'
+                   r'technologies|solutions|services|systems|labs?)\b\.?', re.I)
+_BESIDE_PLACE = re.compile(r'\b(?:' + _REMOTE_WORD + '|' + _OFFICE_WORD + r'|office|hq|headquarters|greater|metro|area|city|region|north|south|east|west|'
+                           r'new|san|sar|only|and|or|of|the)\b', re.I)
+
+
+def _employer(part):
+    """A place word inside a name, such as "Bank of America" or "Air Canada"."""
+    if _FIRM.search(part):
+        return True
+    if re.search(r'[,;/()|]| [-\u2013] ', part):
+        return False
+    rest = _plain(part)
+    for pattern in (rules.COUNTRY_RX, rules.PLACE_RX, rules.CODE_RX, config.HOME, *(re.compile(r'\b(?:' + names + r')\b', re.I)
+                                                                                for names in rules.REMOTE_COUNTRIES.values())):
+        rest = pattern.sub(' ', rest)
+    return bool(re.search(r'\w', _BESIDE_PLACE.sub(' ', rest)))
+
+
+def beside_title(title, body):
+    """The place on one of the lines right below the title of the job, for a site with no rules of its own.
+    A title far below the first one belongs to the list of similar jobs."""
+    wanted, lines, read = _words((title or '').split(' | ')[0]), body.split('\n'), None
+    if len(wanted) < 4:
+        return ''
+    for number, line in enumerate(lines):
+        read = read and read + len(line)
+        if (read or 0) > 1500 or read and _OTHER_JOBS.match(line):
+            break
+        if len(line) > 200 or not re.match(re.escape(wanted) + r'\b', _words(line)):
+            continue
+        read = read or 1
+        place = label = ''
+        for below in lines[number + 1:number + 7]:
+            if len(below) > 160 or _OTHER_JOBS.match(below) or _words(below).startswith(wanted):
+                break
+            if len(below) <= 30 and not label and (REMOTE_LABEL.search(below) or OFFICE_LABEL.search(below)):
+                label = below
+            place = place or _place_line(below)
+        if place:
+            return _labelled(place, label)
+    return ''
+
+
+def after_label(text):
+    """The place after the page's own word "Location", on the same line or on the next one."""
+    named = clean(_first(r'(?:\A|\n|\| ?)(?:Job )?(?:Location|Ubicaci[oó]n|Localiza[cç][aã]o)s? ?: ?([^\n|]{2,80}?)(?:\n| \||\. |\Z)', text))
+    if known(named):
+        return named
+    below = re.search(r'\n(?:Available in|(?:Job |Work )?Locations?)\n([^\n]{2,80})\n([^\n]*)', text, re.I)
+    # Two places in a row are the filters of a job search.
+    return clean(below[1]) if below and known(clean(below[1])) and not known(clean(below[2])) else ''
+
+
+# Below the title, these sites show the department or the employer, which can look like a place.
+_OWN_RULES_ONLY = ('.gupy.io', 'linkedin.com', 'lever.co', 'apply.workable.com', 'ats.rippling.com', 'jobs.smartrecruiters.com',
+                   '.myworkdayjobs.com')
+
+
 def from_page(url, title, body):
     """The place a saved posting page shows in its header or footer, or ''."""
+    shown = _known_site(url, title, body)
+    if names_place(shown) or (urlsplit(url or '').hostname or '').lower().endswith(_OWN_RULES_ONLY):
+        return shown
+    # A board link can open the employer's own site, so every other host gets the general rules too.
+    text = re.sub(r'[ \t\xa0]*\n\s*', '\n', body or '').strip()
+    beside = beside_title(title, text) or after_label(text)
+    return _labelled(beside, shown) if beside else shown
+
+
+def _known_site(url, title, body):
+    """The place in the header or footer of a job site whose page layout is known, or ''."""
     host = (urlsplit(url or '').hostname or '').lower()
     text = re.sub(r'[ \t\xa0]*\n\s*', '\n', body or '').strip()
     if not text:
@@ -117,9 +219,17 @@ def from_page(url, title, body):
         return _labelled(header[2], header[1] or '') if header else ''
     if host.endswith('.teamtailor.com'):
         header = re.search(r'\n([^\n·]{2,60} · )?([^\n·]{2,120}) · ((?:fully |hybrid )?(?:remote|hybrid)[^\n]*)\n', text[:1500], re.I)
-        return _labelled(header[2].title() if header[2].isupper() else header[2], header[3]) if header else ''
+        if header:
+            return _labelled(header[2].title() if header[2].isupper() else header[2], header[3])
+        # "SAAS · CIO · BUDAPEST", then the title: no work model on the page.
+        above = _first(r'\n([^\n]{3,120})\n' + re.escape((title or '').strip()) + r'\n', text[:2500]) if title else ''
+        place = above.split(' · ')[-1]
+        return place.title() if ' · ' in above and known(place) else ''
     if host == 'jobs.smartrecruiters.com':
-        return clean(_first(r"\nShow all jobs\n[^\n]+\n([^\n]{2,120})\n(?:[^\n]{2,40}\n){0,2}I'm interested\b", text))
+        # The last lines: the title again, the place, the job type, the button. Their words follow the page's language.
+        lines = text.split('\n')
+        repeats = [n for n in range(max(1, len(lines) - 7), len(lines) - 2) if lines[n] == lines[0]]
+        return clean(lines[repeats[-1] + 1]) if repeats else ''
     if host.endswith('.gupy.io'):
         # Gupy is the job site of Brazilian employers. The header gives the work model only.
         model = _first(r'\n(?:Work model|Modelo de trabalho): ([^\n]+)\n', text)
@@ -135,8 +245,7 @@ def from_page(url, title, body):
         second = clean(lines[1])
         if rules.location_allowed(second) or rules.COUNTRY_RX.fullmatch(second) or rules.CODE_RX.search(second):
             return second
-    named = clean(_first(r'(?:\A|\n|\| ?)(?:Job )?(?:Location|Ubicaci[oó]n|Localiza[cç][aã]o)s? ?: ?([^\n|]{2,80}?)(?:\n| \||\. |\Z)', text))
-    return named if known(named) else ''
+    return ''
 
 
 # "Come build with us - remote" is not about the US, so the short codes count in capitals only.
@@ -196,6 +305,7 @@ def _named_market(loc):
 
 def known(place):
     """The words are a place these rules know, not a phrase such as "See below"."""
+    place = _plain(place) + ' / ' + place
     return bool(_named_market(place) or rules.location_allowed(place, remote=True) or rules.remote_country(place)
                 or config.HOME.search(place))
 
@@ -284,6 +394,9 @@ def settle(job, row=None, arrangement=''):
         return '', loc
     if rules.location_allowed(loc) or rules.EUROPE_REGION.fullmatch(loc):
         return '', loc
+    # The page repeats its own label, such as "Location: EMEA - Israel". That line is not a second hiring offer.
+    label = re.sub(r'^(?:' + REMOTE + '|' + OFFICE + ') / ', '', loc)
+    body = re.sub(r'(?m)^(?:locations?:? *)?' + re.escape(label) + r' *$', ' ', body, flags=re.I)
     if (not rules.strip(body).strip() or remote_offered(job, loc, arrangement)
             or rules.broader_hiring_evidence(body) or rules.says_anywhere(body) or rules.hires_at_home(rules.strip(body))):
         return '', loc
