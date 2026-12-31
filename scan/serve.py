@@ -111,11 +111,9 @@ def set_mark(url, *, context=None, at=None, **fields):
         if not isinstance(variants, list) or any(not isinstance(u, str) or len(u) > MAX_URL
                 or not u.startswith(('https://', 'http://')) for u in variants):
             raise ValueError('Invalid grouped job links')
-        role = report.role_identity({**row, 'url': url})
         identities = {report.job_identity(u) for u in [url, *variants]}
-        applied = {u for u, item in saved.items() if item['state'] == 'applied'
-                   and (report.job_identity(u) in identities
-                        or (item.get('application') and report.role_identity({**item['application'], 'url': u}) == role))}
+        applied = {u for u, item in saved.items()
+                   if item['state'] == 'applied' and report.job_identity(u) in identities}
         targets = {url}
         if state in ('applied', 'wont'):
             protected = {report.job_identity(u) for u, item in saved.items()
@@ -132,6 +130,35 @@ def set_mark(url, *, context=None, at=None, **fields):
         for other in sorted(u for u in targets - {url} if saved.get(u, {}).get('at', 0) <= at):
             marks.set_fields(other, row=row, at=at, state=state)
         return entry
+
+
+_undo, _started = {}, {}
+
+
+def mark_with_undo(url, key, **fields):
+    """Save a click and keep what it changed, so that undo gives back exactly that."""
+    if not key:
+        return set_mark(url, **fields)
+    if key in _undo:
+        return None
+    # A click that failed halfway is sent again. Undo goes back to before its first try.
+    before, times = _started.setdefault(key, (marks.read(), set()))
+    fields["at"] = fields.get("at") or marks.now()
+    times.add(fields["at"])
+    set_mark(url, **fields)
+    _undo[key] = {u: (before.get(u), item) for u, item in marks.read().items()
+                  if item.get("at") in times and item != before.get(u)}
+    for store in (_undo, _started):
+        while len(store) > (200 if store is _undo else 20):
+            store.pop(next(iter(store)))
+    _started.pop(key, None)
+
+
+def undo_mark(key):
+    if key not in _undo:
+        raise ValueError("This click is too old to undo. Reopen the job on the Done with page.")
+    with _mark_lock:
+        marks.put_back(_undo[key])
 
 
 def schedule_rebuild():
@@ -372,7 +399,10 @@ class Handler(BaseHTTPRequestHandler):
             age = data.get('age')
             at = marks.now() - int(age) if isinstance(age, (int, float)) and age >= 0 else None
             try:
-                set_mark(url, context=data.get('context'), at=at, **fields)
+                if data.get('undo'):
+                    undo_mark(str(data['undo']))
+                else:
+                    mark_with_undo(url, str(data.get('id') or ''), context=data.get('context'), at=at, **fields)
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
             except OSError as e:

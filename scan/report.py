@@ -411,6 +411,10 @@ def source_buckets(rows):
     return keys + [b for b in private_buckets(rows) if b not in keys]
 
 
+def shown_note(mark):
+    return re.sub(r"^Luna (?:country )?review (?=\(\d{4}-)", REVIEW_NAME + " ", mark.get("note", ""), flags=re.M)
+
+
 APPLIED_BEFORE = "Check application history: previously applied at this company"
 
 
@@ -596,7 +600,7 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
         m = mark_of(url)
         r["mark"] = m.get("verdict", "")
         r["state"] = m.get("state", "")
-        r["note"] = re.sub(r"^Luna (?:country )?review (?=\(\d{4}-)", REVIEW_NAME + " ", m.get("note", ""), flags=re.M)
+        r["note"] = shown_note(m)
         r["soft"] = [re.sub(r"^Luna:", AGENT_NAME + ":", text) for text in r["soft"]]
         if r["state"] == "luna_filtered":
             decision = reviews.get(review_decisions.identity(url)) or {}
@@ -1597,15 +1601,16 @@ async function sendMarks(){
   while(next=[...marks].find(([,m])=>!m.saved&&!tried.has(m.id))){
    const [url,m]=next;tried.add(m.id);
    let answer,problem;
-   try{answer=await post('/mark',{url,state:m.state,context:m.context,age:Math.max(0,Date.now()-(m.clicked||0))})}catch(err){problem=err}
+   try{answer=await post('/mark',{url,state:m.state,context:m.context,id:m.id,undo:m.undo,age:Math.max(0,Date.now()-(m.clicked||0))})}catch(err){problem=err}
    if(marks.get(url)?.id!==m.id) continue;
    if(answer){
     keepMark(url,{...m,saved:answer.at||Date.now()});
-    say(m.state?'Marked '+(m.state==='wont'?"won't apply":'applied')+', and moved to Handled.':'Reopened.',false,
-     m.undo||m.context.state==='luna_filtered'?null:()=>undoMark(url,m));
+    say(m.undo?'Undone.':m.state?'Marked '+(m.state==='wont'?"won't apply":'applied')+', and moved to Handled.':'Reopened.',false,
+     m.undo?null:()=>undoMark(url,m));
    }else if(problem.refused){
-    dropMark(url);restoreRows(url);
-    say('Not saved. The job is back in the list. '+problem.message,true);
+    dropMark(url);
+    if(m.undo) hideMarked(url,m.context.state);else restoreRows(url);
+    say(m.undo?problem.message:'Not saved. The job is back in the list. '+problem.message,true);
    }else keepMark(url,{...m,tries:(m.tries||0)+1});
    showWaiting();
   }
@@ -1614,7 +1619,7 @@ async function sendMarks(){
  else failedRounds=0;
 }
 function undoMark(url,m){
- keepMark(url,{state:m.context.state||'',context:{...m.context,state:m.state},undo:true,clicked:Date.now(),id:Date.now()+'-'+Math.random()});
+ keepMark(url,{state:m.context.state||'',context:{...m.context,state:m.state},undo:m.id,clicked:Date.now(),id:Date.now()+'-'+Math.random()});
  restoreRows(url);
  say('Undoing…');
  sendMarks();
@@ -1647,8 +1652,11 @@ function takeMark(key,text){
  marks.set(url,m);hideMarked(url,m.state);
 }
 try{Object.keys(localStorage).forEach(key=>takeMark(key,localStorage.getItem(key)))}catch(e){}
+window.addEventListener('pageshow',e=>{if(e.persisted) location.reload()});
 window.addEventListener('storage',e=>{
  takeMark(e.key,e.newValue);showWaiting();
+ const reopened=e.key?.startsWith('mark:')&&marks.get(e.key.slice(5));
+ if(reopened?.saved&&!reopened.state&&!pendingWrites&&!rowsOf(e.key.slice(5)).length){saveView();location.reload();return}
  if(!sending&&[...marks.values()].some(m=>!m.saved)){clearTimeout(retryTimer);retryTimer=setTimeout(sendMarks,5000)}
 });
 sendMarks();
@@ -1758,7 +1766,9 @@ def current_rows(built, marks, reports):
                if (marks.get(url) or {}).get("state", "") != states.get(url, "")}
     reported = open_reports(reports)
     jobs = {job_identity(url) for url in changed} | (reported.keys() ^ built["reports"].keys())
-    if not jobs:
+    remarks = {job_identity(url) for url, mark in marks.items()
+               if (mark["verdict"], mark["note"]) != built["remarks"].get(url, ("", ""))}
+    if not jobs and not remarks:
         return rows
     mark_of = marks_finder(marks)
     row_of = {job_identity(r["url"]): r for r in rows}
@@ -1768,8 +1778,7 @@ def current_rows(built, marks, reports):
         saved = (marks.get(url) or {}).get("application") or built["applications"].get(url) or {}
         row = row_of.get(job_identity(url)) or {}
         company = saved.get("company") or row.get("company", "")
-        return company and role_identity(dict(url=url, company=company,
-                                              title=saved.get("title") or row.get("title", "")))
+        return company and role_identity(dict(company=company, title=saved.get("title") or row.get("title", "")))
     applied, past, passed = set(), {}, set()
     for url, mark in marks.items():
         role, row = role_of(url), row_of.get(job_identity(url))
@@ -1808,11 +1817,16 @@ def current_rows(built, marks, reports):
         if role[0] in companies and not r["state"]:
             old = r.get("application_warning")
             new = max(past.get(role[0], []), key=lambda a: a["date"], default=None)
-            if bool(old) != bool(new) and (old or r["ranked"]):
+            if old and not new and not r["reported"]:
+                r = dict(built["before"].get(job) or r, application_warning=None)
+            elif bool(old) != bool(new) and (old or r["ranked"]):
                 r = dict(r, application_warning=new,
                          soft=[s for s in r["soft"] if s != APPLIED_BEFORE] + [APPLIED_BEFORE] * bool(new))
                 if new and r["bucket"] == "clean":
                     r["bucket"] = "check"
+        if job in remarks:
+            mark = mark_of(r["url"])
+            r = dict(r, mark=mark.get("verdict", ""), note=shown_note(mark))
         return r
 
     return [moved(r) for r in rows]
@@ -1836,7 +1850,8 @@ def build():
     marks, reports = feedback.read(), rule_reports.load()
     rows = [r for r in load(dashboard=True, marks=marks, reports=reports) if not is_jobgether(r)]
     # What a job looks like without your mark, so that Reopen needs no new build.
-    away = {job_identity(r["url"]) for r in rows if feedback.is_handled(r) or r["reported"]}
+    away = {job_identity(r["url"]) for r in rows
+            if feedback.is_handled(r) or r["reported"] or r.get("application_warning")}
     unmarked = {url: dict(mark, state="") for url, mark in marks.items()}
     before = {job_identity(r["url"]): r for r in load(dashboard=True, marks=unmarked, reports=[])
               if job_identity(r["url"]) in away}
@@ -1850,6 +1865,7 @@ def build():
         rows=rows, before=before, applications={url: mark["application"] for url, mark in marks.items()
                                                 if mark.get("application")},
         states={url: mark["state"] for url, mark in marks.items()},
+        remarks={url: (mark["verdict"], mark["note"]) for url, mark in marks.items()},
         reports=open_reports(reports))))
     storage.write_text(OUT, main_page)
     storage.write_text(OUT_NO, archive_page)

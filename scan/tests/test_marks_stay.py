@@ -154,9 +154,14 @@ class PageTests(unittest.TestCase):
 
     def test_undo_shows_the_job_again_and_saves_that(self):
         out = self.run_page("click(0,'wont');await settle();sent[0].ok(5);await settle();log.push(hidden());"
-                            "undo();await settle();log.push(hidden(),states(),sent[1].body.context.state);"
+                            "undo();await settle();log.push(hidden(),states(),sent[1].body.undo===sent[0].body.id);"
                             "sent[1].ok(9);await settle();log.push(hidden(),!!undo)")
-        self.assertEqual(out["log"], [[True], [False], ["wont", ""], "wont", [False], False])
+        self.assertEqual(out["log"], [[True], [False], ["wont", ""], True, [False], False])
+
+    def test_a_refused_undo_hides_the_job_again(self):
+        out = self.run_page("click(0,'wont');await settle();sent[0].ok(5);await settle();undo();await settle();"
+                            "sent[1].status(400,'too old');await settle();log.push(hidden(),says.pop())")
+        self.assertEqual(out["log"], [[True], "too old"])
 
     def test_undo_works_after_another_tab_dropped_the_saved_mark(self):
         out = self.run_page("click(0,'wont');await settle();sent[0].ok(5);await settle();"
@@ -393,6 +398,22 @@ class ClickTests(HolesCase):
                 self.assertEqual(*[sorted((report.job_identity(r["url"]), r["bucket"], r["state"],
                                            bool(r.get("application_warning"))) for r in rows)
                                    for rows in (quick, full)], (url, states))
+
+    def test_the_warning_goes_away_with_the_application(self):
+        self.write_board({"https://a.example/4": listing(title="QA Lead"), "https://a.example/8": listing(title="SDET")})
+        for state in ("", "wont"):
+            marks.F.unlink(missing_ok=True)
+            self.click("https://a.example/4", "applied")
+            report.main()
+            self.assertEqual(self.place("https://a.example/8"), [("OUT.html", "check")])
+            self.click("https://a.example/4", state)
+            self.assertEqual(self.place("https://a.example/8"), [("OUT.html", "clean")])
+
+    def test_a_note_from_the_terminal_shows_without_a_build(self):
+        marks.set_fields("https://a.example/4", verdict="bad", note="pays too little")
+        page = serve.page(serve.PAGE).decode()
+        self.assertIn("pays too little", page)
+        self.assertIn('data-mark="bad"', page)
 
     def test_a_reported_job_moves_without_a_build(self):
         url = "https://a.example/4"

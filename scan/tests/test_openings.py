@@ -1,5 +1,6 @@
 """One opening shows once. Two openings with the same title both show."""
 import json
+import time
 import unittest
 from unittest import mock
 
@@ -99,6 +100,66 @@ class OpeningTests(HolesCase):
         self.assertEqual([bool(r.get("passed_on")) for r in rows], [False, False, True, True, False])
         page = report.render(report.load(dashboard=True), "2026-12-31", report.MAIN)
         self.assertEqual(page.count("You said no to a similar opening"), 2)
+
+
+class UndoTests(HolesCase):
+    A, B = "https://a.example/1", "https://a.example/2"
+
+    def setUp(self):
+        super().setUp()
+        self.write_board({self.A: listing(), self.B: listing()})
+
+    def click(self, url, state, key, was=""):
+        serve.mark_with_undo(url, key, state=state, context=dict(
+            company="circle", title="Senior Quality Engineer", state=was, urls=[self.A, self.B]))
+
+    def states(self):
+        return [marks.load().get(u, {}).get("state") for u in (self.A, self.B)]
+
+    def test_undo_gives_back_exactly_what_the_click_changed(self):
+        for first, clicked, state, was in (
+                ({self.A: "wont"}, self.B, "wont", ""), ({self.A: "wont"}, self.A, "", "wont"),
+                ({self.A: "applied"}, self.A, "", "applied"), ({self.B: "luna_filtered"}, self.A, "wont", ""),
+                ({self.A: "luna_filtered"}, self.A, "", "luna_filtered"), ({}, self.A, "applied", "")):
+            with self.subTest(first=first, clicked=clicked, state=state):
+                marks.F.unlink(missing_ok=True)
+                for url, value in first.items():
+                    marks.set_fields(url, state=value, note="mine", row=listing())
+                before = {u: dict(m, at=0) for u, m in marks.load().items()}
+                self.click(clicked, state, repr((first, clicked, state)), was)
+                self.assertNotEqual({u: dict(m, at=0) for u, m in marks.load().items()}, before)
+                for _ in range(2):
+                    serve.undo_mark(repr((first, clicked, state)))
+                after = {u: dict(m, at=0) for u, m in marks.load().items() if any(m[k] for k in ("state", "note"))}
+                self.assertEqual(after, before)
+
+    def test_undo_leaves_a_newer_decision(self):
+        self.click(self.A, "wont", "k3")
+        time.sleep(0.002)
+        marks.set_fields(self.B, state="applied", row=listing())
+        serve.undo_mark("k3")
+        self.assertEqual(self.states(), ["", "applied"])
+
+    def test_undo_after_a_click_that_was_sent_twice(self):
+        real, calls = marks.set_fields, []
+
+        def half(url, **fields):
+            calls.append(url)
+            if len(calls) == 2:
+                raise OSError("disk")
+            return real(url, **fields)
+
+        with mock.patch.object(marks, "set_fields", half), self.assertRaises(OSError):
+            self.click(self.A, "wont", "k4")
+        self.click(self.A, "wont", "k4")
+        self.click(self.A, "wont", "k4")
+        self.assertEqual(self.states(), ["wont", "wont"])
+        serve.undo_mark("k4")
+        self.assertEqual(self.states(), ["", ""])
+
+    def test_a_click_from_before_a_restart_says_so(self):
+        with self.assertRaisesRegex(ValueError, "too old"):
+            serve.undo_mark("unknown")
 
 
 class WrongReportTests(HolesCase):
