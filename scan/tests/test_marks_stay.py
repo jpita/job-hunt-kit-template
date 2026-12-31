@@ -46,7 +46,7 @@ const click=(i,state)=>{
  const b={dataset:{mark:state,url:rows[i].dataset.jobUrl},closest:s=>s==='.job'?rows[i]:s.includes('data-mark')?b:null};
  events.click.forEach(f=>f({target:b}));
 };
-const again=()=>timers.filter(t=>t.ms<=30000&&t.f.name==='sendMarks').pop().f();
+const again=()=>timers.filter(t=>t.f.name==='sendMarks').pop().f();
 const hidden=()=>rows.map(r=>r.classList.contains('hidden'));
 const states=()=>sent.map(s=>s.body.state);
 eval(input.script+`;(async()=>{const log=[];${input.steps};
@@ -129,6 +129,23 @@ class PageTests(unittest.TestCase):
         self.assertEqual(out["log"], [[True]])
 
 
+    OTHER_TAB = "const tab=(state,more)=>wins.storage({key:'mark:'+rows[0].dataset.jobUrl,newValue:state===null?null:" \
+                "JSON.stringify({state,context:{},id:state+'1',...more})});"
+
+    def test_another_tab_that_closes_leaves_its_mark_to_this_one(self):
+        out = self.run_page(self.OTHER_TAB + "tab('wont');again();await settle();log.push(hidden(),states())")
+        self.assertEqual(out["log"], [[True], ["wont"]])
+
+    def test_a_refusal_or_a_reopen_in_another_tab_shows_the_job_here(self):
+        out = self.run_page(self.OTHER_TAB + "tab('wont');tab(null);log.push(hidden());"
+                            "tab('wont',{saved:2000});tab('',{saved:2001});log.push(hidden())")
+        self.assertEqual(out["log"], [[False], [False]])
+
+    def test_a_newer_page_in_another_tab_does_not_show_the_job_here(self):
+        out = self.run_page(self.OTHER_TAB + "tab('wont',{saved:2000});tab(null);log.push(hidden())")
+        self.assertEqual(out["log"], [[True]])
+
+
 class SameJobTests(HolesCase):
     def test_every_link_to_one_posting_is_one_job(self):
         gupy = base64.urlsafe_b64encode(b'{"jobId":13000167,"source":"gupy_portal"}').decode().rstrip("=")
@@ -148,6 +165,8 @@ class SameJobTests(HolesCase):
                      ("https://acme.gupy.io/jobs/1", "https://other.gupy.io/jobs/1"),
                      ("https://acme.gupy.io/job/abc", "https://acme.gupy.io/job/abd"),
                      ("https://a.wd3.myworkdayjobs.com/J/job/QA_R-1", "https://a.wd3.myworkdayjobs.com/J/job/QA_R-2"),
+                     ("https://a.wd3.myworkdayjobs.com/J/job/QA_JR_1001", "https://a.wd3.myworkdayjobs.com/J/job/Data_R_1001"),
+                     ("https://a.wd3.myworkdayjobs.com/J/job/QA_REQ_2025_0012", "https://a.wd3.myworkdayjobs.com/J/job/SDET_REQ_2026_0012"),
                      ("https://a.wd3.myworkdayjobs.com/J/job/QA_R-1", "https://b.wd3.myworkdayjobs.com/J/job/QA_R-1")):
             self.assertNotEqual(report.job_identity(a), report.job_identity(b))
 
@@ -184,9 +203,37 @@ class SaveTests(HolesCase):
 
     def test_a_file_that_cannot_be_read_now_does_not_lose_the_other_marks(self):
         marks.set_fields(self.URL, state="wont")
-        with mock.patch.object(pathlib.Path, "read_text", side_effect=OSError("busy")), self.assertRaises(OSError):
+        real, reads = pathlib.Path.read_text, []
+
+        def busy_at_first(path, *args, **options):
+            reads.append(path)
+            if len(reads) <= 2:
+                raise OSError("busy")
+            return real(path, *args, **options)
+
+        with mock.patch.object(pathlib.Path, "read_text", busy_at_first), self.assertRaises(OSError):
             marks.set_fields("https://a.example/2", state="wont")
         self.assertEqual(marks.load()[self.URL]["state"], "wont")
+
+    def test_a_late_mark_does_not_replace_a_newer_decision(self):
+        context = dict(company="circle", title="QA", state="", urls=[self.URL])
+        marks.set_fields(self.URL, row=context, state="applied")
+        serve.set_mark(self.URL, context=context, at=marks.now() - 60000, state="wont")
+        self.assertEqual(marks.load()[self.URL]["state"], "applied")
+        serve.set_mark(self.URL, context={**context, "state": "applied"}, at=marks.now() + 1, state="")
+        self.assertEqual(marks.load()[self.URL]["state"], "")
+
+    def test_the_age_of_a_click_reaches_the_save(self):
+        save = mock.Mock()
+        self.post(dict(url=self.URL, state="wont", age=60000), save)
+        self.assertAlmostEqual(save.call_args.kwargs["at"], marks.now() - 60000, delta=5000)
+
+    def test_reopening_a_job_without_a_company_leaves_the_others(self):
+        urls = ["https://a.example/1", "https://b.example/2"]
+        for url in urls:
+            serve.set_mark(url, context=dict(company="?", title="QA", state="", urls=[url]), state="applied")
+        serve.set_mark(urls[0], context=dict(company="?", title="QA", state="applied", urls=urls[:1]), state="")
+        self.assertEqual([marks.load()[u]["state"] for u in urls], ["", "applied"])
 
     def post(self, body, save=None):
         server = serve.Server(("127.0.0.1", 0), serve.Handler)
@@ -236,6 +283,12 @@ class BuildTests(HolesCase):
         with mock.patch.object(report.runlog, "record"):
             report.main()
         self.assertGreater(report.OUT.stat().st_mtime_ns, marks.F.stat().st_mtime_ns)
+
+    def test_marks_that_cannot_be_read_stop_the_build(self):
+        report.OUT.write_text("the last good page")
+        with mock.patch.object(marks, "read", side_effect=OSError("busy")), self.assertRaises(OSError):
+            report.main()
+        self.assertEqual(report.OUT.read_text(), "the last good page")
 
     def test_two_builds_do_not_run_at_the_same_time(self):
         running, most = [], []

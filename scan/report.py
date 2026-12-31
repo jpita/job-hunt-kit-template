@@ -250,7 +250,7 @@ POSTING_IDS = [(site, re.compile(pattern, re.I)) for site, pattern in (
     ("ashby", r"https?://jobs\.ashbyhq\.com/[^/]+/" + _UUID),
     ("lever", r"https?://jobs(?:\.eu)?\.lever\.co/[^/]+/" + _UUID),
     ("rippling", r"https?://ats\.rippling\.com/(?:[^/]+/)+jobs/" + _UUID),
-    ("workday", r"https?://([^/]+\.myworkdayjobs\.com)/(?:[^/?#]+/)*job/(?:[^/?#]+/)*[^/?#]*_([^/?#_]*\d[^/?#_]*)/?(?:[?#]|$)"),
+    ("workday", r"https?://([^/]+\.myworkdayjobs\.com)/(?:[^/?#]+/)*job/(?:[^/?#]+/)*[^/?#_]*_([^/?#]*\d[^/?#]*)/?(?:[?#]|$)"),
     ("gupy", r"https?://([^/]+\.gupy\.io)/jobs/(\d+)"),
     ("linkedin", r"https?://(?:[^/]+\.)?linkedin\.com/jobs/view/(?:[^/?#]*-)?(\d{6,})(?:[/?#]|$)"),
 )]
@@ -1435,7 +1435,7 @@ async function sendMarks(){
   while(next=[...marks].find(([,m])=>!m.saved&&!tried.has(m.id))){
    const [url,m]=next;tried.add(m.id);
    let answer,problem;
-   try{answer=await post('/mark',{url,state:m.state,context:m.context})}catch(err){problem=err}
+   try{answer=await post('/mark',{url,state:m.state,context:m.context,age:Math.max(0,Date.now()-(m.clicked||0))})}catch(err){problem=err}
    if(marks.get(url)?.id!==m.id) continue;
    if(answer){
     keepMark(url,{...m,saved:answer.at||Date.now()});
@@ -1456,7 +1456,7 @@ document.addEventListener('click',e=>{
  if(!live){say('Writes need serve.py. See the note above.',true);return}
  const row=b.closest('.job'), state=b.dataset.mark, url=b.dataset.url;
  if(row.classList.contains('going')) return;
- keepMark(url,{state,context:JSON.parse(row.dataset.context),id:Date.now()+'-'+Math.random()});
+ keepMark(url,{state,context:JSON.parse(row.dataset.context),clicked:Date.now(),id:Date.now()+'-'+Math.random()});
  hideMarked(url,state);
  say(state==='applied'?'Saving Applied…':state==='wont'?"Saving Won’t apply…":'Reopening…');
  sendMarks();
@@ -1466,12 +1466,22 @@ function takeMark(key,text){
  const url=key.slice(5);
  let m=null;
  try{m=JSON.parse(text)}catch(e){}
- if(!m){marks.delete(url);return}
+ if(!m){
+  // Another tab dropped it: refused, or saved and shown by a newer report that this tab loads next.
+  const old=marks.get(url);marks.delete(url);
+  if(old&&!old.saved) restoreRows(url);
+  return;
+ }
  if(m.saved&&built>m.saved){dropMark(url);return}
+ const old=marks.get(url);
+ if(old&&old.state!==m.state) restoreRows(url);
  marks.set(url,m);hideMarked(url,m.state);
 }
 try{Object.keys(localStorage).forEach(key=>takeMark(key,localStorage.getItem(key)))}catch(e){}
-window.addEventListener('storage',e=>takeMark(e.key,e.newValue));
+window.addEventListener('storage',e=>{
+ takeMark(e.key,e.newValue);showWaiting();
+ if(!sending&&[...marks.values()].some(m=>!m.saved)){clearTimeout(retryTimer);retryTimer=setTimeout(sendMarks,5000)}
+});
 sendMarks();
 
 // ---------- refresh when a scan finishes
@@ -1577,6 +1587,7 @@ def main():
 
 def build():
     started = time.time_ns()
+    feedback.read()
     rows = [r for r in load(dashboard=True) if not is_jobgether(r)]
     today = str(datetime.date.today())
     main_page = render(rows, today, MAIN, aside=True, started=started)

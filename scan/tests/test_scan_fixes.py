@@ -331,8 +331,10 @@ class ServerCodeTests(unittest.TestCase):
             later = file.stat().st_mtime_ns + 5 * 10**9
             os.utime(file, ns=(later, later))
 
-        self.rebuild(lambda: new_time(self.root / "board-seen.json")).assert_called_once()
-        self.rebuild(lambda: serve.runlog.record("boards", True)).assert_called_once()
+        self.rebuild(lambda: new_time(self.root / "board-seen.json")).assert_called_once_with(serve.REBUILD_INTERVAL)
+        self.rebuild(lambda: serve.runlog.record("boards", True)).assert_called_once_with(serve.REBUILD_INTERVAL)
+        with mock.patch.object(serve.marks, "F", self.root / "board-seen.json"):
+            self.rebuild(lambda: new_time(self.root / "board-seen.json")).assert_called_once_with()
         # The build records its own run. That record alone starts no build.
         self.rebuild(lambda: serve.runlog.record("report", True)).assert_not_called()
         self.rebuild(lambda: None).assert_not_called()
