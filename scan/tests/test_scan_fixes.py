@@ -251,7 +251,7 @@ class ServerCodeTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
 
-    def restart(self, text, age):
+    def restart(self, text, age, argv=None):
         """Check for new code where one loaded file has `text`, saved `age` seconds ago."""
         file = self.root / "rules.py"
         file.write_text(text)
@@ -259,6 +259,7 @@ class ServerCodeTests(unittest.TestCase):
         with mock.patch.object(serve, "loaded_code", return_value=[file, self.root / "gone.py"]), \
              mock.patch.object(serve, "STARTED", saved - 1), \
              mock.patch.object(serve.sys, "argv", ["/kit/scan/serve.py", "--port", "8777"]), \
+             mock.patch.object(serve.sys, "orig_argv", argv, create=True), \
              mock.patch.object(serve.os, "execv") as start, mock.patch("builtins.print") as said:
             result = serve.restart_on_new_code(now=saved + age * 10**9)
             with mock.patch.object(serve, "STARTED", saved):
@@ -266,12 +267,16 @@ class ServerCodeTests(unittest.TestCase):
         return result, start, said
 
     def test_the_server_starts_again_when_its_code_changed(self):
-        result, start, said = self.restart("VALUE = 1\n", age=10)
-        self.assertTrue(result)
-        program, args = start.call_args.args
-        self.assertEqual(program, sys.executable)
-        self.assertEqual(args[-4:], ["/kit/scan/serve.py", "--port", "8777", "--no-open"])
-        self.assertIn("rules.py", said.call_args.args[0])
+        command = ["/kit/scan/serve.py", "--port", "8777"]
+        # Python 3.9 has no sys.orig_argv. Later versions keep the options of Python itself in it.
+        for argv, expected in ((None, command), (["python3", "-B", *command], ["-B", *command])):
+            with self.subTest(argv=argv):
+                result, start, said = self.restart("VALUE = 1\n", age=10, argv=argv)
+                self.assertTrue(result)
+                program, args = start.call_args.args
+                self.assertEqual(program, sys.executable)
+                self.assertEqual(args, [sys.executable, *expected, "--no-open"])
+                self.assertIn("rules.py", said.call_args.args[0])
 
     def test_a_file_that_is_still_written_or_does_not_compile_starts_nothing(self):
         result, start, _said = self.restart("VALUE = 1\n", age=1)
