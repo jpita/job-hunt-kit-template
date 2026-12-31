@@ -57,6 +57,9 @@ def watched():
 _build_lock = threading.Lock()
 _last_build = 0.0
 REBUILD_INTERVAL = 30
+MAX_URL = 2000
+# A click carries every link of its role.
+MAX_BODY = 1 << 20
 _mark_lock = threading.Lock()
 _refresh_lock = threading.Lock()
 _refresh_timer = None
@@ -90,15 +93,15 @@ def set_mark(url, *, context=None, **fields):
                             if report.role_identity(item) == report.role_identity(row)]
         if not row or not all(isinstance(row.get(k), str) and row[k].strip()
                               for k in ('company', 'title')):
-            if state == 'applied':
+            if state == 'applied' and not (row and all(isinstance(row.get(k), str) for k in ('company', 'title'))):
                 raise ValueError('Refresh the page and try marking Applied again')
-            entry = marks.set_fields(url, **fields)
+            entry = marks.set_fields(url, row=row, **fields)
             if state == '':
                 for other in other_spellings(url, saved):
                     marks.set_fields(other, state=state)
             return entry
         variants = row.get('urls', variants)
-        if not isinstance(variants, list) or any(not isinstance(u, str) or len(u) > 500
+        if not isinstance(variants, list) or any(not isinstance(u, str) or len(u) > MAX_URL
                 or not u.startswith(('https://', 'http://')) for u in variants):
             raise ValueError('Invalid grouped job links')
         role = report.role_identity(row)
@@ -316,14 +319,14 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            if n > 16384:
+            if n > MAX_BODY:
                 raise ValueError("payload too large")
             data = json.loads(self.rfile.read(n) or b"{}")
         except (ValueError, json.JSONDecodeError) as e:
             return self._send(400, {"error": str(e)})
 
         url = (data.get("url") or "").strip()
-        if not url.startswith(("http://", "https://")) or len(url) > 500:
+        if not url.startswith(("http://", "https://")) or len(url) > MAX_URL:
             return self._send(400, {"error": "url must be a job page link"})
 
         if path == "/mark":
@@ -333,10 +336,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "nothing to change"})
             try:
                 set_mark(url, context=data.get('context'), **fields)
-            except (ValueError, OSError) as e:
+            except ValueError as e:
                 return self._send(400, {"error": str(e)})
+            except OSError as e:
+                return self._send(500, {"error": str(e)})
             try:
-                self._send(200, {'saved': True})
+                self._send(200, {'saved': True, 'at': time.time_ns() // 10**6})
             finally:
                 schedule_rebuild()
             return

@@ -41,11 +41,19 @@ def _entry(v):
 
 def load():
     """url -> entry. Missing or unreadable file reads as empty, never raises."""
-    if not F.exists():
+    try:
+        return _stored()
+    except OSError:
         return {}
+
+
+def _stored():
+    """The saved marks. A file that cannot be read now raises: a save must not start from an empty store."""
     try:
         return {u: _entry(v) for u, v in json.loads(F.read_text()).items()}
-    except (json.JSONDecodeError, OSError, AttributeError):
+    except FileNotFoundError:
+        return {}
+    except (ValueError, AttributeError):
         return {}
 
 
@@ -79,8 +87,10 @@ def save(marks):
         raise
 
 
-def set_fields(url, *, row=None, **fields):
+def set_fields(url, *, row=None, by_review=False, **fields):
     """Change only the named fields of one job. Returns the stored entry.
+
+    With by_review, a job that you marked in the meantime keeps your mark.
 
     Reads the live file first, so a click in the browser cannot overwrite a
     mark made from the terminal a second earlier.
@@ -100,8 +110,10 @@ def set_fields(url, *, row=None, **fields):
         import report
         row = report.row_for(url)
     with locked():
-        marks = load()
+        marks = _stored()
         entry = marks.get(url) or _entry({})
+        if by_review and entry["state"] in ("applied", "wont"):
+            return entry
         if unsaved(entry) and row:
             import bodies
             title = row["title"]
