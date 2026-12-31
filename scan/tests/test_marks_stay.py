@@ -45,7 +45,7 @@ const says=[];let undo;const say=(m,bad,back)=>{says.push(m);undo=back};
 const live=true,applyFilter=()=>{},saveView=()=>{},bumpCount=()=>{},location={reload(){}};
 const setTimeout=(f,ms)=>{timers.push({f,ms});return timers.length},clearTimeout=()=>{},setInterval=()=>{};
 const fetch=(path,o)=>new Promise((yes,no)=>sent.push({body:JSON.parse(o.body),
- ok:at=>yes({ok:true,status:200,json:async()=>({saved:true,at})}),
+ ok:at=>yes({ok:true,status:200,json:async()=>({saved:true,at,item:{url:JSON.parse(o.body).url}})}),
  status:(s,error)=>yes({ok:false,status:s,json:async()=>({error})}),lost:()=>no(new Error('timeout'))}));
 const settle=async()=>{for(let i=0;i<20;i++)await new Promise(r=>setImmediate(r))};
 const click=(i,state)=>{
@@ -128,6 +128,29 @@ class PageTests(unittest.TestCase):
             await settle();sent[0].ok(2000);await settle();sent[1].ok(2001);await settle();log.push(states())""", rows)
         self.assertEqual(out["log"], [["applied", ""]])
         self.assertEqual(json.loads(out["disk"]["mark:" + self.URL])["state"], "")
+
+    WRONG = ("const box={dataset:{},value:'US only',classList:element().classList};"
+             "const form={dataset:{url:rows[0].dataset.jobUrl,context:'{}'},classList:element().classList,"
+             "closest:()=>rows[0],querySelector:()=>box};rows[0].querySelector=()=>Object.assign(element(),{querySelector:()=>box});"
+             "sendFeedback(form);await settle();")
+
+    def test_a_wrong_report_is_sent_again_after_an_error(self):
+        out = self.run_page(self.WRONG + "sent[0].status(500,'busy');await settle();log.push(hidden(),reports.size);"
+                            "timers.filter(t=>t.f.name==='sendReports').pop().f();await settle();"
+                            "log.push(sent[1].body.key===sent[0].body.key,sent[1].body.note);"
+                            "sent[1].ok(1);await settle();log.push(hidden(),reports.size)")
+        self.assertEqual(out["log"], [[True], 1, True, "US only", [True], 0])
+        self.assertEqual(out["disk"], {})
+
+    def test_a_refused_wrong_report_puts_the_job_back_with_its_text(self):
+        out = self.run_page(self.WRONG + "box.value='';sent[0].status(400,'say what is wrong');await settle();"
+                            "log.push(hidden(),box.value,reports.size)")
+        self.assertEqual(out["log"], [[False], "US only", 0])
+
+    def test_an_unsent_wrong_report_is_sent_when_the_page_opens_again(self):
+        out = self.run_page("await settle();log.push(hidden(),sent[0].body.note)", disk={
+            "wrong:" + self.URL: json.dumps(dict(note="US only", context={}, key="k"))})
+        self.assertEqual(out["log"], [[True], "US only"])
 
     def test_undo_shows_the_job_again_and_saves_that(self):
         out = self.run_page("click(0,'wont');await settle();sent[0].ok(5);await settle();log.push(hidden());"

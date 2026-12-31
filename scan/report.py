@@ -1365,18 +1365,18 @@ function bumpCount(row,delta=-1){
 let known=null;
 let pendingWrites=0;
 async function post(path,body){
- const controller=path==='/mark'?new AbortController():null;
- const timer=controller&&setTimeout(()=>controller.abort(),30000);
+ const controller=new AbortController();
+ const timer=setTimeout(()=>controller.abort(),30000);
  const text=JSON.stringify(body);
  try{
-  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:text,keepalive:path==='/mark'&&text.length<20000,signal:controller?.signal});
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:text,keepalive:path==='/mark'&&text.length<20000,signal:controller.signal});
   const d=await r.json().catch(()=>({}));
   if(!r.ok) throw Object.assign(new Error(d.error||('http '+r.status)),{refused:r.status>=400&&r.status<500});
   if(path==='/mark'&&d.saved!==true) throw new Error('Save was not confirmed');
   if(path==='/rule-report'&&d.item?.url!==body.url) throw new Error('Save was not confirmed');
   if(d.version) known=d.version;
   return d;
- }finally{if(timer)clearTimeout(timer)}
+ }finally{clearTimeout(timer)}
 }
 
 // ---------- say what is wrong, in your own words
@@ -1392,25 +1392,51 @@ document.addEventListener('click',e=>{
  if(c) c.closest('.fb').classList.add('hidden');
 });
 
-async function sendFeedback(form){
+// A report waits in the browser like a mark, until the server has it.
+const reports=new Map();
+function keepReport(url,r){reports.set(url,r);try{localStorage.setItem('wrong:'+url,JSON.stringify(r))}catch(e){}}
+function dropReport(url){reports.delete(url);try{localStorage.removeItem('wrong:'+url)}catch(e){}}
+function reportedRow(url){return [...document.querySelectorAll('.job')].find(row=>row.dataset.jobUrl===url)}
+function hideReported(url){
+ const row=reportedRow(url);
+ if(!row||row.classList.contains('going')||row.closest('details')?.id==='reported') return;
+ row.classList.add('going','hidden');bumpCount(row);
+}
+let reporting=false,reportTimer,reportRounds=0;
+async function sendReports(){
+ if(reporting||!live||!reports.size) return;
+ reporting=true;pendingWrites++;clearTimeout(reportTimer);
+ try{
+  for(const [url,r] of [...reports]){
+   try{
+    await post('/rule-report',{url,note:r.note,context:r.context,key:r.key});
+    dropReport(url);say('Sent, and moved out of this list. Waiting on a rules fix.');
+   }catch(err){
+    if(!err.refused){keepReport(url,{...r,tries:(r.tries||0)+1});continue}
+    dropReport(url);
+    const row=reportedRow(url);
+    if(row){
+     row.classList.remove('going','hidden');bumpCount(row,1);applyFilter();
+     const box=row.querySelector('.fb');box.classList.remove('hidden');box.querySelector('textarea').value=r.note;
+    }
+    say('Could not send it: '+err.message,true);
+   }
+  }
+ }finally{reporting=false;pendingWrites--}
+ showWaiting();
+ if(reports.size) reportTimer=setTimeout(sendReports,Math.min(30000,2000*2**reportRounds++));
+ else reportRounds=0;
+}
+function sendFeedback(form){
  const row=form.closest('.job');
  if(row.classList.contains('going')) return;
- const text=form.querySelector('textarea').value.trim();
- if(!text){say('Write what is wrong first.',true);return}
- form.querySelectorAll('button,textarea').forEach(el=>el.disabled=true);
- pendingWrites++;
- row.classList.add('going','hidden');bumpCount(row);
+ const note=form.querySelector('textarea').value.trim();
+ if(!note){say('Write what is wrong first.',true);return}
+ const url=form.dataset.url;
+ keepReport(url,{note,context:JSON.parse(form.dataset.context),key:Date.now()+'-'+Math.random()});
+ form.classList.add('hidden');hideReported(url);
  say('Saving report…');
- try{
-  await post('/rule-report',{url:form.dataset.url,note:text,context:JSON.parse(form.dataset.context)});
-  form.classList.add('hidden');
-  say('Sent, and moved out of this list. Waiting on a rules fix.');
- }catch(err){
-  row.classList.remove('going','hidden');bumpCount(row,1);applyFilter();
-  say('Could not send it: '+err.message,true);
-  form.querySelectorAll('button,textarea').forEach(el=>el.disabled=false);
-  if(!row.classList.contains('hidden')) form.querySelector('textarea').focus();
- }finally{pendingWrites--}
+ sendReports();
 }
 document.addEventListener('submit',e=>{
  const form=e.target.closest('form.fb');
@@ -1452,9 +1478,9 @@ function restoreRows(url){
  applyFilter();
 }
 function showWaiting(){
- const n=[...marks.values()].filter(m=>!m.saved&&m.tries).length;
+ const n=[...marks.values(),...reports.values()].filter(m=>!m.saved&&m.tries).length;
  waiting.classList.toggle('hidden',!n);
- waiting.textContent=n?n+(n===1?' mark is':' marks are')+' not saved yet. This page sends '+(n===1?'it':'them')+' again until the server answers.':'';
+ waiting.textContent=n?n+(n===1?' click is':' clicks are')+' not saved yet. This page sends '+(n===1?'it':'them')+' again until the server answers.':'';
 }
 let sending=false,retryTimer,failedRounds=0;
 async function sendMarks(){
@@ -1521,6 +1547,12 @@ window.addEventListener('storage',e=>{
  if(!sending&&[...marks.values()].some(m=>!m.saved)){clearTimeout(retryTimer);retryTimer=setTimeout(sendMarks,5000)}
 });
 sendMarks();
+try{
+ Object.keys(localStorage).filter(key=>key.startsWith('wrong:')).forEach(key=>{
+  const url=key.slice(6);reports.set(url,JSON.parse(localStorage.getItem(key)));hideReported(url);
+ });
+}catch(e){}
+sendReports();
 
 // ---------- refresh when a scan finishes
 if(live){

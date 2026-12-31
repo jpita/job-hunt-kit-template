@@ -404,9 +404,11 @@ class Handler(BaseHTTPRequestHandler):
                     reasons=context["reasons"],
                     company=context["company"],
                     title=context["title"],
-                    note=str(data.get("note", "")))
-            except (ValueError, TypeError, OSError) as e:
+                    note=str(data.get("note", "")), key=str(data.get("key") or ""))
+            except (ValueError, TypeError) as e:
                 return self._send(400, {"error": str(e)})
+            except OSError as e:
+                return self._send(500, {"error": str(e)})
             return self._send(200, {"item": item, "version": previous_version})
         self.send_error(404)
 
