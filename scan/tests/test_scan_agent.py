@@ -978,11 +978,12 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual(report.load()[0]['bucket'], 'clean')
 
     def test_manual_states_and_an_applied_role_on_another_url_are_preserved(self):
-        self.add()
+        ad = 'Test the payments platform. ' + ' '.join(f'word{i}' for i in range(60))
+        self.add(body=ad)
         marks.set_fields(self.url, state='applied', note='Submitted')
         agent.snapshot(self.before)
         another = self.url[:-1] + '2'
-        self.add(another)
+        self.add(another, body=ad)
         untouched = marks.F.read_bytes()
         _, call = self.run_check()
         call.assert_not_called()
