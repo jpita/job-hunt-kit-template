@@ -25,10 +25,18 @@ OFFICE_LABEL = re.compile(r'\b(?:' + _OFFICE_WORD + r')\b', re.I)
 _OTHER_REMOTE = re.compile(
     r"\b(?:no|not|non|isn't|without|cannot be|nor)[ -](?:a |an |fully |currently |eligible for |available for |possible )*remot\w*"
     r'|\bremote(?:ly)?[ -](?:sens\w+|control\w*|desktop\w*|server\w*|device\w*|deployment\w*|monitor\w*|diagnos\w*|operat\w+'
-    r'|pilot\w*|access|debug\w*|software update\w*|field|area\w*|vehicle\w*|machine\w*|repositor\w*|host\w*|procedure\w*|api\w*)\b', re.I)
+    r'|pilot\w*|access|debug\w*|software update\w*|field|area\w*|vehicle\w*|machine\w*|repositor\w*|host\w*|procedure\w*|api\w*|workers?)\b'
+    # An answer of no, a perk or a tool is not an offer of remote work.
+    r'|\bremote(?: work\w*| option\w*)? (?:is|are) (?:not|un)\W?(?:an option|available|possible|offered|allowed|permitted|supported)?'
+    r'|\b(?:[1-4]|one|two|three|four|a few|some)(?: \w+)? days?\b(?:(?!fully|100)[^.,\n]){0,40}\b(?:from home|home[ -]office|remote(?:ly)?|wfh)\b'
+    r'|\b(?:from home|home[ -]office|remote(?:ly)?|wfh)\b[^.,\n]{0,20}\b(?:[1-4]|one|two|three|four)(?: \w+)? days?\b(?: (?:a|per|each) (?:week|month))?'
+    r'|\b(?:at[- ]?)?home[ -]office[ -](?:set[ -]?up|stipend|budget|allowance|equipment|furniture|support)'
+    r'|\b(?:control|access|monitor|operat|manag|connect|test|run|updat)\w*\b[^.\n]{0,40}\b(?:instruments?|devices?|machines?|servers?|systems?|equipment|units?) remotely\b'
+    r'|\bdeep work\b[^.\n]{0,40}\bfrom anywhere\b'
+    r'|\b(?:work from home|remote work) (?:flexibility|days?|allowance|stipend|benefit)|\bremote (?:jobs|roles|positions) that can be performed', re.I)
 REMOTE_TEXT = re.compile(
     r'\b(?:remote|remotely|remot[oa]s?|home[ -]office|teletrabalho|teletrabajo|(?:work|working|works) (?:from|at) home|wfh|telecommut\w*|telework\w*'
-    r'|from anywhere|anywhere in|location[- ]agnostic|distributed (?:team|company|workforce)|trabalh\w+ de casa)\b', re.I)
+    r'|(?:work\w*|live|based|hire|remote) (?:\w+ ){0,3}from anywhere|anywhere in|location[- ]agnostic|distributed company|trabalh\w+ de casa)\b', re.I)
 # "Work from the European Union region is required" hires in a whole region you can work in.
 REGION_WORK = (re.compile(
     r'\b(?:work(?:ing)? (?:from|in|within)|(?:based|located|residing|living) (?:in|within|anywhere in)|reside in'
@@ -74,6 +82,15 @@ def from_page(url, title, body):
         return ''
     if host.endswith('greenhouse.io'):
         return clean(_first(r'\A(?:(?:Back to|Volver|Voltar|Retour|Zurück)\b[^\n]*\n)?(?!(?:Back to|Volver|Voltar|Retour|Zurück)\b)[^\n]+\n([^\n]{2,500})\n(?:Apply(?: now)?|Aplicar|Solicitar|Candidatar-se|Postuler|Bewerben)\n', text + '\n'))
+    if host.startswith('jobs.') and host.endswith('lever.co'):
+        # "Cebu, PhilippinesUS - US /Full Time /Remote": the place and the department have no space between them.
+        header = re.search(r'\n([^\n]+?)(?:/ ?(remote|hybrid|on-?site))?\nAPPLY FOR THIS JOB\b', text[:1200], re.I)
+        if not header:
+            return ''
+        ends = [m.end() for m in re.finditer(r'(?<![ ,/][A-Z])(?<=[^\W\d_).]|[).])(?=[A-Z])', header[1])]
+        starts = [header[1][:end] for end in ends]
+        place = next(filter(known, starts), '') or next((start for start in starts if not start[-1].isupper()), '')
+        return _labelled(place, header[2] or '')
     if host == 'jobs.ashbyhq.com':
         return _labelled(_first(r'\nLocation\n([^\n]+)\nEmployment Type\n', text),
                          _first(r'\nLocation Type\n([^\n]+)\n', text))

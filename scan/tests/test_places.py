@@ -80,6 +80,20 @@ class SettleTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.settle("Toronto", LONG + text), "")
 
+    def test_a_perk_a_tool_or_a_no_is_not_an_offer_of_remote_work(self):
+        for text in ("One day per week Work From Home flexibility", "Remote work is not an option for this position.",
+                     "Work from home two days a week.", "Hybrid: 3 days in the office and 2 days remote.",
+                     "A one-time stipend towards at-home office set-up for all employees", "A $500 home office stipend.",
+                     "Deep work can be done from anywhere, but we believe teams are built in person.",
+                     "Python to control bench instruments remotely (PyVISA)", "We are a globally distributed team of 100+."):
+            with self.subTest(text=text):
+                self.assertEqual(self.settle("Toronto", LONG + text), "elsewhere")
+        for text in ("You can work from anywhere.", "Work fully remote, with 2 days of travel each month.", "Work 4 days a week, fully remote.",
+                     "A 4 day week fully remote", "Overlap of 4 hours with our team, working remotely.",
+                     "This role can be done remotely.", "We offer remote work.", "Work from home or from our office."):
+            with self.subTest(text=text):
+                self.assertEqual(self.settle("Toronto", LONG + text), "")
+
     def test_the_title_gives_the_market_only_when_the_location_names_none(self):
         self.assertEqual(self.settle("Remote - International", title="LATAM QA Engineer"), "valid")
         for loc in ("Remote / Yerevan, Armenia", "Remote / Accra, Ghana"):
@@ -115,6 +129,16 @@ class FindTests(unittest.TestCase):
         self.assertEqual(self.find(url, "Text\n#LI-Remote #LI-Hybrid", loc="Colombia"), "Colombia")
         self.assertEqual(self.find(url, "Text", loc="", row=dict(loc="Colombia", remote=True)), "Remote / Colombia")
         self.assertEqual(self.find(url, "Text", loc="Hybrid / Colombia", row=dict(remote=True)), "Hybrid / Colombia")
+
+    def test_a_lever_page_glues_the_place_to_the_department(self):
+        url = "https://jobs.lever.co/a/1"
+        for line, place in (("Cebu, PhilippinesUS – US /Full Time /Remote", "Remote / Cebu, Philippines"),
+                            ("USOthers /Full-Time /Remote", "Remote / US"),
+                            ("Foster City, CAManufacturing Operations – AHMO /Full-Time /On-Site", "Hybrid / Foster City, CA"),
+                            ("MinskIDT Corporation – Technology DW /Quality Assurance /On-Site", "Hybrid / Minsk"),
+                            ("RemoteR&D - Quality Assurance /Full Time /Remote", "Remote")):
+            with self.subTest(line=line):
+                self.assertEqual(self.find(url, "QA Engineer\n" + line + "\n\tAPPLY FOR THIS JOB\nText"), place)
 
     def test_a_phrase_or_the_job_title_is_not_a_place(self):
         greenhouse = "https://job-boards.greenhouse.io/a/jobs/1"
