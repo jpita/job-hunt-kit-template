@@ -11,6 +11,7 @@ import io
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -19,6 +20,7 @@ import bodies
 import config
 import google_scan
 import marks
+import places
 import report
 import reported_check
 import review_decisions
@@ -216,7 +218,7 @@ def classify(job, access, audit):
 def own_text(item, job):
     """A scan's own title and location stay; the page a review read words them another way."""
     return dict(title=item.get('title') or posting_title(job.get('url') or '', job['title'], item.get('company'), job.get('body')),
-                loc=item.get('loc') or job.get('loc', ''))
+                loc=item['loc'] if places.names_place(item.get('loc')) else job.get('loc') or item.get('loc') or '')
 
 
 def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERSION):
@@ -326,6 +328,70 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
     if actual['bucket'] != expected and not protected:
         raise ValueError('Routing verification failed: '+actual['bucket'])
     return dict(status='routed', changed=True, destination=f'Done with → {NAME} filtered' if bucket in ARCHIVE else LABELS[bucket])
+
+
+def settle_saved(shared, backup):
+    """Apply the fixed place rules to the reviews already saved, with no model call and one write per file.
+
+    Only reviews that read the posting page count. A job that you marked or reported, or that is closed, stays as it is.
+    Returns [(url, old bucket, new bucket, reason)].
+    """
+    store, cache = review_decisions.load(), bodies.load()
+    board = json.loads(report.BOARD.read_text()) if report.BOARD.exists() else {}
+    google = json.loads(report.GOOGLE.read_text()) if report.GOOGLE.exists() else []
+    records = {}
+    for url, item in [*board.items(), *((item['url'], item) for item in google)]:
+        records.setdefault(review_decisions.identity(url), []).append((url, item))
+    moved, notes, placed = [], {}, False
+    for row in report.load(review_sources=True, salary=False):
+        key = review_decisions.identity(row['url'])
+        saved = store.get(key) or {}
+        if (row.get('state') in ('applied', 'wont') or row.get('reported') or row.get('closed') or not review_decisions.page_was_read(saved)
+                or saved.get('access_status') != 'live' or saved.get('reason', '').startswith(scan_agent.NO_FULL_POSTING)):
+            continue
+        body = cache.get(row['url']) or {}
+        job = dict(bodies.as_job(row['url'], body), title=row.get('title') or body.get('title') or '')
+        job['loc'] = places.find(job, dict(row, remote=body.get('remote')))
+        if places.walled(job['title'], job.get('body')):
+            continue
+        for url, item in records.get(key, ()):
+            if job['loc'] and not places.names_place(item.get('loc')) and item.get('loc') != job['loc']:
+                item['loc'], placed = job['loc'], True
+        try:
+            new = places.decide(job, saved, shared)
+        except (ValueError, KeyError, TypeError):
+            continue
+        if new is saved:
+            continue
+        bucket, reason = new['bucket'], f'{NAME}: {new["reason"]}'
+        soft = [review_decisions.PREFIX + bucket, reason]
+        store[key] = dict(new, soft=soft, hard=[])
+        for url, item in records.get(key, ()):
+            item.update(dict(blocked=[], check=soft) if url in board and item is board[url]
+                        else dict(hard=[], soft=soft, bucket=bucket))
+            notes[url] = new
+        moved.append((row['url'], saved['bucket'], bucket, new['reason']))
+    if not moved and not placed:
+        return moved
+    backup.mkdir(parents=True, exist_ok=True)
+    for path in (report.BOARD, report.GOOGLE, review_decisions.F, marks.F):
+        if path.exists():
+            shutil.copy2(path, backup / path.name)
+    if moved:
+        storage.write_json(review_decisions.F, store, indent=1)
+    storage.write_json(report.BOARD, board, indent=1)
+    storage.write_json(report.GOOGLE, google, indent=1)
+    today = datetime.datetime.now(_zone()).date().isoformat()
+    for url, new in notes.items():
+        entry = marks.load().get(url, {})
+        kept = [line for line in entry.get('note', '').splitlines() if not re.match(r'\w+ review \(', line, re.I)]
+        fields = dict(note='\n'.join([*kept, f'{report.REVIEW_NAME} ({today}) - {LABELS[new["bucket"]]}: {new["reason"]}']))
+        if new['bucket'] in ARCHIVE:
+            fields['state'] = 'luna_filtered'
+        elif entry.get('state') == 'luna_filtered':
+            fields['state'] = ''
+        marks.set_fields(url, by_review=True, **fields)
+    return moved
 
 
 def review(url, *, dry_run=False, force=False, evidence=None):

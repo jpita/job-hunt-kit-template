@@ -104,7 +104,7 @@ class BroaderHiringTests(unittest.TestCase):
             ("Santiago / Latin America", "CL", "Candidates should be based in Latin America."),
             ("Bogotá", "CO", "Only accepting candidates from LATAM."),
             ("Canada", "CA", "We recruit Brazilian talent for our LATAM strategy."),
-            ("Buenos Aires", "AR", "Our teams are remote and distributed throughout the US and Latam."),
+            ("Santiago, Chile", "CL", "Our teams are remote and distributed throughout the US and Latam."),
             ("India", "", "We hire globally and work remotely from the location we choose."),
         ]
         for loc, country, body in cases:

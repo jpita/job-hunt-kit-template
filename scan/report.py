@@ -25,6 +25,7 @@ import config
 
 import judge
 import marks as feedback
+import places
 from posting_url import posting_title, posting_url
 import rank
 import review_decisions
@@ -598,9 +599,14 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
         if (r['bucket'] in ('clean', 'check', 'level') and review.get('access_status') == 'live'
                 and review.get('bucket') in ('clean', 'check', 'level') and not r.get('agent_pending')):
             r.pop('source_section', None)
+            if review.get('reason', '').startswith(scan_agent_state.NO_FULL_POSTING):
+                # Chrome opened the page and never got the posting. Only a person can tag it.
+                r.update(agent_pending=True, agent_pending_reason=review['reason'].rstrip('.'))
+                continue
             if r['bucket'] == 'check' and review.get('location_eligible') == 'unclear':
                 job = cache.get(r['url']) or {}
-                loc = job.get('loc') or r.get('loc') or ''
+                loc = next((place for place in (job.get('loc'), r.get('loc')) if places.names_place(place)),
+                           r.get('loc') or job.get('loc') or '')
                 away = rules.advertised_elsewhere(loc, r.get('title'), job.get('body'))
                 r['bucket'] = 'other_market' if away else 'unclear'
                 if away:

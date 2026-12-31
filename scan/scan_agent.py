@@ -33,6 +33,7 @@ import bodies
 import chrome_bridge
 import config
 import failure_list
+import places
 import posting_url
 import review_decisions
 import rules
@@ -73,13 +74,15 @@ fallback_used = False
 SWITCH = threading.Lock()
 # Saved-text reviews read no page, so the next ones run while the current job is saved.
 AHEAD = max(1, int(os.environ.get('JOBKIT_REVIEW_AHEAD', '4')))
-READ_TRIES = 3
+READ_TRIES = scan_agent_state.READ_TRIES
 WHOLE_PAGE = ('This is the whole page. Answer partial only when the page is not the full posting of one job: a job list, '
               'an application form, a sign-in page or a snippet. When the page is the full posting and it does not state '
               'the location or the work arrangement, answer live and set those fields to unclear.')
-NO_FULL_POSTING = f'The page did not show the full posting in {READ_TRIES} reads. Open the link to check it.'
+NO_FULL_POSTING = scan_agent_state.NO_FULL_POSTING
 AWAITING = 'Awaiting agent confirmation of the scripts’ classification.'
 NO_QUOTE = 'Exclusion lacked a verified posting quote.'
+# The reason of a removed rule that put a rejected role back on the list for words like "test automation".
+ROLE_OVERRIDE = 'Role title and required tools conflict with the exclusion.'
 # Raise it when guard_exclusion accepts more quotes, so the jobs the older check turned down are judged again.
 QUOTE_RULE = 2
 SAVED_TEXT = 'saved text'
@@ -437,7 +440,7 @@ def guard_exclusion(job, value):
 def review_conflict(job, decision):
     """Keep plausible exclusions visible when the posting contradicts the review."""
     bucket = decision['bucket']
-    title, loc, body = (job.get(k) or '' for k in ('title', 'loc', 'body'))
+    loc, body = (job.get(k) or '' for k in ('loc', 'body'))
     # A generic remote badge can coexist with an explicit residence requirement.
     if re.search(r'\bmust (?:live|be (?:located|based|resident)) in the (?:United States|US)\b', body, re.I):
         loc = re.sub(r'\(Any Location\)', '', loc, flags=re.I)
@@ -445,19 +448,18 @@ def review_conflict(job, decision):
     if re.search(r'\bmust (?:reside|live|be located) in the (?:United States|US)\b', body, re.I):
         body = re.sub(r'\bwith (?:distributed |global )?(?:teams?|colleagues|stakeholders) (?:across|in|from) [^.,;!?\n]{1,100}(?=[.,;!?\n]|$)',
                       '', body, flags=re.I)
+    if decision.get('placed_by'):
+        return ''
     if bucket in ('country', 'blocked') and (
             rules.location_allowed(loc, remote=True)
             or (decision.get('arrangement') != 'onsite' and rules.broader_hiring_evidence(body))):
-        return 'Hiring scope may include an eligible location. Check the restriction.'
-    tools = rules.PHYSICAL_SOFTWARE_BODY
-    if (bucket == 'notqa' and rules.TITLE_RELEVANT.search(title)
-            and tools.pattern != '(?!)' and tools.search(body)):
-        return 'Role title and required tools conflict with the exclusion.'
+        return places.DISPUTED
     return ''
 
 
 def exclusion_from_saved_text(read_source, audit, shared):
-    """An exclusion that the saved text of the posting proves. Any other result needs the posting page."""
+    """A wrong role that the saved text of the posting proves. Any other result needs the posting page:
+    the place and the work arrangement are read there, never from a board's data alone."""
     try:
         source = read_source()
         if source['access_status'] != 'live' or source.get('input_type') != 'evidence':
@@ -467,8 +469,7 @@ def exclusion_from_saved_text(read_source, audit, shared):
         raise
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return None
-    if (value['bucket'] in review_decisions.EXCLUSIONS and value['access_status'] == 'live'
-            and not review_conflict(source['job'], value)):
+    if value['bucket'] == 'notqa' and value['access_status'] == 'live':
         return {'source': {**source, 'reader': SAVED_TEXT}, 'value': value}
     return None
 
@@ -499,6 +500,8 @@ def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, c
         except browser_reader.IncompletePage as error:
             turned_down, source = error, error.source
         job = source['job']
+        if source['access_status'] == 'live' and not turned_down:
+            job['loc'] = places.find(job, row)
         reviewed = None if turned_down else review_decisions.match(job)
         if (not force and source['access_status'] == 'live' and reviewed
                 and (reviewed.get('bucket') not in ARCHIVE or reviewed.get('luna_review_version') == version)
@@ -538,12 +541,15 @@ def assess_posting(row, audit, shared, read_source, *, hybrid, force, version, c
                          location_eligible='unclear' if value['location_eligible'] == 'no' else value['location_eligible'],
                          software_qa='unclear' if value['software_qa'] == 'no' else value['software_qa'],
                          arrangement='unclear' if value['arrangement'] == 'onsite' else value['arrangement'])
+        if value.get('reason') != NO_FULL_POSTING:
+            value = places.decide(job, value, shared)
         return {'source': source, 'value': value}
     except ClassifierLimit as error:
         return {'pause': str(error)}
     except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.SubprocessError) as error:
         no_posting = isinstance(error, (NoFullPosting, browser_reader.IncompletePage))
         return {'error': str(error), 'no_full_posting': no_posting,
+                'no_chrome': isinstance(error, browser_reader.ReaderUnavailable),
                 'access_status': 'partial' if isinstance(error, browser_reader.IncompletePage)
                 else source.get('access_status')}
 
@@ -621,6 +627,7 @@ def fill_page_gaps(targets, no_page, share=4):
     return order
 
 
+
 def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browser_limit=math.inf,
         worker=None, stop_at=None):
     import browser_reader
@@ -634,6 +641,12 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     # Model and effort changes apply to future reviews without requeuing saved results.
     compatible_versions = {version, *LEGACY_SIGNATURES, *(signature(m, 'high') for m in
                            (*CLAUDE_MODELS.values(), CODEX_MODEL))}
+    if not urls:
+        import scan_review
+        moved = scan_review.settle_saved(shared, path.parent / 'before-place-rules')
+        if moved:
+            storage.write_json(path.parent / 'place-rules.json', moved, indent=1)
+            print(f'{len(moved)} saved review(s) moved by the place rules', flush=True)
     current, rows, cache = inventory()
     pending = scan_agent_state.load(strict=True)
     decisions = review_decisions.load()
@@ -663,14 +676,29 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             for fingerprint in set(value['fingerprints']) - review_decisions.prints(item))
 
     def excluded_before(key, row):
-        """The rules or the saved review exclude the job, so its saved text can confirm that with no page read."""
+        """The title or the saved review says it is the wrong role, so the saved text can confirm that with no page read."""
         item = decisions.get(key) or {}
         return bool(use_browser
-                    and (row.get('hard') or item.get('bucket') in review_decisions.EXCLUSIONS
-                         or item.get('reason', '').startswith(NO_QUOTE))
+                    and (not judge.keep(row.get('title')) or rules.TITLE_WEAK.search(row.get('title') or '')
+                         or item.get('bucket') == 'notqa'
+                         or item.get('reason', '').startswith((NO_QUOTE, ROLE_OVERRIDE)))
                     and rules.strip((cache.get(row['url']) or {}).get('body') or '').strip()
                     and not row.get('closed') and row.get('bucket') != 'failed'
                     and not pending[key].get('fresh_required'))
+
+    def needs_page(key, row, item):
+        """Every job on the list has its page read once. So does a job excluded with no page read,
+        unless it is the wrong role or its saved place already rules it out."""
+        if (not item or item.get('bucket') == 'notqa' or row.get('closed') or row.get('state') in ('applied', 'wont')):
+            return False
+        saved = cache.get(row['url']) or {}
+        if review_decisions.page_was_read(item):
+            return places.walled(row.get('title'), saved.get('body'))
+        if item.get('bucket') in SHORTLIST:
+            return True
+        job = dict(bodies.as_job(row['url'], saved), title=row.get('title') or '')
+        job['loc'] = places.find(job, row)
+        return item.get('software_qa') != 'no' and places.settle(job)[0] != 'elsewhere'
 
     def unchanged_closure(key, value):
         old = baseline['jobs'].get(key)
@@ -716,15 +744,16 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 and previous.get('quote_rule') != QUOTE_RULE and not row.get('closed')):
             changed.add(key)
             forced.add(key)
+        # A role the removed rule put back on the list is judged once more, from its saved text when that is enough.
+        if queueing and previous.get('reason') == ROLE_OVERRIDE and not row.get('closed'):
+            changed.add(key)
+            forced.add(key)
         if (queueing and not previous and key not in pending and key not in settled and texts.get(key)
                 and reuse_for_repost(key, row, texts[key], reviewed, rows, audit_root)):
             changed.discard(key)
             reposts = True
             continue
-        # Migrate existing unresolved reviews once through the same Chrome path.
-        if (use_browser and not urls and row.get('bucket') == 'check'
-                and previous.get('location_eligible') == 'unclear'
-                and not previous.get('location_page_checked') and not row.get('closed')):
+        if queueing and use_browser and key not in settled and needs_page(key, row, previous):
             changed.add(key)
             forced.add(key)
         if (key not in pending and not decisions.get(review_decisions.identity(row['url']))
@@ -790,8 +819,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         """Chrome loads the page of this job, then of the next job that needs one, while other steps run."""
         if not use_browser or browser_limit != math.inf:
             return
-        pages = (key for key in targets[position:limit] if open_row(key) and key not in no_page)
-        for key in itertools.islice(pages, 1 if targets[position] in no_page else 2):
+        pages = (key for key in todo[position:] if open_row(key) and key not in no_page)
+        for key in itertools.islice(pages, 1 if todo[position] in no_page else 2):
             browser_reader.ask_ahead(rows[key])
 
     def saved_text_review(row, folder):
@@ -807,14 +836,26 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             request_shot(row, audit, shots, shot_keys)
 
     def review_ahead(position):
-        for later in targets[position:limit][:AHEAD]:
+        for later in todo[position:][:AHEAD]:
             later_row = open_row(later)
             if later not in ahead and later_row and excluded_before(later, later_row):
                 folder = audit_root / hashlib.sha256(later.encode()).hexdigest()[:16]
                 folder.mkdir(parents=True, exist_ok=True)
                 ahead[later] = pool.submit(saved_text_review, later_row, folder)
 
-    for number, key in enumerate(targets[:limit], 1):
+    todo, tried_again = targets[:limit], set()
+
+    def once_more(key, row):
+        """A page that did not open gets a second read at the end of the run, before it waits for a person."""
+        if not use_browser or browser_limit != math.inf or key in tried_again or pending[key].get('status') != 'needs_browser':
+            return False
+        tried_again.add(key)
+        todo.append(key)
+        if worker is None:
+            reader.cache.pop(row['url'], None)
+        return True
+
+    for number, key in enumerate(todo, 1):
         if stop_at and time.monotonic() >= stop_at:
             break
         row = rows.get(key)
@@ -829,6 +870,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             counts['manual_or_missing'] += 1
             continue
         url = row['url']
+        row['remote'] = (cache.get(url) or {}).get('remote')
         audit = audit_root / hashlib.sha256(key.encode()).hexdigest()[:16]
         audit.mkdir(parents=True, exist_ok=True)
         before = script_verdict(row, cache)
@@ -860,13 +902,13 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 assessed, model, effort = excluded, MODEL, EFFORT
             elif worker is not None:
                 posting = {name: row[name] for name in ('url', 'title', 'company', 'loc', 'src',
-                                                         'alt_url', 'closed', 'bucket') if name in row}
+                                                         'alt_url', 'closed', 'bucket', 'remote') if name in row}
                 assessed = worker.request({'mode': 'confirm', 'row': posting, 'audit': str(audit),
                                            'hybrid': hybrid, 'options': options, 'saved_text': saved_text})
                 model, effort = assessed['model'], assessed['effort']
             else:
                 if use_browser:
-                    candidates = [rows[k] for k in targets[number:limit] if k in rows and k in pending
+                    candidates = [rows[k] for k in todo[number:] if k in rows and k in pending
                                   and rows[k].get('state') not in ('applied', 'wont')]
 
                     def read_source():
@@ -883,6 +925,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 raise ClassifierLimit(assessed['pause'])
             if 'error' in assessed:
                 source['access_status'] = assessed['access_status'] or source.get('access_status')
+                source['no_chrome'] = assessed.get('no_chrome')
                 if assessed.get('no_full_posting'):
                     pending[key]['no_full_posting'] = pending[key].get('no_full_posting', 0) + 1
                 raise ValueError(assessed['error'])
@@ -915,6 +958,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             decision = {field: value[field] for field in fields}
             decision.update(evidence=value['evidence'], model=value.get('model', MODEL), reasoning_effort=value.get('effort', EFFORT),
                             usage=value.get('usage'), seconds=value.get('seconds'), quote_rule=QUOTE_RULE)
+            if value.get('placed_by'):
+                decision['placed_by'] = value['placed_by']
             if use_browser:
                 decision.update(reader=source.get('reader'), read_at=source.get('read_at'),
                                 location_page_checked=source.get('reader') != SAVED_TEXT)
@@ -939,7 +984,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             print(f'{number}: {value["category"]}: {url}', flush=True)
         except ClassifierLimit as error:
             paused_reason = 'Review paused: ' + str(error)[:360]
-            for left in targets[number - 1:limit]:
+            for left in todo[number - 1:]:
                 if left in pending:
                     pending[left].update(status='paused', reason=paused_reason)
             scan_agent_state.save(pending)
@@ -959,6 +1004,9 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             pending[key].update(url=url, status='needs_browser' if source.get('access_status') in ('unread', 'partial')
                                 else 'failed', reason=str(error)[:400], audit=str(audit))
             scan_agent_state.save(pending)
+            if not source.get('no_chrome') and once_more(key, row):
+                print(f'{number}: page not read, one more try at the end: {url}', flush=True)
+                continue
             counts['failed'] += 1
             keep_failure(key, audit)
             print(f'{number}: pending: {url}: {str(error)[:160]}', flush=True)

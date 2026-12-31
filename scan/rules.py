@@ -277,6 +277,21 @@ def location_allowed(place, remote=False):
                 or (remote and EUROPE_REGION.search(place or "")))
 
 
+# {country code: names} of the countries where only a remote job is valid for you.
+REMOTE_COUNTRIES = {code.upper(): names for code, names in (_key("REMOTE_COUNTRIES", {})).items()}
+_REMOTE_COUNTRY = {code: re.compile(r"(?<!new )(?<![A-Za-z])(?:" + names + r")(?![A-Za-z])", re.I)
+                   for code, names in REMOTE_COUNTRIES.items()}
+
+
+def remote_country(place, country=""):
+    """The code of a remote-only country that the place names, or ''."""
+    country = (country or "").strip()
+    if country.upper() in _REMOTE_COUNTRY:
+        return country.upper()
+    return next((code for code, rx in _REMOTE_COUNTRY.items()
+                 if rx.search(place or "") or rx.fullmatch(country)), "")
+
+
 def new_european_scope(job):
     """Evidence affected by the newly accepted scope (NEW_SCOPE_* and REMOTE_REGIONS)."""
     return bool(IBERIA.search(f'{job.get("title") or ""} {job.get("loc") or ""}')
@@ -295,12 +310,15 @@ def geo_verdict(loc, country, body, title="", remote=False):
     hard, soft = [], []
     loc = (loc or "").strip()
 
+    def allowed(place):
+        return location_allowed(place, remote) or bool(remote and remote_country(place))
+
     if UK_ONLY.search(f"{title} {strip(body)}"):
         return ["location: UK-only hiring"], soft
 
     # An explicit restriction in the title still applies to this particular role.
     title_scope = TITLE_REMOTE_SCOPE.search(title)
-    if (title_scope and not location_allowed(title_scope.group(1), remote=True)
+    if (title_scope and not (location_allowed(title_scope.group(1), remote=True) or remote_country(title_scope.group(1)))
             and not REMOTE_EUROPE.search(title)):
         return [f"title scopes remote to {title_scope.group(1)}"], soft
 
@@ -311,15 +329,15 @@ def geo_verdict(loc, country, body, title="", remote=False):
         place = m.group(1).split(". ", 1)[0].strip().rstrip(".,")
         if PAY_CONTEXT.search((body or "")[max(0, m.start() - 140):m.start()]):
             continue
-        if COUNTRY_RX.search(place) and not location_allowed(place, remote):
+        if COUNTRY_RX.search(place) and not allowed(place):
             based_places.append(place)
     if based_places:
         return [f"body says based in {based_places[0]}"], soft
 
     # A country code can describe the office, while the text offers wider hiring.
     # Conflicting evidence is a manual check, never automatic eligibility.
-    country_conflict = country and country.upper() not in ISO_OK
-    location_conflict = loc and not location_allowed(loc, remote) and not BARE_REMOTE.match(loc)
+    country_conflict = country and country.upper() not in ISO_OK and not (remote and remote_country("", country))
+    location_conflict = loc and not allowed(loc) and not BARE_REMOTE.match(loc)
     if remote and (country_conflict or location_conflict) and broader_hiring_evidence(body):
         restriction = f"board country {country.upper()}" if country_conflict else f"location {loc}"
         target = (f"{REGION_TARGET} eligibility" if REMOTE_EUROPE.search(strip(body))
@@ -329,7 +347,7 @@ def geo_verdict(loc, country, body, title="", remote=False):
     # The board's own country code is authoritative and beats any wording.
     # A body that says "global" while the posting is filed under country FR is
     # still an FR job.
-    if country and country.upper() not in ISO_OK:
+    if country and country.upper() not in ISO_OK and not (remote and remote_country("", country)):
         return [f"board says country {country.upper()}"], soft
 
     # A title that says it is open anywhere outranks the office address.
@@ -347,7 +365,7 @@ def geo_verdict(loc, country, body, title="", remote=False):
     if says_anywhere(body) and not names_a_place:
         return hard, soft
 
-    if loc and not location_allowed(loc, remote) and not BARE_REMOTE.match(loc):
+    if loc and not allowed(loc) and not BARE_REMOTE.match(loc):
         m = REMOTE_SCOPED.match(loc)
         if m:
             where = (m.group(1) or m.group(2) or "").strip()
@@ -361,7 +379,7 @@ def geo_verdict(loc, country, body, title="", remote=False):
 
     for m in BASED_IN.finditer(body or ""):
         place = m.group(1).strip().rstrip(".,")
-        if location_allowed(place, remote):
+        if allowed(place):
             continue
         if PAY_CONTEXT.search((body or "")[max(0, m.start() - 140):m.start()]):
             continue
@@ -465,14 +483,32 @@ def salary(structured="", body=""):
     return "" if _JUNK_PAY.match(out) else out[:60]
 
 
+REMOTE_WORD = r'remote|remotely|remot[oa]s?|home[ -]office|teletrabalho|teletrabajo|[àa] dist[aâ]nc(?:e|ia)'
+OFFICE_WORD = r'hybrid|h[íi]brid[oa]|on[- ]?site|presencial|in[- ]office|in[- ]person'
+# Words in a location field that name no place.
+_NO_PLACE = re.compile(
+    r'\b(?:' + REMOTE_WORD + '|' + OFFICE_WORD + r'|fully|role|position|office|offices|headquarters|hq|multiple|various|several|any'
+    r'|other|locations?|flexible|to be determined|tbd|n/?a|not specified|unspecified|see description|full[- ]time|part[- ]time)\b|\d+', re.I)
+
+
+def names_place(loc):
+    return bool(re.search(r'[^\W\d_]{2,}', _NO_PLACE.sub(' ', loc or '')))
+
+
+# Hiring words that belong to a place named right after them, or right before them, in the same sentence.
+HIRES_IN = re.compile(
+    r"\b(?:hir(?:e|es|ing)|candidates?|applicants?|remote(?:ly)?|work(?:ing)? (?:from|in)|based|located|location|reside|residing|"
+    r"living|open to|eligible|employ|contractors?|contrata\w*|candidat[oa]s?|vagas?|localiza\w+)\b[^.!?\n]{0,60}$", re.I)
+HIRED_THERE = re.compile(r"^[^.!?\n]{0,25}\b(?:remote|candidates|applicants|residents|only|welcome)\b", re.I)
+
+
 def advertised_elsewhere(loc, title, body):
     """A named foreign market is a weak lead, not a proven legal exclusion."""
     loc = (loc or '').strip()
     loc = re.sub(r'\s*\(Any Location\)', '', loc, flags=re.I)
     if not loc or location_allowed(loc, remote=True) or BARE_REMOTE.match(loc):
         return False
-    if not (COUNTRY_RX.search(loc) or PLACE_RX.search(loc) or CODE_RX.search(loc)
-            or re.search(r'\b(?:Mumbai|Bangalore|Bengaluru|Pune|New York|Toronto|United States|Noida|Gurugram|Indore|Bucharest|Costa Rica|Yerevan)\b', loc, re.I)):
+    if not names_place(loc):
         return False
     text = (title or '') + ' ' + (body or '')
     text = re.split(r'(?im)^\s*(?:other jobs at|more jobs at|similar jobs|applicant privacy notice)\b', text)[0]
@@ -484,6 +520,9 @@ def advertised_elsewhere(loc, title, body):
         getattr(config.S, 'REMOTE_REGIONS', '')) if p)
     if broader_hiring_evidence(text) or re.search(
             r'\b(?:work(?:ing)? (?:remotely )?from anywhere|hire (?:globally|worldwide)|worldwide remote|remote worldwide)\b',
-            text, re.I) or (home and re.search(r'\b(?:' + home + r')\b', text, re.I)):
+            text, re.I):
         return False
-    return True
+    # Your region named in legal text, a product or a client list is not an offer to hire there.
+    named = re.compile(r'\b(?:' + home + r')\b', re.I) if home else NEVER
+    return not any(HIRES_IN.search(text[max(0, m.start() - 90):m.start()]) or HIRED_THERE.search(text[m.end():m.end() + 45])
+                   for m in named.finditer(text))

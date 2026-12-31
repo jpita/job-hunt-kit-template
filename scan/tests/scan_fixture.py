@@ -16,6 +16,7 @@ SEARCH = dict(
     ROLE_NOUN='quality posting',
     TARGET_LABEL='staff-level quality role',
     HOME_LABEL='Brazil or LATAM',
+    REMOTE_COUNTRIES={'AR': 'argentina|buenos aires', 'CO': 'colombia'},
     REGION_TARGET='Portugal/Spain',
     REGION_LABEL='Europe',
     ELIGIBILITY_TARGET='Brazil',

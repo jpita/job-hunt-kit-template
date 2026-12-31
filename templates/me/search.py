@@ -130,6 +130,9 @@ PHYSICAL_SOFTWARE_BODY = r""
 NEW_SCOPE_PLACES = r""          # places you added later; also scored in rank
 NEW_SCOPE_COUNTRY_CODES = []
 REMOTE_REGIONS = r""            # regions you can work remotely from, e.g. "Europe|EU|EEA"
+# Countries where a job is valid for you only when it is remote: {code: names and cities}, e.g.
+# {"AR": "argentina|buenos aires", "MX": "m[eé]xico"}. An on-site job there stays a wrong country.
+REMOTE_COUNTRIES = {}
 REGION_TARGET = ""
 REGION_LABEL = ""
 ELIGIBILITY_TARGET = ""         # label in "confirm <X> eligibility"; empty uses HOME_LABEL
