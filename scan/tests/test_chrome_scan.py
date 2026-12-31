@@ -367,6 +367,14 @@ class VerificationOrderTests(unittest.TestCase):
         final = "https://job-boards.greenhouse.io/example/jobs/1234567"
         self.assertEqual(self.check((200, final, "<title>Role</title>", "")), ("live", self.ROW["url"], None))
 
+    def test_an_open_job_on_another_job_site_keeps_its_link(self):
+        url = "https://example.breezy.hr/p/0123456789ab-qa-engineer"
+        for state, link in (("live", url), ("unknown", "")):
+            with self.subTest(state), mock.patch.object(verify.g, "fetch_public", return_value=None), \
+                 mock.patch.object(verify, "read_page", return_value=(state, None)), \
+                 mock.patch.object(verify, "closure_evidence", return_value=None):
+                self.assertEqual(verify.check(dict(url=url, company="example", title="Role")), (state, link, None))
+
     def page_state(self, page):
         with mock.patch.object(google_scan.page_read, "read", side_effect=page if isinstance(page, Exception) else None,
                                return_value=None if isinstance(page, Exception) else page):

@@ -221,7 +221,7 @@ def check(row):
             return 'live', row['url'], None
         state, _ = read_page(row['url'], slug)
         evidence = closure_evidence(row) if state != 'live' else None
-        return ('closed' if evidence else state), '', evidence
+        return ('closed' if evidence else state), row['url'] if state == 'live' else '', evidence
     try:
         on_api = bool(g.FETCH[src](slug, jid, row["url"]))
         link = working_link(src, slug, jid, row["url"])
