@@ -499,7 +499,10 @@ class DailyConfirmationTests(unittest.TestCase):
                 ('onsite', r'The posting states "Location Type\n\nOn-site".', 'Location Type\n\nOn-site', 'onsite'),
                 ('onsite', 'The posting says "Remote".', 'Location Type: Remote', 'check'),
                 ('country', 'It says "Our partner is looking for a QA Engineer based in India."',
-                 'Our partner is looking for a QA Engineer based in India.', 'country'),
+                 'Our partner is looking for a QA Engineer based in India.', 'check'),
+                ('country', 'It says "Candidates must reside in the United States".',
+                 'Our partner is looking for a QA Engineer based in the United States. '
+                 'Candidates must reside in the United States.', 'country'),
                 ('country', 'It says "Must be physically located in Malaysia".',
                  'Must be physically located in Malaysia and use a local connection.', 'country'),
                 ('country', 'It says "Remote United States".', 'Remote United States', 'check')]:
