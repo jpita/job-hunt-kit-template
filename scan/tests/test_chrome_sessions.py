@@ -1,4 +1,5 @@
 """A Chrome session never hangs on a page and never leaves a tab or a process behind."""
+import hashlib
 import io
 import json
 import os
@@ -903,6 +904,37 @@ class StalledSessionTests(Profile):
              mock.patch.object(chrome_bridge, '_halt', side_effect=AssertionError('must not stop')):
             self.assertEqual(chrome_bridge.keep_pages(), str(directory))
 
+    def test_a_page_that_waits_its_turn_does_not_stop_a_working_session(self):
+        for working in (True, False):
+            with self.subTest(working=working):
+                directory = self.root / f'queue-{working}'
+                directory.mkdir()
+                url = 'https://jobs.example/p/1'
+                key = hashlib.sha256(url.encode()).hexdigest()
+                (directory / 'heartbeat').touch()
+                other = directory / 'other.response'
+                other.touch()
+                if not working:
+                    old = time.time() - chrome_bridge.TIMEOUT - 5
+                    os.utime(other, (old, old))
+                clock = iter([0] + [chrome_bridge.TIMEOUT + 1] * 5)
+
+                def answer(_seconds):
+                    (directory / f'{key}.response').write_text('{"body": "page"}')
+
+                with mock.patch.dict(os.environ, {chrome_bridge.DIRECTORY: str(directory),
+                                                  chrome_bridge.MODE: 'pages'}), \
+                     mock.patch.object(chrome_bridge.time, 'monotonic', lambda: next(clock)), \
+                     mock.patch.object(chrome_bridge.time, 'sleep', answer):
+                    os.environ.pop('JOBKIT_PAGE_FIXTURE', None)
+                    if working:
+                        self.assertEqual(chrome_bridge.read(url), {'body': 'page'})
+                        self.assertFalse((directory / 'stopped').exists())
+                    else:
+                        with self.assertRaises(chrome_bridge.Unavailable):
+                            chrome_bridge.read(url)
+                        self.assertEqual((directory / 'stopped').read_text(), chrome_bridge.NO_REPLY)
+
     def test_a_reader_of_a_replaced_session_fails_at_once(self):
         gone = self.root / 'gone'
         with mock.patch.dict(os.environ, {chrome_bridge.DIRECTORY: str(gone)}):
@@ -976,6 +1008,31 @@ class WorkerTests(unittest.TestCase):
 
 
 class ScriptTests(unittest.TestCase):
+    def opened(self, answers):
+        """What open_report opens when the server answers on try number `answers`. 0: it never answers."""
+        text = (SCAN / 'daily-agent.sh').read_text()
+        body = 'open_report() {' + text.partition('open_report() {')[2].partition('\n}')[0] + '\n}\n'
+        for command in ('/usr/bin/curl', '/usr/bin/open'):
+            self.assertIn(command, body)
+            body = body.replace(command, 'fake_' + command.rpartition('/')[2])
+        body = body.replace('>/dev/null || true', '|| true')
+        script = f"""PORT=8777 REPORT=/me/scan/report.html tries=0
+limit() {{ shift 2; "$@"; }}
+sleep() {{ SECONDS=$((SECONDS + $1)); }}
+fake_curl() {{ tries=$((tries + 1)); (( {answers} && tries >= {answers} )); }}
+fake_open() {{ echo "$1"; }}
+{body}open_report"""
+        env = {name: value for name, value in os.environ.items() if name != 'JOBKIT_DRY_RUN_FIXTURE'}
+        return subprocess.run(['/bin/bash', '-uc', script], env=env, capture_output=True, text=True,
+                              timeout=20).stdout.strip()
+
+    def test_the_report_opens_from_the_server_also_when_it_answers_late(self):
+        self.assertEqual(self.opened(1), 'http://127.0.0.1:8777/')
+        self.assertEqual(self.opened(4), 'http://127.0.0.1:8777/')
+
+    def test_the_report_opens_as_a_file_only_when_the_server_never_answers(self):
+        self.assertEqual(self.opened(0), '/me/scan/report.html')
+
     def test_the_daily_run_sweeps_tabs_at_both_ends(self):
         text = (SCAN / 'daily-agent.sh').read_text()
         self.assertIn('step 60 chrome_tabs.py --sweep', text)

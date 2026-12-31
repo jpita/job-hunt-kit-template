@@ -47,6 +47,9 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - The review step saves each screenshot when Chrome answers, during the step. `screenshot.json` has the time Chrome took it. Two failed jobs on one page share one request.
 - The review step waits at most 45 s for each screenshot not yet answered at the end, and at most 180 s in all. A run with `--browser-limit` asks for no screenshot.
 - Each review step with a failure writes `failures.html` and `failures.json` in its `agent-checks/<run>` folder: job link, result, reason, the page text Chrome read, and the screenshot.
+- The link check does not open a Greenhouse, Lever or Ashby job in Chrome when the board API lists it and gives a page on the board's own site. Chrome reads the other jobs.
+- One row of the link check has 300 s. A page that waits for its turn does not stop a session that still reads other pages.
+- The run tries the report server for up to 30 s at the end. It opens the file only when the server does not answer.
 - The link check stops after 12 rows in a row with no Chrome session. Those rows keep their place for the next run, and the step is reported as failed.
 - The saved-text reviews of the next 4 jobs run at the same time. `JOBKIT_REVIEW_AHEAD` sets the number. Results are saved one job at a time, in queue order.
 - A usage limit of Codex or Claude moves the run to the other installed model once. A second limit pauses the run.

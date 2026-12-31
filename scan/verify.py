@@ -75,6 +75,17 @@ def link_works(url, jid):
     return jid in final
 
 
+def on_board_page(job, jid, url):
+    """True when the board API lists the job and says its page is on the board's own site.
+
+    Such a page opens as long as the API lists the job, so Chrome is not needed. A job that
+    the board shows on the employer's site can have a dead link, so Chrome reads that one.
+    """
+    hosts = [(urlsplit(link).hostname or "").lower() for link in (url, (job or {}).get("board_url") or "")]
+    return (all(host.endswith((".greenhouse.io", ".lever.co", ".ashbyhq.com")) for host in hosts)
+            and jid in url and jid in job["board_url"])
+
+
 def working_link(src, slug, jid, current):
     """The first link that actually opens the posting, or "" when none does."""
     if link_works(current, jid):
@@ -221,9 +232,12 @@ def check(row):
             return 'live', row['url'], None
         state, _ = read_page(row['url'], slug)
         evidence = closure_evidence(row) if state != 'live' else None
-        return ('closed' if evidence else state), '', evidence
+        return ('closed' if evidence else state), row['url'] if state == 'live' else '', evidence
     try:
-        on_api = bool(g.FETCH[src](slug, jid, row["url"]))
+        job = g.FETCH[src](slug, jid, row["url"])
+        on_api = bool(job)
+        if on_board_page(job, jid, row["url"]):
+            return "live", row["url"], None
         link = working_link(src, slug, jid, row["url"])
     except Unread:
         raise
@@ -257,6 +271,11 @@ def oldest_first(rows, saved):
     return sorted(rows, key=last_attempt)
 
 
+# One row can need several page loads, and each one waits behind the pages of the other workers.
+# Measured on 31 Dec 2026: 16 to 25 s for each page with 4 workers, so 64 to 100 s for one load of a row.
+ROW_SECONDS = 300
+
+
 # This many rows in a row with no Chrome session end the link check. The rest wait for the next run.
 CHROME_GONE_ROWS = 12
 
@@ -269,6 +288,19 @@ def chrome_gone(reason):
     return chrome_bridge.NO_CALLS in reason or chrome_bridge.GONE in reason or chrome_bridge.lost(reason)
 
 
+def checked(row):
+    """check(), and whether the row asked Chrome for a page."""
+    before = g.page_read.asked
+    return [*check(row), g.page_read.asked > before]
+
+
+def gone_in_a_row(gone, result):
+    """A row that did not ask Chrome for a page says nothing about the session."""
+    if chrome_gone(result[3]):
+        return gone + 1
+    return gone if result[5:] == (False,) else 0
+
+
 def check_rows(rows, stop_at=None):
     # Reuse Chrome sessions and let an available worker take the next posting.
     available = SimpleQueue()
@@ -277,8 +309,8 @@ def check_rows(rows, stop_at=None):
         worker = available.get()
         try:
             request = {key: row[key] for key in ('url', 'company', 'src', 'alt_url') if key in row}
-            status, link, evidence = worker.request(request)
-            return status, link, evidence, "", False
+            status, link, evidence, *chrome = worker.request(request)
+            return (status, link, evidence, "", False, *chrome)
         except TimeoutError as error:
             return "unknown", "", None, str(error), True
         except (OSError, ValueError) as error:
@@ -292,7 +324,7 @@ def check_rows(rows, stop_at=None):
     with ExitStack() as stack:
         workers = min(4, len(rows))
         for _ in range(workers):
-            available.put(stack.enter_context(LinkWorker(Path(__file__).resolve(),
+            available.put(stack.enter_context(LinkWorker(Path(__file__).resolve(), seconds=ROW_SECONDS,
                                                          prepare=chrome_bridge.keep_pages)))
         executor = stack.enter_context(cf.ThreadPoolExecutor(workers))
         pending = {executor.submit(read, row): row for row in rows[:workers]}
@@ -303,7 +335,7 @@ def check_rows(rows, stop_at=None):
             for future in done:
                 row = pending.pop(future)
                 result = future.result()
-                gone = gone + 1 if chrome_gone(result[3]) else 0
+                gone = gone_in_a_row(gone, result)
                 halted = gone >= CHROME_GONE_ROWS or (stop_at and time.monotonic() >= stop_at)
                 next_row = None if halted else next(remaining, None)
                 if next_row is not None:
@@ -341,8 +373,8 @@ def main():
     gone = 0
     for number, (row, result) in enumerate(check_rows(rows, stop_at), 1):
         done = number
-        status, link, evidence, reason, expired = result
-        gone = gone + 1 if chrome_gone(reason) else 0
+        status, link, evidence, reason, expired = result[:5]
+        gone = gone_in_a_row(gone, result)
         url = row["url"]
         counts[status] += 1
         timed_out += expired
@@ -395,7 +427,7 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--link-worker"]:
-        serve_links(check)
+        serve_links(checked)
         sys.exit(0)
     with (HERE / ".verification.lock").open("a+") as lock:
         try:

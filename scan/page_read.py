@@ -6,7 +6,12 @@ class Unavailable(RuntimeError):
     """Chrome could not read the page."""
 
 
+asked = 0  # pages this process asked Chrome for
+
+
 def read(url):
+    global asked
+    asked += 1
     """Return body, links, resolved_url, page_title and http_status for a public URL."""
     try:
         chrome_bridge.ensure_pages()

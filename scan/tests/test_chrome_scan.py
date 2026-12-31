@@ -367,6 +367,32 @@ class VerificationOrderTests(unittest.TestCase):
         final = "https://job-boards.greenhouse.io/example/jobs/1234567"
         self.assertEqual(self.check((200, final, "<title>Role</title>", "")), ("live", self.ROW["url"], None))
 
+    def test_a_job_that_the_board_shows_on_its_own_site_needs_no_chrome(self):
+        jid = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        for src, url in (("greenhouse", "https://job-boards.greenhouse.io/example/jobs/1234567"),
+                         ("lever", "https://jobs.lever.co/example/" + jid),
+                         ("ashby", "https://jobs.ashbyhq.com/example/" + jid)):
+            with self.subTest(src), \
+                 mock.patch.dict(verify.g.FETCH, {src: lambda *_, url=url: {"title": "Role", "board_url": url}}), \
+                 mock.patch.object(verify.g, "page_state", side_effect=AssertionError("Chrome must not open")):
+                self.assertEqual(verify.check(dict(url=url, company="example", title="Role")), ("live", url, None))
+
+    def test_chrome_reads_a_job_that_is_on_the_employers_site_or_not_on_the_board(self):
+        for job in ({"title": "Role", "board_url": "https://careers.example/jobs/1234567?gh_jid=1234567"},
+                    {"title": "Role", "board_url": ""}, None):
+            with self.subTest(job), mock.patch.dict(verify.g.FETCH, {"greenhouse": lambda *_, job=job: job}), \
+                 mock.patch.object(verify.g, "page_state", return_value=(200, self.ROW["url"], "Role", "")) as page:
+                self.assertEqual(verify.check(dict(self.ROW)), ("live", self.ROW["url"], None))
+                page.assert_called()
+
+    def test_an_open_job_on_another_job_site_keeps_its_link(self):
+        url = "https://example.breezy.hr/p/0123456789ab-qa-engineer"
+        for state, link in (("live", url), ("unknown", "")):
+            with self.subTest(state), mock.patch.object(verify.g, "fetch_public", return_value=None), \
+                 mock.patch.object(verify, "read_page", return_value=(state, None)), \
+                 mock.patch.object(verify, "closure_evidence", return_value=None):
+                self.assertEqual(verify.check(dict(url=url, company="example", title="Role")), (state, link, None))
+
     def page_state(self, page):
         with mock.patch.object(google_scan.page_read, "read", side_effect=page if isinstance(page, Exception) else None,
                                return_value=None if isinstance(page, Exception) else page):
@@ -476,6 +502,28 @@ class VerificationOrderTests(unittest.TestCase):
         failing.clear()
         failing.update(row["url"] for row in self.rows(60)[10:20])
         self.assertEqual(len(checked()), 60)
+
+    def test_rows_that_need_no_chrome_do_not_hide_a_session_that_is_gone(self):
+        for used_chrome, all_rows in ((False, False), (True, True)):
+            class Worker(self.Worker):
+                def request(_self, value):
+                    if int(value["url"].rpartition("/")[2]) % 2:
+                        raise OSError("link not checked: " + verify.chrome_bridge.NO_LOGIN)
+                    return "live", value["url"], None, used_chrome
+
+            with self.subTest(used_chrome), mock.patch.object(verify, "LinkWorker", Worker), \
+                 mock.patch.object(verify.chrome_bridge, "ensure_pages"):
+                self.assertEqual(len(list(verify.check_rows(self.rows(100)))) == 100, all_rows)
+
+    def test_the_link_worker_says_if_a_row_asked_chrome_for_a_page(self):
+        url = self.ROW["url"]
+        for board_url, used_chrome in ((url, False), ("", True)):
+            job = {"title": "Role", "board_url": board_url}
+            with self.subTest(board_url), mock.patch.dict(verify.g.FETCH, {"greenhouse": lambda *_, job=job: job}), \
+                 mock.patch.object(google_scan.page_read.chrome_bridge, "ensure_pages"), \
+                 mock.patch.object(google_scan.page_read.chrome_bridge, "read",
+                                   return_value=dict(resolved_url=url, http_status=200, html="Role", body="Role")):
+                self.assertEqual(verify.checked(dict(self.ROW)), ["live", url, None, used_chrome])
 
     def test_no_new_row_starts_after_the_time_budget(self):
         self.assertEqual(len(self.checked(None)), 10)

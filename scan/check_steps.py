@@ -137,9 +137,11 @@ def verify_posting():
     import verify
 
     row = sample_posting()
-    (_, (status, link, _, reason, _)), = verify.check_rows([row])
+    (_, (status, link, _, reason, *_)), = verify.check_rows([row])
     if status != 'live' or not link:
         raise ValueError(reason or f'posting check returned {status} with no confirmed working link')
+    if not verify.link_works(link, verify.board_of(row)[2]):
+        raise ValueError(f'Chrome did not open the posting: {link}')
     return 'verification worker confirmed one live posting and its application link'
 
 

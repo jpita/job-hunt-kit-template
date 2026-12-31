@@ -304,12 +304,18 @@ def read(url):
             reason = NO_PAGE
         elif sent is None and queued > HEARTBEAT and (beat is None or beat > HEARTBEAT):
             reason = NO_CALLS
-        elif time.monotonic() >= deadline:
+        elif time.monotonic() >= deadline and not _moving(path):
             reason = NO_REPLY
         if reason:
             storage.write_text(stopped, reason)
             raise Unavailable(reason)
         time.sleep(0.3)
+
+
+def _moving(path):
+    """True while the session opens or saves other pages, so a page that waits its turn is not lost."""
+    ages = [_age(file) for kind in ('*.dispatched', '*.response') for file in path.glob(kind)]
+    return any(age is not None and age < TIMEOUT for age in ages)
 
 
 def _ask(url, key, **extra):
