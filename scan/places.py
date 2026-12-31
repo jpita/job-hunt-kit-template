@@ -49,6 +49,8 @@ _LOCKS = (
     r'\b(?:authori[sz]\w*|eligible|eligibility|right|permit|visa|legally able) (?:to work|for work)?[^.\n]{0,30}\b(?:in|for)\b[^.\n]{0,20}?',
     r'\b(?:residir|residente|residência|residencia|radicad[oa]|viver|vivir|morar|autorizaci[oó]n|permiso)\b[^.\n]{0,40}?',
 )
+# "Team members may live in the following locations: Mexico, El Salvador or Colombia."
+_LISTED = re.compile(r'\b(?:live|reside|be (?:based|located)|hire) in (?:one of |any of )?(?:the following|these) (?:locations?|countries|states|places)\s*:?\s*([^.]{3,300})', re.I)
 _MUST_LIVE = re.compile(_LOCKS[0] + r'\b(' + rules.COUNTRIES + r')\b', re.I)
 _ONLY = r'[^.\n]{0,30}\b(?:only|exclusively|solamente|únicamente|somente|apenas)\b'
 
@@ -141,12 +143,13 @@ def from_page(url, title, body):
 _SCOPE = r'(?:the )?(United States|(?-i:U\.S\.A?\.?|USA?|UK|EU)|Canada|United Kingdom|India|LATAM|Latin America|Brazil|Europe|EMEA|APAC)'
 _REMOTE_SCOPE = re.compile(
     r'\b' + _SCOPE + r'(?:[ -]based (?:fully )?remote (?:position|role|job|opportunity)| ?[-\u2013\u2014(,/] ?(?:fully )?remote\b)'
+    r'|\b(?:work\w*|live|based|located|remote)\b[^.\n]{0,20}\banywhere (?:in|within|across) ' + _SCOPE + r'(?!\w)'
     r'|\b(?:fully )?remote(?: ?[-\u2013\u2014(,/:] ?| (?:in|within|from|across) )' + _SCOPE + r'(?!\w)', re.I)
 
 
 def remote_scope(body):
     """The market a posting names next to its own word "remote", for a job whose location says only "Remote"."""
-    found = [(m[1] or m[2]).strip() for m in _REMOTE_SCOPE.finditer(rules.strip(body or ''))]
+    found = [next(filter(None, m.groups())).strip() for m in _REMOTE_SCOPE.finditer(rules.strip(body or ''))]
     return ' / '.join(dict.fromkeys(re.sub(r'^(?:U\.?S\.?A?\.?)$', 'United States', name, flags=re.I) for name in found))
 
 
@@ -202,21 +205,28 @@ def place_of(job, row=None):
     return clean(job.get('loc')) or clean((row or {}).get('loc'))
 
 
+def wants_office(loc):
+    """The label asks for an office. "Hybrid / Mexico: Remote" also offers remote work; "Hybrid Remote" does not."""
+    return bool(OFFICE_LABEL.search(loc) and not REMOTE_PLACE.search(
+        re.sub(r'\bhybrid[ -/]{1,3}remote\b(?=\s*(?:$|/))|\bremote[ -/]{1,3}hybrid\b', ' ', loc, flags=re.I)))
+
+
 def remote_offered(job, loc, arrangement=''):
     """Any sign of remote work, so a doubt keeps the job in view."""
     text = _OTHER_REMOTE.sub(' ', rules.strip(job.get('body') or ''))
     if REGION_WORK.search(text):
         return True
-    if OFFICE_LABEL.search(loc) and not REMOTE_PLACE.search(loc):
-        # The posting's own label asks for an office. Only a direct offer of remote work outweighs it.
-        return bool(arrangement == 'remote' or job.get('remote') or rules.REMOTE_BODY.search(text))
+    if wants_office(loc):
+        # The posting's own label asks for an office. Only a direct offer of remote work outweighs it,
+        # not the remote flag of the board, which some boards also set for hybrid jobs.
+        return bool(arrangement == 'remote' or rules.REMOTE_BODY.search(text))
     return bool(arrangement == 'remote' or job.get('remote')
                 or REMOTE_LABEL.search(job.get('title') or '') or REMOTE_PLACE.search(loc) or REMOTE_TEXT.search(text))
 
 
 def marked_remote(job, loc, arrangement=''):
     """The posting itself marks this job remote, and no label asks for an office."""
-    if OFFICE_LABEL.search(loc) or arrangement == 'onsite':
+    if wants_office(loc) or arrangement == 'onsite':
         return False
     return bool(arrangement == 'remote' or job.get('remote')
                 or REMOTE_LABEL.search(job.get('title') or '') or REMOTE_PLACE.search(loc))
@@ -236,7 +246,7 @@ _FORM = re.compile(r'\n(?:Create a Job Alert|Apply for this job\n(?=.*\n?.*(?:in
 
 def advert(body):
     """The text of the posting without its application form."""
-    text = re.sub(r'[ \t\xa0]*\n\s*', '\n', body or '')
+    text = re.sub(r'[ \t\xa0]*\n\s*', '\n', rules.LEVER_HEADER.sub(' ', body or ''))
     form = _FORM.search(text, min(len(text), 600))
     return text[:form.start()] if form else text
 
@@ -244,7 +254,8 @@ def advert(body):
 def tied_elsewhere(body):
     """The text asks candidates to live in, or to be allowed to work in, a place that is not on your list."""
     text = rules.strip(body or '')
-    if any(rx.search(text) for _name, rx in rules.HARD):
+    listed = _LISTED.search(text)
+    if any(rx.search(text) for _name, rx in rules.HARD) or listed and not config.HOME.search(listed[1]):
         return True
     return any(match[1] not in ('us', 'eu') and not rules.location_allowed(match[1], remote=True) and not rules.remote_country(match[1])
                for match in _MUST_LIVE.finditer(text))
@@ -285,6 +296,14 @@ def _evidence(job, shared):
     for key, item in registry.items():
         fields.setdefault(item['field'], key)
     return [fields[field] for field in ('title', 'loc') if field in fields] or list(registry)[:1]
+
+
+def market(job, value):
+    """The place abroad that the page advertises the job for, or ''. Saved with the review, because the page can
+    say more than the text that the board gives."""
+    away = (value['bucket'] == 'check' and value['location_eligible'] == 'unclear'
+            and rules.advertised_elsewhere(job.get('loc'), job.get('title'), job.get('body')))
+    return job['loc'] if away else ''
 
 
 def decide(job, value, shared):

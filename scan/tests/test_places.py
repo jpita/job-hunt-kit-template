@@ -94,6 +94,26 @@ class SettleTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.settle("Toronto", LONG + text), "")
 
+    def test_a_list_of_places_to_live_in_is_a_restriction(self):
+        text = LONG + "Team members may live in the following locations: Mexico, El Salvador or Colombia."
+        self.assertEqual(self.settle("Remote - International", text, title="LATAM QA Engineer"), "")
+        self.assertEqual(self.settle("Remote - International", text.replace("Mexico", "Brazil"), title="LATAM QA Engineer"), "valid")
+
+    def test_the_remote_flag_of_a_board_does_not_undo_a_hybrid_label(self):
+        job = dict(title="QA Engineer", loc="Hybrid / Folsom, CA", body=LONG, remote=True)
+        self.assertEqual(places.settle(job)[0], "elsewhere")
+        self.assertEqual(places.settle(dict(job, loc="Folsom, CA"))[0], "")
+
+    def test_el_salvador_is_not_the_brazilian_city(self):
+        self.assertEqual(self.settle("San Salvador, El Salvador"), "elsewhere")
+        self.assertEqual(self.settle("Salvador, Bahia"), "home")
+
+    def test_a_place_marked_remote_outweighs_a_hybrid_label_beside_it(self):
+        self.assertEqual(self.settle("Hybrid / Argentina: Remote"), "valid")
+        self.assertEqual(self.settle("Hybrid / Toronto; Canada - Remote"), "")
+        self.assertEqual(self.settle("Hybrid Remote / Toronto"), "elsewhere")
+        self.assertEqual(self.settle("Hybrid / Toronto"), "elsewhere")
+
     def test_the_title_gives_the_market_only_when_the_location_names_none(self):
         self.assertEqual(self.settle("Remote - International", title="LATAM QA Engineer"), "valid")
         for loc in ("Remote / Yerevan, Armenia", "Remote / Accra, Ghana"):
@@ -150,6 +170,7 @@ class FindTests(unittest.TestCase):
     def test_the_pronoun_us_is_not_the_united_states(self):
         url = "https://jobs.example.com/1"
         self.assertEqual(self.find(url, "Come build with us - remote", loc="Remote"), "Remote")
+        self.assertEqual(self.find(url, "Remote-first: Work from anywhere in India.", loc="Remote"), "Remote / India")
         for text in ("Remote within the U.S.", "Fully remote - U.S.", "Remote (US)"):
             self.assertEqual(self.find(url, text, loc="Remote"), "Remote / United States")
 
@@ -166,6 +187,12 @@ class AdvertisedElsewhereTests(unittest.TestCase):
         self.assertTrue(rules.advertised_elsewhere("Remote / Ireland", "QA Engineer", "We serve clients in the US, Europe and the UK."))
         self.assertFalse(rules.advertised_elsewhere("Remote / Ireland", "QA Engineer", "We hire in Ireland and Portugal."))
         self.assertFalse(rules.advertised_elsewhere("Remote", "QA Engineer", ""))
+        self.assertTrue(rules.advertised_elsewhere("Remote / India", "QA Engineer", "Remote-first: Work from anywhere in India."))
+        self.assertTrue(rules.advertised_elsewhere(
+            "Remote / Japan", "QA Engineer", "Work from anywhere: think flexible within your country, not borderless."))
+        self.assertTrue(rules.advertised_elsewhere(
+            "Remote / London", "QA Engineer", "QA Engineer\nLondonEngineering - EU /Full-Time /Remote\n\tAPPLY FOR THIS JOB\nText"))
+        self.assertFalse(rules.advertised_elsewhere("Remote / Pakistan", "QA Engineer", "What you get: Work from anywhere"))
         self.assertFalse(rules.advertised_elsewhere("Remote / Ireland", "QA Engineer", "Eligible countries:\n- Germany\n- Portugal"))
 
 

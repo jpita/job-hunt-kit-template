@@ -225,6 +225,21 @@ class LocationEvals(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(scan_review.settle_saved(self.shared, self.before.parent / "copy"), [])
 
+    def test_a_page_read_again_counts_before_the_saved_text(self):
+        """The board gives less text than the page, and only the page says where the job is."""
+        case = dict(PAGES[0], title="QA Engineer", page="Work from anywhere: think flexible within your country, not borderless. " * 20)
+        self.found(dict(case, page="Remote-first. Work from anywhere. " * 20), loc="Remote / Japan")
+        self.review([case])
+        self.assertEqual(self.sections()[case["url"]], "other_market")
+        store = review_decisions.load()
+        saved = store[review_decisions.identity(case["url"])]
+        del saved["market"], saved["place_rules"]
+        review_decisions.F.write_text(json.dumps(store))
+        self.assertEqual(self.sections()[case["url"]], "unclear")
+        with contextlib.redirect_stdout(io.StringIO()):
+            scan_review.settle_saved(self.shared, self.before.parent / "copy", {case["url"]: case["page"]})
+        self.assertEqual(self.sections()[case["url"]], "other_market")
+
     def test_a_page_with_no_posting_on_it_waits_for_a_person_and_is_never_location_unclear(self):
         case = PAGES[0]
         self.found(case)

@@ -963,7 +963,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             decision = {field: value[field] for field in fields}
             decision.update(evidence=value['evidence'], model=value.get('model', MODEL), reasoning_effort=value.get('effort', EFFORT),
                             usage=value.get('usage'), seconds=value.get('seconds'), quote_rule=QUOTE_RULE)
-            decision['place_rules'] = places.VERSION
+            decision.update(place_rules=places.VERSION, market=places.market(job, value))
             if value.get('placed_by'):
                 decision['placed_by'] = value['placed_by']
             if use_browser:

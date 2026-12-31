@@ -503,7 +503,7 @@ HIRES_IN = re.compile(
     r"living|open to|eligible|employ|contractors?|contrata\w*|candidat[oa]s?|vagas?|localiza\w+)\b[^.!?\n]{0,60}$", re.I)
 HIRED_THERE = re.compile(r"^[^.!?\n]{0,25}\b(?:remote|candidates|applicants|residents|only|welcome)\b", re.I)
 _HOME_PLACES = '|'.join(p for p in (_key('HOME_PLACES'), _key('NEW_SCOPE_PLACES'), REMOTE_REGIONS) if p)
-_HOME_PLACE = re.compile(r'\b(?:' + _HOME_PLACES + r')\b', re.I) if _HOME_PLACES else NEVER
+_HOME_PLACE = re.compile(r'\b' + config.NOT_SALVADOR + '(?:' + _HOME_PLACES + r')\b', re.I) if _HOME_PLACES else NEVER
 # "Eligible countries:" and then one country on each line.
 _HOME_LINE = (re.compile(r'(?m)^[ \t]*[-\u2022*\u00b7][ \t]*(?:' + _HOME_PLACES + r')[ \t.;,]*$', re.I) if _HOME_PLACES else NEVER)
 
@@ -516,6 +516,10 @@ def hires_at_home(text):
         for m in _HOME_PLACE.finditer(text))
 
 
+# "LondonEngineering - EU /Full-Time /Remote" is the header of a Lever page. EU is a department there.
+LEVER_HEADER = re.compile(r'[^\n]*/[^\n]*\n\s*APPLY FOR THIS JOB\b', re.I)
+
+
 def advertised_elsewhere(loc, title, body):
     """A named foreign market is a weak lead, not a proven legal exclusion."""
     loc = (loc or '').strip()
@@ -524,12 +528,15 @@ def advertised_elsewhere(loc, title, body):
         return False
     if not names_place(loc):
         return False
-    text = (title or '') + ' ' + (body or '')
+    text = (title or '') + ' ' + LEVER_HEADER.sub(' ', body or '')
     text = re.split(r'(?im)^\s*(?:other jobs at|more jobs at|similar jobs|applicant privacy notice)\b', text)[0]
     text = re.sub(r'\b(?:colleagues in|offices in|employees across) [^.!?\n]{1,110}[.!?]', ' ', text, flags=re.I)
     text = re.sub(r'\b(?:EEA(?:/UK)? (?:applicant )?privacy notice|European Economic Area .EEA.|Português .Brasil.|partner of Spain)', ' ', text, flags=re.I)
-    if broader_hiring_evidence(text) or re.search(
-            r'\b(?:work(?:ing)? (?:remotely )?from anywhere|hire (?:globally|worldwide)|worldwide remote|remote worldwide)\b',
-            text, re.I):
+    if hires_at_home(text):
         return False
-    return not hires_at_home(text)
+    if re.search(r"\b(?:within|inside) your (?:own |home )?country\b", text, re.I):
+        return True
+    # "Work from anywhere in India" names the only country it hires in.
+    return not (broader_hiring_evidence(text) or re.search(
+        r'\b(?:work(?:ing)? (?:remotely )?from anywhere(?! (?:in|within|across) (?!the (?:world|globe)))'
+        r'|hire (?:globally|worldwide)|worldwide remote|remote worldwide)\b', text, re.I))

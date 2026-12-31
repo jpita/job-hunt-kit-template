@@ -52,8 +52,10 @@ LOWER_LEVEL = re.compile(S.LOWER_LEVEL or NOTHING, re.I)
 # Places you can work from, plus the words that mean "anywhere".
 ANYWHERE = (r"worldwide|global|globally|anywhere|any country|any location|"
             r"international|multiple countries")
-GEO_OK = re.compile(r"\b(" + HOME_PLACES + "|" + ANYWHERE + r")\b", re.I)
-HOME = re.compile(r"\b(" + HOME_PLACES + r")\b", re.I)
+# Salvador is a city in Brazil. San Salvador is in El Salvador.
+NOT_SALVADOR = r"(?!(?<=el )salvador)(?!(?<=san )salvador)"
+GEO_OK = re.compile(r"\b" + NOT_SALVADOR + "(" + HOME_PLACES + "|" + ANYWHERE + r")\b", re.I)
+HOME = re.compile(r"\b" + NOT_SALVADOR + "(" + HOME_PLACES + r")\b", re.I)
 HOME_OR_ANYWHERE = re.compile(
-    r"\b(" + HOME_PLACES + "|" + ANYWHERE + r")\b", re.I)
+    r"\b" + NOT_SALVADOR + "(" + HOME_PLACES + "|" + ANYWHERE + r")\b", re.I)
 ISO_OK = {c.upper() for c in S.HOME_COUNTRY_CODES}

@@ -700,6 +700,9 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
                 loc = next((place for place in (job.get('loc'), r.get('loc')) if places.names_place(place)),
                            r.get('loc') or job.get('loc') or '')
                 away = rules.advertised_elsewhere(loc, r.get('title'), job.get('body'))
+                if 'market' in review:
+                    # The review read the page itself.
+                    away, loc = bool(review['market']), review['market'] or loc
                 r['bucket'] = 'other_market' if away else 'unclear'
                 if away:
                     r['soft'] = [f'Advertised for {loc}. No broader hiring location confirmed.']

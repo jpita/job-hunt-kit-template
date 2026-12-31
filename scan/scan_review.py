@@ -332,13 +332,15 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
     return dict(status='routed', changed=True, destination=f'Done with → {NAME} filtered' if bucket in ARCHIVE else LABELS[bucket])
 
 
-def settle_saved(shared, backup):
+def settle_saved(shared, backup, pages=None):
     """Apply the fixed place rules to the reviews already saved, with no model call and one write per file.
 
     Only reviews that read the posting page before these rules existed count: a later one had the rules on the
     page itself, which can say more than the saved text. A job that you marked or reported, or that is closed, stays as it is.
+    pages: {url: page text}, for pages that Chrome read again. It counts before the saved text.
     Returns [(url, old bucket, new bucket, reason)].
     """
+    pages = {review_decisions.identity(url): text for url, text in (pages or {}).items()}
     store, cache = review_decisions.load(), bodies.load()
     board = json.loads(report.BOARD.read_text()) if report.BOARD.exists() else {}
     google = json.loads(report.GOOGLE.read_text()) if report.GOOGLE.exists() else []
@@ -355,6 +357,7 @@ def settle_saved(shared, backup):
             continue
         body = cache.get(row['url']) or {}
         job = dict(bodies.as_job(row['url'], body), title=row.get('title') or body.get('title') or '')
+        job['body'] = pages.get(key) or job.get('body') or ''
         job['loc'] = places.find(job, dict(row, remote=body.get('remote')))
         if places.walled(job['title'], job.get('body')):
             continue
@@ -365,6 +368,12 @@ def settle_saved(shared, backup):
             new = places.decide(job, saved, shared)
         except (ValueError, KeyError, TypeError):
             continue
+        if key in pages:
+            new = dict(new, market=places.market(job, new))
+            if new['bucket'] == saved['bucket'] and new.get('placed_by') == saved.get('placed_by'):
+                # The same section of the review, so only the place is new.
+                store[key], placed = dict(saved, market=new['market'], place_rules=places.VERSION), True
+                continue
         if new is saved:
             continue
         new['place_rules'] = places.VERSION
@@ -382,7 +391,7 @@ def settle_saved(shared, backup):
     for path in (report.BOARD, report.GOOGLE, review_decisions.F, marks.F):
         if path.exists():
             shutil.copy2(path, backup / path.name)
-    if moved:
+    if moved or pages:
         storage.write_json(review_decisions.F, store, indent=1)
     storage.write_json(report.BOARD, board, indent=1)
     storage.write_json(report.GOOGLE, google, indent=1)
