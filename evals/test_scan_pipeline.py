@@ -58,10 +58,12 @@ class ScanPipelineEvals(unittest.TestCase):
             sys.path.insert(0, str(ROOT / "scan"))
             import chrome_bridge
             markup = ('<title>Role</title><a href="https://jobs.example/apply">Apply</a>'
-                      '<script type="application/ld+json">{"@type":"JobPosting","title":"Role"}</script>')
+                      '<script type="application/ld+json">{"@type":"JobPosting","title":"Role"}</script>'
+                      '<pre>Role\n\nApplications  closed\nCopy link</pre>')
             fixture = Path(directory) / "pages.json"
             fixture.write_text(json.dumps({"https://jobs.example/1": {"status": 200, "body": markup}}))
             page = chrome_bridge._fixture_page(str(fixture), "https://jobs.example/1")
         self.assertEqual(page["http_status"], 200)
         self.assertEqual(page["links"][0]["text"], "Apply")
         self.assertTrue(page["json_ld"])
+        self.assertIn("\nApplications closed\nCopy link", page["body"])
