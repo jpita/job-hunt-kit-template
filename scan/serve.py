@@ -81,7 +81,8 @@ def set_mark(url, *, context=None, at=None, **fields):
         at = at or marks.now()
         saved = marks.load()
         job = report.job_identity(url)
-        newer = [item for u, item in saved.items() if item.get('at', 0) > at and report.job_identity(u) == job]
+        newer = [item for u, item in saved.items() if item.get('at', 0) > at and item['state'] != state
+                 and report.job_identity(u) == job]
         if newer:
             return newer[0]
         row = context if isinstance(context, dict) else None
@@ -127,7 +128,7 @@ def set_mark(url, *, context=None, at=None, **fields):
         if state == '':
             targets.update(other_spellings(url, saved))
         entry = marks.set_fields(url, row=row, at=at, **fields)
-        for other in sorted(targets - {url}):
+        for other in sorted(u for u in targets - {url} if saved.get(u, {}).get('at', 0) <= at):
             marks.set_fields(other, row=row, at=at, state=state)
         return entry
 

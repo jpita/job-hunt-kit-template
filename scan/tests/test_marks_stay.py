@@ -223,6 +223,20 @@ class SaveTests(HolesCase):
         serve.set_mark(self.URL, context={**context, "state": "applied"}, at=marks.now() + 1, state="")
         self.assertEqual(marks.load()[self.URL]["state"], "")
 
+    def test_a_late_mark_does_not_replace_a_newer_decision_on_another_link(self):
+        urls = [self.URL, "https://a.example/2"]
+        context = dict(company="circle", title="QA", state="applied", urls=urls)
+        marks.set_fields(urls[1], row=context, state="applied")
+        serve.set_mark(urls[0], context=context, at=marks.now() - 60000, state="")
+        self.assertEqual(marks.load()[urls[1]]["state"], "applied")
+
+    def test_a_retry_after_half_a_save_marks_the_other_links(self):
+        urls = [self.URL, "https://a.example/2"]
+        context, clicked = dict(company="circle", title="QA", state="", urls=urls), marks.now()
+        marks.set_fields(urls[0], row=context, at=clicked, state="wont")
+        serve.set_mark(urls[0], context=context, at=clicked - 1, state="wont")
+        self.assertEqual([marks.load()[u]["state"] for u in urls], ["wont", "wont"])
+
     def test_the_age_of_a_click_reaches_the_save(self):
         save = mock.Mock()
         self.post(dict(url=self.URL, state="wont", age=60000), save)
