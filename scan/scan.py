@@ -14,6 +14,9 @@ import rules
 HERE = config.STATE
 SEEN = HERE / "board-seen.json"
 BOARD_LOG = HERE / "boards-read.json"
+BOARDS_GONE = HERE / "boards-gone.json"
+# A board that answers 404 on two reads this many days apart has its open postings closed.
+GONE_DAYS = 7
 COMPANIES = config.COMPANIES
 UA = {"User-Agent": "Mozilla/5.0"}
 
@@ -56,12 +59,18 @@ def posted_date(value):
             value / 1000, datetime.timezone.utc).date())
     return str(value)[:10]
 
+# The links that answered 404 in the read of the current board.
+NOT_FOUND = set()
+
+
 def get(url):
     time.sleep(DELAY)
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=25) as r:
             return json.load(r)
     except Exception as e:
+        if isinstance(e, urllib.error.HTTPError) and e.code == 404:
+            NOT_FOUND.add(url)
         print(f"  ! {url} -> {e}", file=sys.stderr)
         return None
 
@@ -143,7 +152,35 @@ def boards_read():
         return {}
 
 
-def close_missing(seen, answered, today):
+def gone_boards():
+    """"source:slug" -> the first day the board answered 404, with no answer since."""
+    try:
+        return json.loads(BOARDS_GONE.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def close_gone_boards(seen, not_found, gone, today):
+    """Close the open postings of a board that answered 404 today and GONE_DAYS or more days ago.
+
+    They open again when the board answers and lists them: close_missing does that.
+    """
+    closed = []
+    for url, v in seen.items():
+        board = f'{v.get("src")}:{v.get("company")}'
+        since = gone.get(board)
+        if v.get("closed") or board not in not_found or not since:
+            continue
+        if (datetime.date.fromisoformat(today) - datetime.date.fromisoformat(since)).days < GONE_DAYS:
+            continue
+        v["closed"] = today
+        v["closure_evidence"] = {"board_not_found": True, "since": since,
+                                 "proof": f"board answers 404 since {since}"}
+        closed.append(url)
+    return closed
+
+
+def close_missing(seen, answered, today, off_role=None):
     """Mark every posting whose board answered but which it no longer lists.
 
     Presence is proven by the write above, never by matching URLs: Greenhouse
@@ -173,6 +210,12 @@ def close_missing(seen, answered, today):
             continue
         if not v.get("closed"):
             v["closed"] = today
+            if url in (off_role or {}):
+                # The board still lists this link. Its title is no longer one of the roles that the scan keeps.
+                v["closure_evidence"] = {"current_board_read": True, "still_listed": True,
+                                         "title_outside_role_filter": off_role[url]}
+                closed.append(url)
+                continue
             v["closure_evidence"] = {"current_board_read": True, "target_absent": True}
             moved_to = live_roles.get((v.get("company"), (v.get("title") or "").strip().lower()))
             if moved_to:
@@ -204,6 +247,7 @@ def main():
         """
         storage.write_json(SEEN, seen, indent=1)
         storage.write_json(BOARD_LOG, asked, indent=1, sort_keys=True)
+        storage.write_json(BOARDS_GONE, gone, indent=1, sort_keys=True)
         bodies.save(store)
         salary_boards.save()
         # A review that read the posting page stays valid for the board's wording of it.
@@ -217,6 +261,7 @@ def main():
     today = str(datetime.date.today())
     fresh, blocked = [], 0
     answered, failed = set(), []
+    gone, not_found, off_role = gone_boards(), set(), {}
     entries = [l.strip() for l in COMPANIES.read_text().splitlines()
                if l.strip() and not l.strip().startswith("#")]
     full = len(entries)
@@ -249,12 +294,16 @@ def main():
             break
         if n % 50 == 0:
             save()
+        NOT_FOUND.clear()
         try:
             jobs = SOURCES[src](slug)
         except Exception as e:
             # One board's bad payload must not end the run.
             print(f"  ! {src}:{slug} -> {e}", file=sys.stderr)
             jobs = None
+        if jobs is None and NOT_FOUND:
+            gone.setdefault(f"{src}:{slug}", today)
+            not_found.add(f"{src}:{slug}")
         # None means the board did not answer. Its postings keep their old
         # verdict and are never called closed on the strength of a failure.
         if jobs is None:
@@ -262,6 +311,7 @@ def main():
             failed.append(f"{src}:{slug}")
             continue
         answered.add((src, slug))
+        gone.pop(f"{src}:{slug}", None)
         salary_boards.observe(line, jobs)
         asked[f"{src}:{slug}"] = today
         for job in jobs:
@@ -269,6 +319,8 @@ def main():
             # The only things dropped are a posting that is not about your role at
             # all, and a board's own placeholder or template posting.
             if not judging.keep(t):
+                if job["url"] in seen:
+                    off_role[job["url"]] = t
                 continue
             job["country"] = job.get("country") or ""
             before = store.get(job["url"])
@@ -298,7 +350,8 @@ def main():
             job["check"] = soft
             fresh.append(job)
 
-    closed, reopened = close_missing(seen, answered, today)
+    closed, reopened = close_missing(seen, answered, today, off_role)
+    closed += close_gone_boards(seen, not_found, gone, today)
     save()
 
     if fresh:
@@ -326,12 +379,15 @@ def main():
     # A sweep that reached almost no board is a failure, however many rows the
     # report still shows.
     total = len(answered) + len(failed)
-    runlog.record("boards", ok=bool(answered) and len(answered) >= total * 0.5,
+    # A day with no board due is not a failure.
+    ok = not entries or (bool(answered) and len(answered) >= total * 0.5)
+    runlog.record("boards", ok=ok,
                   boards_ok=len(answered), boards_failed=len(failed),
                   of_all=full, sliced=bool(args.slice),
                   new=len(fresh), closed=len(closed), reopened=len(reopened),
                   open_now=still_open, seconds=round(time.time() - started))
+    return int(not ok)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

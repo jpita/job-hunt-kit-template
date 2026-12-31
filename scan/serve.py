@@ -15,20 +15,22 @@ By default it binds 127.0.0.1 and refuses a request whose Host header is not
 local, so another site cannot reach it. Set SERVE_HOST = "0.0.0.0" and
 SERVE_EXTRA_HOSTS in me/search.py to reach it from a phone on your Wi-Fi.
 
-A launchd agent keeps it running, so editing this file changes nothing until:
+A launchd agent keeps it running. It starts itself again when one of its code
+files or me/search.py changes. To start it again by hand:
 
   launchctl kickstart -k gui/$(id -u)/com.$(whoami).job-scan-server
 """
-import argparse, datetime, json, pathlib, threading, time, traceback, webbrowser
+import argparse, datetime, json, os, pathlib, sys, threading, time, traceback, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import config
 import marks
 import report
 import rule_reports
+import runlog
 
 HERE = config.STATE
-CODE = pathlib.Path(__file__).parent
+CODE = pathlib.Path(__file__).resolve().parent
 PAGE = HERE / "report.html"
 ASIDE = HERE / "report-rejected.html"
 SALARY = HERE / "salary-boards.html"
@@ -139,6 +141,69 @@ def version():
     return page_version()
 
 
+STARTED = time.time_ns()
+CODE_CHECK_SECONDS = 5
+# A file that changed less than this long ago can be one of many that an edit or a checkout still writes.
+CODE_SETTLE_SECONDS = 2
+_code_refused = set()
+
+
+def loaded_code():
+    """The files of this program that this process holds in memory, and the settings file."""
+    files = {pathlib.Path(module.__file__).resolve() for module in list(sys.modules.values())
+             if getattr(module, "__file__", None)}
+    return sorted({f for f in files if f.parent == CODE} | {pathlib.Path(config.FILE).resolve()})
+
+
+def changed_code(since=None):
+    since = STARTED if since is None else since
+    return [f for f in loaded_code() if f.exists() and f.stat().st_mtime_ns > since]
+
+
+def restart_on_new_code(now=None):
+    """Start the server again when its code changed. A process keeps the code that it imported."""
+    changed = changed_code()
+    if not changed:
+        return False
+    now = time.time_ns() if now is None else now
+    if max(f.stat().st_mtime_ns for f in changed) > now - CODE_SETTLE_SECONDS * 10**9:
+        return False
+    for file in changed:
+        try:
+            compile(file.read_text(), str(file), "exec")
+        except (SyntaxError, ValueError, OSError) as error:
+            key = (file, file.stat().st_mtime_ns if file.exists() else 0)
+            if key not in _code_refused:
+                _code_refused.add(key)
+                print(f"{datetime.datetime.now():%H:%M:%S} {file.name} changed and does not compile, "
+                      f"no restart: {error}", flush=True)
+            return False
+    args = list(getattr(sys, "orig_argv", None) or [sys.executable, *sys.argv])
+    if "--no-open" not in args:
+        args.append("--no-open")
+    # No mark and no report is half written when the process is replaced.
+    with _mark_lock, _build_lock:
+        print(f"{datetime.datetime.now():%H:%M:%S} code changed ({', '.join(f.name for f in changed)}). "
+              f"Starting again.", flush=True)
+        os.execv(sys.executable, [sys.executable, *args[1:]])
+    return True
+
+
+def watch_code():
+    while True:
+        time.sleep(CODE_CHECK_SECONDS)
+        try:
+            restart_on_new_code()
+        except Exception:
+            traceback.print_exc()
+
+
+def inputs_version():
+    """The state of everything the page is built from. A build records its own run, so those records are left out."""
+    files = [f.stat().st_mtime_ns if f.exists() else 0 for f in watched() if f.name != runlog.F.name]
+    return files, [run for run in runlog.load() if run.get("kind") != "report"][-1:]
+
+
 def page_version():
     return "-".join(str(f.stat().st_mtime_ns if f.exists() else 0)
                     for f in (PAGE, ASIDE, SALARY))
@@ -170,8 +235,7 @@ def build_if_stale(which=None, *, force=False):
 
     def rebuild():
         global _last_build
-        inputs = (marks.F, rule_reports.F)
-        saved_versions = [f.stat().st_mtime_ns if f.exists() else 0 for f in inputs]
+        before = inputs_version()
         try:
             report.main()
         except Exception:
@@ -179,7 +243,8 @@ def build_if_stale(which=None, *, force=False):
         finally:
             _last_build = time.monotonic()
             _build_lock.release()
-            if [f.stat().st_mtime_ns if f.exists() else 0 for f in inputs] != saved_versions:
+            # The page that was just built does not have what was saved during the build.
+            if inputs_version() != before:
                 schedule_rebuild()
 
     threading.Thread(target=rebuild, daemon=True).start()
@@ -307,6 +372,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        error = sys.exc_info()[1]
+        if isinstance(error, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            # A tab that closed or loaded again before the answer. One line, not a traceback.
+            print(f"{datetime.datetime.now():%F %T} the browser closed the connection: {type(error).__name__}",
+                  file=sys.stderr, flush=True)
+            return
+        super().handle_error(request, client_address)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=config.PORT)
@@ -314,8 +390,9 @@ def main():
                     help="do not open a browser tab")
     a = ap.parse_args()
     where = f"http://127.0.0.1:{a.port}"
-    httpd = ThreadingHTTPServer((SERVE_HOST, a.port), Handler)
-    print(f"job scan report on {where}", flush=True)
+    httpd = Server((SERVE_HOST, a.port), Handler)
+    threading.Thread(target=watch_code, daemon=True).start()
+    print(f"{datetime.datetime.now():%F %T} job scan report on {where}, process {os.getpid()}", flush=True)
     print("  marks go to feedback.json, wrong-bucket reports to "
           "rule-reports.json", flush=True)
     if not a.no_open:

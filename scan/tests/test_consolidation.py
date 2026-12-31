@@ -46,7 +46,7 @@ class RunLogTests(unittest.TestCase):
                  mock.patch.object(runlog, "LOCK", path.with_name(".runs.lock")):
                 with ThreadPoolExecutor(max_workers=8) as pool:
                     list(pool.map(
-                        lambda _: runlog.record("report", ok=True), range(24)))
+                        lambda _: runlog.record("daily", ok=True), range(24)))
                 self.assertEqual(len(runlog.load()), 24)
 
     def test_harvest_success_is_not_a_completed_google_scan(self):

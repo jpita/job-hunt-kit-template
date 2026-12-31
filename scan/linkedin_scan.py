@@ -17,14 +17,12 @@ FEED_MATCH = getattr(config.S, 'LINKEDIN_FEED_MATCH', '') or (
     f'active {config.ROLE_NOUN} vacancies, any seniority or pay, explicitly fully remote '
     f'and open to {config.HOME_LABEL} or worldwide')
 LANGUAGE = getattr(config.S, 'LINKEDIN_LANGUAGE', 'English')
+ENGLISH = {'unknown': 'Not stated', 'partial_feed': 'Feed only partly read',
+           'failed': 'Read failed', 'bad_link': 'Partly read, invalid link'}
+# The words that the report shows. The run record is in English, as every other record is.
 TEXT = ({'unknown': 'Não informada', 'partial_feed': 'Leitura parcial do feed',
-         'failed': 'Falha na leitura', 'bad_link': 'Leitura parcial, link inválido',
-         'incomplete': 'LinkedIn incompleto',
-         'drop': 'encontradas {}, execuções anteriores encontraram {}'} if LANGUAGE == 'Portuguese' else
-        {'unknown': 'Not stated', 'partial_feed': 'Feed only partly read',
-         'failed': 'Read failed', 'bad_link': 'Partly read, invalid link',
-         'incomplete': 'LinkedIn incomplete',
-         'drop': 'found {}, earlier runs found {}'})
+         'failed': 'Falha na leitura', 'bad_link': 'Leitura parcial, link inválido'}
+        if LANGUAGE == 'Portuguese' else ENGLISH)
 SOURCES = ('linkedin_jobs', 'linkedin_feed')
 
 def load():
@@ -102,6 +100,12 @@ def permalink(source, url):
         return 'https://www.linkedin.com' + p.path.rstrip('/') + '/'
 
 
+def in_english(status):
+    for key in ('partial_feed', 'failed', 'bad_link'):
+        status = status.replace(TEXT[key], ENGLISH[key])
+    return ' '.join(status.split())
+
+
 def main():
     if not ENABLED:
         print('LinkedIn scan is off. Set LINKEDIN_SCAN = True in me/search.py to turn it on.')
@@ -142,14 +146,14 @@ def main():
                 found.add(url)
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     storage.write_json(CACHE, dict(date=str(today), status=status, rows=rows, counts=counts))
-    problems = [f'{source}: {value}' for source, value in status.items() if value != 'ok']
+    problems = [f'{source}: {in_english(value)}' for source, value in status.items() if value != 'ok']
     earlier = max((run.get('found', 0) for run in runlog.load() if run.get('kind') == 'linkedin'
                    and runlog.age_days(run.get('when'), today) in range(8)), default=0)
     if earlier >= 10 and len(found) * 2 < earlier:
-        problems.append(TEXT['drop'].format(len(found), earlier))
+        problems.append(f'found {len(found)}, earlier runs found {earlier}')
     ok = not problems
     totals = {s:sum(r['bucket']==s and r['last_seen']==str(today) for r in rows.values()) for s in SOURCES}
-    why = '' if ok else TEXT['incomplete'] + '. ' + '; '.join(problems)
+    why = '' if ok else 'LinkedIn incomplete. ' + '; '.join(problems)
     runlog.record('linkedin', ok=ok, **totals, **counts, found=len(found), why=why)
     print(status, totals, counts)
     return int(not ok)

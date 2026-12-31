@@ -63,13 +63,21 @@ def add(url, bucket_now, expected="", reasons=(), company="", title="",
     return item
 
 
+NO_REASON = "(no reason recorded)"
+
+
+def shown_reasons(item):
+    """The reasons that rules_queue.py shows for a report: the ones of its last check, or its own."""
+    return (item.get("last_check") or {}).get("issues") or item.get("reasons") or [NO_REASON]
+
+
 def resolve(reason):
-    """Close every open report whose reasons include this string."""
+    """Close every open report that rules_queue.py shows under this reason."""
     with locked():
         items = load()
         n = 0
         for it in items:
-            if it.get("open") and reason in it.get("reasons", []):
+            if it.get("open") and reason in [*shown_reasons(it), *it.get("reasons", [])]:
                 it["open"] = False
                 it["resolved"] = str(datetime.date.today())
                 n += 1

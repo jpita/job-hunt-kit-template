@@ -188,6 +188,17 @@ def removal_proof(url):
     return None
 
 
+def read_page(url, slug):
+    """g.read_page, where a page that Chrome did not read raises Unread."""
+    state, found = g.read_page(url, slug)
+    if state == "unknown":
+        # The answer of the read above. A stopped session answers at once.
+        unread = g.page_state(url)[3]
+        if unread:
+            raise Unread(f'link not checked: {unread}')
+    return state, found
+
+
 def check(row):
     """Return the status, working link and closure evidence for one row.
 
@@ -198,7 +209,7 @@ def check(row):
     row = {**row, "url": posting_url(row["url"])}
     b = board_of(row)
     if not b:
-        state, _ = g.read_page(row["url"], row.get("company", ""))
+        state, _ = read_page(row["url"], row.get("company", ""))
         if state == "live":
             return "live", row["url"], None
         evidence = closure_evidence(row)
@@ -208,7 +219,7 @@ def check(row):
         job = g.fetch_public(slug, jid, row['url'])
         if job and job.get('title') and job.get('body'):
             return 'live', row['url'], None
-        state, _ = g.read_page(row['url'], slug)
+        state, _ = read_page(row['url'], slug)
         evidence = closure_evidence(row) if state != 'live' else None
         return ('closed' if evidence else state), '', evidence
     try:
@@ -220,7 +231,7 @@ def check(row):
         return "unknown", "", None
     if on_api or link:
         return "live", link, None
-    state, _ = g.read_page(row["url"], slug)
+    state, _ = read_page(row["url"], slug)
     evidence = closure_evidence(row)
     if evidence:
         return 'closed', '', evidence
@@ -250,8 +261,12 @@ def oldest_first(rows, saved):
 CHROME_GONE_ROWS = 12
 
 
+# This many rows with no result, and more than half of the run, fail the step.
+UNKNOWN_FAILS = 3
+
+
 def chrome_gone(reason):
-    return chrome_bridge.NO_CALLS in reason or chrome_bridge.GONE in reason
+    return chrome_bridge.NO_CALLS in reason or chrome_bridge.GONE in reason or chrome_bridge.lost(reason)
 
 
 def check_rows(rows, stop_at=None):
@@ -315,6 +330,7 @@ def main():
     print(f"{len(rows)} rows to check", file=sys.stderr)
 
     counts = {"live": 0, "closed": 0, "unknown": 0}
+    failed = False
     relinked = 0
     no_link = 0
     timed_out = 0
@@ -361,11 +377,12 @@ def main():
         print("\ndry run, nothing written")
     else:
         storage.write_json(RESULTS, saved, indent=1)
-        mostly_unread = counts["unknown"] * 2 > done
+        mostly_unread = counts["unknown"] >= UNKNOWN_FAILS and counts["unknown"] * 2 > done
         no_chrome = gone >= CHROME_GONE_ROWS
         why = {"why": f"Chrome stopped reading pages. {len(rows) - done} rows wait for the next run" if no_chrome
                else f"{counts['unknown']} of {done} rows could not be checked ({timed_out} timed out)"}
-        runlog.record("verification", ok=not (mostly_unread or no_chrome), checked=done, left=len(rows) - done,
+        failed = mostly_unread or no_chrome
+        runlog.record("verification", ok=not failed, checked=done, left=len(rows) - done,
                       relinked=relinked, no_link=no_link, timed_out=timed_out, **counts,
                       **(why if mostly_unread or no_chrome else {}))
     print(json.dumps(counts))
@@ -373,6 +390,7 @@ def main():
           f"{counts['unknown']} still unknown ({timed_out} timed out), "
           f"{done - counts['closed'] - relinked - no_link - counts['unknown']} unchanged, "
           f"{len(rows) - done} left for the next run")
+    return int(failed)
 
 
 if __name__ == "__main__":
@@ -384,4 +402,4 @@ if __name__ == "__main__":
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit("Posting verification is already running.")
-        main()
+        sys.exit(main())

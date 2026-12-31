@@ -129,7 +129,8 @@ def fixture_stage(argv):
         import runlog
 
         return runlog.main()
-    elif name not in ('discover.py', 'notify.py', 'share_email.py', 'cleanup_work.py', 'chrome_tabs.py'):
+    elif name not in ('discover.py', 'notify.py', 'share_email.py', 'cleanup_work.py', 'chrome_tabs.py',
+                      'claude_login.py'):
         raise SystemExit(f'Unexpected fixture stage: {name}')
     return 0
 

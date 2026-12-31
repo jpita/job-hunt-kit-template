@@ -129,6 +129,9 @@ def extract(pay='', body='', ranges=None):
                     continue
                 low = number(match['low'])
                 high = number(match['high']) if match['high'] else low
+                # "$150-180k": the first figure takes the k of the second.
+                if low < 1000 <= high and match['high'][-1] in 'kK' and low * 1000 <= high:
+                    low *= 1000
                 if low < 1000 and not structured:
                     continue
                 # AFTER can rediscover the tail of a range rejected by MONEY.

@@ -154,6 +154,33 @@ class ReviewLimitTests(StateTests):
         self.assertEqual((last["ok"], last["pending"]), (False, 2))
         self.assertIn("codex reached its usage limit", last["why"])
 
+    def review_with_failures(self, jobs, bad):
+        """Review `jobs` postings where the model gives no usable answer for the numbers in `bad`."""
+        self.board(**{f"job{n}": {} for n in range(jobs)})
+        cache = {}
+        for n in range(jobs):
+            bodies.put(cache, URL + str(n), {"title": f"Senior QA Engineer {n}", "body": "Remote from Brazil."})
+        bodies.save(cache)
+
+        def assess(request):
+            if int(request["job"]["url"][len(URL):]) in bad:
+                return {"error": "The model gave no usable answer."}
+            return {"decision": {"bucket": "clean", "reason": "Fits"}}
+
+        with mock.patch.dict(sys.modules, report=report, page_read=page_read), mock.patch("sys.stderr"):
+            return agent.review_queue(assess), runlog.last("review", ok_only=False)
+
+    def test_one_failed_review_waits_and_does_not_fail_the_step(self):
+        code, last = self.review_with_failures(4, {1})
+        self.assertEqual((code, last["ok"], last["reviewed"], last["pending"]), (0, True, 3, 1))
+        self.assertEqual(last["why"], "1 job(s) awaiting review")
+
+    def test_three_failed_reviews_that_outnumber_the_finished_ones_fail_the_step(self):
+        code, last = self.review_with_failures(5, {0, 1, 2})
+        self.assertEqual((code, last["ok"], last["pending"]), (1, False, 3))
+        code, last = self.review_with_failures(8, {0, 1, 2})
+        self.assertEqual((code, last["ok"], last["pending"]), (0, True, 3))
+
     def test_a_limit_without_another_cli_pauses_the_run(self):
         self.assertEqual(self.run_review({"claude"}, installed=False), 1)
         self.assertEqual(self.calls, ["claude"])
@@ -216,6 +243,106 @@ class ServerTests(unittest.TestCase):
              mock.patch.object(serve, "ALLOWED_HOSTS", ("127.0.0.1", "mac.example")):
             self.assertEqual(self.post(Host="mac.example:8777", Origin="http://mac.example:8777"), (200, True))
             self.assertEqual(self.post(Origin="https://mac.example"), (200, True))
+
+
+class ServerCodeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+
+    def restart(self, text, age):
+        """Check for new code where one loaded file has `text`, saved `age` seconds ago."""
+        file = self.root / "rules.py"
+        file.write_text(text)
+        saved = file.stat().st_mtime_ns
+        with mock.patch.object(serve, "loaded_code", return_value=[file, self.root / "gone.py"]), \
+             mock.patch.object(serve, "STARTED", saved - 1), \
+             mock.patch.object(serve.sys, "argv", ["/kit/scan/serve.py", "--port", "8777"]), \
+             mock.patch.object(serve.os, "execv") as start, mock.patch("builtins.print") as said:
+            result = serve.restart_on_new_code(now=saved + age * 10**9)
+            with mock.patch.object(serve, "STARTED", saved):
+                self.assertFalse(serve.restart_on_new_code(now=saved + age * 10**9))
+        return result, start, said
+
+    def test_the_server_starts_again_when_its_code_changed(self):
+        result, start, said = self.restart("VALUE = 1\n", age=10)
+        self.assertTrue(result)
+        program, args = start.call_args.args
+        self.assertEqual(program, sys.executable)
+        self.assertEqual(args[-4:], ["/kit/scan/serve.py", "--port", "8777", "--no-open"])
+        self.assertIn("rules.py", said.call_args.args[0])
+
+    def test_a_file_that_is_still_written_or_does_not_compile_starts_nothing(self):
+        result, start, _said = self.restart("VALUE = 1\n", age=1)
+        self.assertFalse(result)
+        start.assert_not_called()
+        serve._code_refused.clear()
+        result, start, said = self.restart("def broken(:\n", age=10)
+        self.assertFalse(result)
+        start.assert_not_called()
+        self.assertIn("does not compile", said.call_args.args[0])
+
+    def test_the_watched_code_is_what_the_process_imported(self):
+        # The test profile takes these modules out of sys.modules. The server process has them there.
+        with mock.patch.dict(sys.modules, serve=serve, report=report, rules=rules, judge=judge, runlog=runlog):
+            files = serve.loaded_code()
+            self.assertEqual(serve.changed_code(), [])
+        names = {file.name for file in files}
+        self.assertLessEqual({"serve.py", "report.py", "rules.py", "judge.py", "runlog.py", "search.py"}, names)
+        self.assertEqual({file.parent for file in files if file.name != "search.py"}, {serve.CODE})
+
+    def rebuild(self, during):
+        """Build the page where `during` runs in place of the report build. Return the calls for one more build."""
+        state = self.root
+        for name in ("report.html", "board-seen.json"):
+            (state / name).write_text("{}")
+
+        class Now:
+            def __init__(self, target, daemon):
+                self.start = target
+
+        with mock.patch.object(serve, "WATCH", [state / "board-seen.json", state / "runs.json"]), \
+             mock.patch.object(serve, "HERE", state), mock.patch.object(serve, "PAGE", state / "report.html"), \
+             mock.patch.object(serve, "ASIDE", state / "aside.html"), \
+             mock.patch.object(serve, "SALARY", state / "salary.html"), \
+             mock.patch.object(serve.runlog, "F", state / "runs.json"), \
+             mock.patch.object(serve.runlog, "LOCK", state / ".runs.lock"), \
+             mock.patch.object(serve.threading, "Thread", Now), \
+             mock.patch.object(serve.report, "main", side_effect=during), \
+             mock.patch.object(serve, "schedule_rebuild") as again:
+            serve.build_if_stale(force=True)
+            self.assertFalse(serve._build_lock.locked())
+        return again
+
+    def test_an_input_saved_during_a_build_starts_one_more_build(self):
+        def new_time(file):
+            later = file.stat().st_mtime_ns + 5 * 10**9
+            os.utime(file, ns=(later, later))
+
+        self.rebuild(lambda: new_time(self.root / "board-seen.json")).assert_called_once()
+        self.rebuild(lambda: serve.runlog.record("boards", True)).assert_called_once()
+        # The build records its own run. That record alone starts no build.
+        self.rebuild(lambda: serve.runlog.record("report", True)).assert_not_called()
+        self.rebuild(lambda: None).assert_not_called()
+
+    def test_a_closed_browser_connection_is_one_log_line(self):
+        server = serve.Server(("127.0.0.1", 0), serve.Handler)
+        self.addCleanup(server.server_close)
+
+        def logged(error):
+            with mock.patch.object(sys, "stderr", new_callable=__import__("io").StringIO) as log:
+                try:
+                    raise error
+                except Exception:
+                    server.handle_error(None, ("127.0.0.1", 50000))
+                return log.getvalue()
+
+        for error in (BrokenPipeError(32, "Broken pipe"), ConnectionResetError(54, "Connection reset by peer")):
+            text = logged(error)
+            self.assertEqual(len(text.splitlines()), 1)
+            self.assertIn(type(error).__name__, text)
+        self.assertIn("Traceback", logged(ValueError("a defect in the server")))
 
 
 class EmptySettingsTests(unittest.TestCase):

@@ -129,9 +129,15 @@ if ! step 2700 scan.py --slice >>"$STATE/board-slice.log" 2>>"$STATE/board-slice
   runlog boards --failure-since "$STARTED" || runlog boards --failed >>"$STATE/board-slice.err.log" 2>&1
 fi
 
+# The Chrome steps start Claude sessions. A login that ended is recorded here, once, with what to do.
+step 60 claude_login.py >>"$PUMP_LOG" 2>&1 || fail
+
 # Page reads use the signed-in Chrome profile.
 if on LINKEDIN_SCAN; then
-  step 1800 linkedin_scan.py >>"$STATE/linkedin.log" 2>&1 || fail
+  if ! step 1800 linkedin_scan.py >>"$STATE/linkedin.log" 2>&1; then
+    fail
+    runlog linkedin --failure-since "$STARTED" || runlog linkedin --failed >>"$STATE/linkedin.log" 2>&1
+  fi
 fi
 TODAY=$(TZ="$TIMEZONE" /bin/date +%F)
 step 2700 harvest.py >>"$STATE/harvest.log" 2>&1
@@ -155,13 +161,13 @@ esac
 
 if ! step 3600 verify.py --budget 3000 --bucket clean --bucket check --bucket level >>"$STATE/verify.log" 2>>"$STATE/verify.err.log"; then
   fail
-  runlog verification --failed >>"$STATE/verify.err.log" 2>&1
+  runlog verification --failure-since "$STARTED" || runlog verification --failed >>"$STATE/verify.err.log" 2>&1
 fi
 
 if on REPORTED_CHECK; then
   if ! step 2700 reported_check.py >>"$STATE/reported-check.log" 2>>"$STATE/reported-check.err.log"; then
     fail
-    runlog reported --failed >>"$STATE/reported-check.err.log" 2>&1
+    runlog reported --failure-since "$STARTED" || runlog reported --failed >>"$STATE/reported-check.err.log" 2>&1
   fi
 fi
 

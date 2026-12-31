@@ -44,6 +44,14 @@ class UnreadPage(ValueError):
     """A page-specific failure which must not disable the rest of a batch."""
 
 
+class IncompletePage(ValueError):
+    """Chrome read the page and it has no full posting. `source` holds what the page showed."""
+
+    def __init__(self, message, source):
+        super().__init__(message)
+        self.source = source
+
+
 def page_url(row):
     return posting_url(row.get('alt_url') or row['url'])
 
@@ -455,11 +463,19 @@ class Reader:
                         'loc': row.get('loc', ''), 'body': body}}
         linkedin_post = (same_posting and requested.hostname == 'www.linkedin.com'
                          and requested.path.startswith(('/posts/', '/feed/update/')))
-        if ((page.get('http_status') or 0) >= 400
-                or not value['readable'] or not value['title'].strip() or (len(body.strip()) < 600 and not linkedin_post)
-                or re.search(r'\[(?:content |page )?truncated\]', body, re.I)):
-            raise ValueError('Chrome did not expose a complete posting: '
+        if (page.get('http_status') or 0) >= 400:
+            # An error page is not a read of the posting. It does not count for the 3 reads.
+            raise ValueError(f"Chrome got HTTP {page['http_status']}: "
                              + (page['page_title'] or 'empty page') + '; retained for retry')
+        if (not value['readable'] or not value['title'].strip() or (len(body.strip()) < 600 and not linkedin_post)
+                or re.search(r'\[(?:content |page )?truncated\]', body, re.I)):
+            raise IncompletePage('Chrome did not expose a complete posting: '
+                                 + (page['page_title'] or 'empty page') + '; retained for retry',
+                                 {'input_type': 'evidence', 'access_status': 'live', 'reader': 'Connected Chrome',
+                                  'read_at': page['read_at'],
+                                  'job': {'url': url, 'company': row.get('company', ''),
+                                          'title': row.get('title') or page['page_title'],
+                                          'loc': row.get('loc', ''), 'body': body}})
         return {'input_type': 'evidence', 'access_status': 'live',
                 'reader': 'Connected Chrome',
                 'read_at': page['read_at'],

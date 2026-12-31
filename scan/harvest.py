@@ -167,6 +167,16 @@ def apply_url(page, own_host):
     return ''
 
 
+class CardsUnread(ValueError):
+    """Some cards of a listing were not read. `found` holds the links of the cards that were."""
+
+    def __init__(self, message, found, most):
+        super().__init__(message)
+        self.found = found
+        # 3 or more unread cards that are more than half of the listing fail the run.
+        self.most = most
+
+
 def cards(listing, own_host, pattern, folder, name):
     out = folder / f'{name}.json'
     if out.exists():
@@ -174,16 +184,22 @@ def cards(listing, own_host, pattern, folder, name):
     page = read(listing)
     details = list(dict.fromkeys(h for h, _ in links(page) if re.fullmatch(pattern, urlsplit(h).path)))
     found = []
+    unread = 0
     for detail in details:
         try:
             url = apply_url(read(detail), own_host)
         except ValueError as error:
             print(f'{name}: {detail} unread: {error}', flush=True)
+            unread += 1
             continue
         if url:
             found.append(posting_url(url))
         else:
             print(f'{name}: {detail} has no employer link', flush=True)
+    if unread:
+        # No checkpoint: a later run of the same day reads the listing again.
+        raise CardsUnread(f'{unread} of {len(details)} cards unread', found,
+                          unread >= 3 and unread * 2 > len(details))
     storage.write_json(out, found)
     print(f'{name}: {len(details)} cards, {len(found)} employer links', flush=True)
     return found
@@ -236,26 +252,37 @@ def main():
                 down = failed[-3:] == [number - 2, number - 1, number]
                 continue
             print(f'google {number}/{len(urls)}: {len(jobs)} links so far', flush=True)
+    unread = []
     for listing, host, pattern, name in LISTINGS:
         try:
             jobs += cards(listing, host, pattern, folder, name)
+        except CardsUnread as error:
+            print(f'{name} incomplete: {error}', flush=True)
+            jobs += error.found
+            if error.most:
+                unread.append(name)
         except (ValueError, Blocked, page_read.Unavailable) as error:
             print(f'{name} unavailable: {error}', flush=True)
+            unread.append(name)
     unique = list(dict.fromkeys(posting_url(u) for u in jobs))
     why = f'Google search incomplete: searches {", ".join(map(str, failed))} failed' if failed else ''
     if down:
         why += ', the later searches were not read'
+    if unread:
+        why += ('; ' if why else '') + 'listing pages not read: ' + ', '.join(unread)
     if failed and not blocked and not unique:
         runlog.record('google', False, why=why)
         return 1
     harvest = {'jobs': unique}
     if failed:
         harvest['failed_searches'] = failed
+    if unread:
+        harvest['failed_listings'] = unread
     storage.write_json(config.STATE / f'harvest-{today}.json', harvest)
     print(f'harvest-{today}.json: {len(unique)} unique URLs', flush=True)
     if blocked:
         return 3
-    if failed:
+    if failed or unread:
         runlog.record('google', False, why=why)
         return 4
     return 0

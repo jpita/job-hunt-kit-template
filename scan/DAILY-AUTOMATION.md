@@ -7,12 +7,13 @@ All state and output is in `me/scan/`.
 
 1. Private `me/sources/*.py`, then `scan_agent.py --snapshot` when the classify skill is present.
 2. `discover.py` and `scan.py --slice`. No browser.
-3. `linkedin_scan.py` if `LINKEDIN_SCAN` is on. It uses the signed-in Chrome profile.
-4. `harvest.py`: each query in `GOOGLE_QUERIES` × Lever, Greenhouse and Ashby, in the signed-in Chrome profile. One result page per query, never pagination. Listing cards in `LISTING_CARDS` run after Google.
-5. `google_scan.py`, `verify.py`, `reported_check.py` (if `REPORTED_CHECK`), then the posting review. Board APIs stay HTTP. Posting pages use the signed-in Chrome profile.
+3. `claude_login.py` reads `claude auth status` and records a `login` run.
+4. `linkedin_scan.py` if `LINKEDIN_SCAN` is on. It uses the signed-in Chrome profile.
+5. `harvest.py`: each query in `GOOGLE_QUERIES` × Lever, Greenhouse and Ashby, in the signed-in Chrome profile. One result page per query, never pagination. Listing cards in `LISTING_CARDS` run after Google.
+6. `google_scan.py`, `verify.py`, `reported_check.py` (if `REPORTED_CHECK`), then the posting review. Board APIs stay HTTP. Posting pages use the signed-in Chrome profile.
    - With the job-classify skill at `CLASSIFY_SKILL`: `scan_agent.py --since`.
    - Without it: `scan_agent.py review`.
-6. `report.py`, `notify.py`, the daily record, then `cleanup_work.py`.
+7. `report.py`, `notify.py`, the daily record, then `cleanup_work.py`.
 
 A few hours later `watchdog.py` shows a Mac notification if today's run is missing or failed. Rerun with `scan/daily-agent.sh`.
 
@@ -68,7 +69,10 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - Only a recorded tab is closed, and only while it shows a site that the session opened.
 - `scan/daily-agent.sh --check tabs` confirms that the run may list and close Chrome tabs. macOS asks for the Automation permission one time.
 - `python3 scan/chrome_tabs.py --stop-all` stops every recorded session and closes its tab.
-- A session that holds one page for 90 s with no result is replaced by a new one, at most 3 times in a step.
+- A session that holds one page for 90 s with no result is replaced by a new one, at most 3 times in a step. This also applies to the Google and LinkedIn session.
+- A failed Claude login stops the session at once with the reason `Claude is not logged in. Run \`claude auth login\` in a terminal.`
+- The link check stops when 12 rows in a row have a reason that ends a Chrome run: no login, a Claude limit, sessions that end at once, no browser, the wrong profile.
+- The pump log has the exit status of each Claude session.
 - A result is saved only for the page that the session had open. A late result of an earlier page is dropped.
 - A large page keeps its links first: the body is cut to 12000 characters before any link is cut. A cut page has `truncated` and `links_total`.
 - The session stops for a Claude limit only when Claude itself reports the error.
@@ -76,7 +80,8 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - Verify checks the rows with the oldest check first. It starts no new row after 3000 s. The rest come first in the next run.
 - A page that Chrome did not read keeps its earlier link result. The entry records the attempt in `tried`.
 - With no earlier result, the page is saved as unknown with the reason. It is never saved as a broken link.
-- Verify records a failed run when more than half of its rows were unread.
+- Verify records a failed run when 3 or more rows have no result and they are more than half. The step then fails.
+- A row whose page Chrome did not read is saved with the reason, also on a board with no API.
 - The posting review starts no new review after 3000 s. One review has 330 s.
 - The daily scan job runs at standard priority. At background priority the save of one review takes 4 times as long (3.9 s and 16.3 s, measured 28-12-2026). An agent installed before that date keeps background priority until `scan/install-launchd.sh` is run again.
 - Session log: `me/scan/chrome-pump.log`. One trace per session: `me/scan/chrome-pump-*.jsonl`, kept 7 days.
@@ -86,6 +91,7 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - `me/scan/google-harvest/<start-seconds>/<n>.json`, one per query. A page with no job link is not saved.
 - A rerun on the same day reads only the missing pages.
 - `me/scan/harvest-YYYY-MM-DD.json` holds the links of every saved page. `failed_searches` lists the queries that failed.
+- A listing with unread cards saves no checkpoint and keeps its read links. With 3 or more unread cards that are more than half, `failed_listings` names it and the Google run is recorded as failed (exit 4).
 - One failed query does not stop the others. Three failed queries in a row stop the reading.
 - Exit 4: saved but incomplete. `google_scan.py` judges the links and the Google run is recorded as failed.
 - Exit 3: Google blocked. `google_scan.py --all-known` judges the saved links, then the open known jobs, oldest check first.
@@ -98,12 +104,30 @@ A few hours later `watchdog.py` shows a Mac notification if today's run is missi
 - A board link missing from its board is closed, also when the same title is live under another link. `moved_to` names that link.
 - A closed link check stays until a later check reads the job as live. A live check expires after 7 days.
 - `scan.py --slice` also reads boards not read for over 7 days. It starts no new board after 2100 s.
+- A link that the board still lists, with a title outside the role filter, is closed with `still_listed` and `title_outside_role_filter`.
+- `me/scan/boards-gone.json` has the first day each board answered 404. A board that answers 404 again 7 or more days later has its open jobs closed with `board answers 404 since <date>`. A job opens again when the board answers and lists it.
+- A Google job that closed keeps its place, pay and other link.
+- `me/scan/runs.json` keeps the last 400 runs of each kind, and the last 20 `report` runs.
 - The posting review also queues every open, unmarked job with no saved review.
-- Jobs with no review go first, newest first. Every fourth review goes to the job that waited longest. A conflicting review is saved as Worth a glance.
+- Queue order: jobs that no rule excludes, then jobs not from an aggregator, then jobs with no saved review, then jobs with fewer page reads, then open jobs. In each group, newest first.
+- Every fourth review goes to the job that waited longest. A conflicting review is saved as Worth a glance.
 
 ## Failed steps
 
+- A Claude login that ended fails the daily run. The health banner shows `Claude login` first. A login that ends in under 3 days is a warning.
+- `scan/daily-agent.sh --check login` reads the login state.
+- The board scan fails when fewer than half of its boards answered. A day with no board due does not fail.
+- The reported job check fails when the read of 3 or more jobs raised an error and they are more than half.
+- A page that answers with an HTTP error does not count for the 3 reads.
+- A step that failed keeps the reason that the step recorded.
+- The LinkedIn run record is in English.
 - LinkedIn fails when a search or the feed fails, or when it finds under half of the best run of the last 7 days.
-- The posting review fails on an error, a paused provider, or 3 or more failed reviews that outnumber the finished ones. A backlog alone does not fail the daily run.
+- The posting review fails on an error, a paused provider, or 3 or more failed reviews that outnumber the finished ones. A backlog alone does not fail the daily run. `scan_agent.py review` uses the same rule.
 - The health banner and the failure notification list every source that recorded a run. More than 50 jobs waiting for review is a warning.
 - The run lock holds the process id and when that process started.
+
+## Report server
+
+- `serve.py` starts itself again when one of its code files or `me/search.py` changed. It waits until the newest change is 2 s old and every changed file compiles.
+- An input saved during a report build starts one more build.
+- A browser that closed the connection is one line in `serve.err.log`.

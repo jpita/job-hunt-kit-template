@@ -384,7 +384,7 @@ STATE_LIST = re.compile(
 HARD = [
     ("US persons only", re.compile(r"u\.?s\.?\s+persons?|citizens? or lawful permanent|green card holder", re.I)),
     ("US work authorization", re.compile(r"authoriz(ed|ation) to work in the (united states|u\.?s)", re.I)),
-    ("security clearance", re.compile(r"security clearance|ITAR|critical infrastructure protection", re.I)),
+    ("security clearance", re.compile(r"security clearance|\bITAR\b|critical infrastructure protection", re.I)),
     ("US only", re.compile(r"\bUS[- ]only\b|\bU\.S\. only\b|must (be located|reside) in the (united states|us)\b", re.I)),
     ("US-only remote", re.compile(
         r"\bwork(?:ing)?\s+from\s+anywhere(?:\s+you\s+like)?\s+in\s+"
@@ -421,8 +421,10 @@ def strip_greenhouse(content):
 # the range has to come out of the body text when it is there at all.
 _CUR = r"(?:\$|US\$|USD|R\$|BRL|€|EUR|£|GBP|CA\$|CAD|A\$)"
 _AMT = r"\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{2})?|\d{2,3}(?:[.,]\d)?\s?[kK]\b|\d{4,7}"
+# "$150-180k": the first figure takes the k of the second.
+_AMT_SHORT = r"\d{2,3}(?=\s?(?:-|\u2013|\u2014)\s?(?:" + _CUR + r")?\s?\d{2,3}(?:[.,]\d)?\s?[kK]\b)"
 SALARY_RANGE = re.compile(
-    r"(" + _CUR + r")\s?(" + _AMT + r")"
+    r"(" + _CUR + r")\s?(" + _AMT + r"|" + _AMT_SHORT + r")"
     r"(?:"
     # a dash or "to" may drop the second symbol
     r"\s?(?:-|\u2013|\u2014)\s?(" + _CUR + r")?\s?"
@@ -450,6 +452,8 @@ def salary(structured="", body=""):
     m = SALARY_RANGE.search(text)
     if m:
         cur, lo = m.group(1), m.group(2)
+        if re.fullmatch(r"\d{2,3}", lo):
+            lo += m.group(6)[-1]
         cur2 = m.group(3) or m.group(4) or m.group(5) or cur
         out = f"{cur}{lo} - {cur2}{m.group(6)}"
     else:

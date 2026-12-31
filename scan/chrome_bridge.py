@@ -37,6 +37,8 @@ MODE = 'JOBKIT_CHROME_MODE'
 # A dispatched page must answer within this many seconds.
 TIMEOUT = 120
 _OWNED = None
+# The Google or LinkedIn session that connected() opened in this process.
+_FOUND = None
 _RESTARTED = 0
 _LOCK = threading.Lock()
 # The Claude session must ask for work at least this often.
@@ -53,6 +55,12 @@ NO_PAGE = 'The Chrome session did not return a page it was sent to.'
 NO_CALLS = 'The Chrome session stopped asking for pages.'
 NO_REPLY = 'The connected Chrome session did not return the page within 120 seconds.'
 GONE = 'The Chrome session was replaced.'
+# chrome_pump.sh writes this one. Keep the two texts the same.
+QUICK_END = 'Claude in Chrome sessions keep ending at once'
+NO_LOGIN = 'Claude is not logged in. Run `claude auth login` in a terminal.'
+LIMIT = 'Claude hit a usage limit'
+# With one of these, no new session can read a page in this run.
+LOST = (QUICK_END, NO_LOGIN, LIMIT, 'BROWSER-MISSING', 'WRONG-PROFILE')
 SHOT = 'SCREENSHOT'
 SHOT_HEADER = 'X-Jobkit-Screenshot'
 # Pause before any page load, and before a load on a site read recently.
@@ -68,6 +76,11 @@ CHALLENGE_BODY = re.compile(r'verify (?:that )?you are human|our systems have de
 
 class Unavailable(RuntimeError):
     """The Chrome session could not provide fresh browser evidence."""
+
+
+def lost(reason):
+    """True when the reason says that Claude or Chrome cannot go on in this run."""
+    return any(text in (reason or '') for text in LOST)
 
 
 def enabled():
@@ -202,11 +215,28 @@ def connected():
         else:
             yield
             return
-    session = _launch(True)
+    global _FOUND
+    _FOUND = _launch(True)
     try:
         yield
     finally:
-        _halt(session)
+        session, _FOUND = _FOUND, None
+        if session is not None:
+            _halt(session)
+
+
+def keep_discovery():
+    """Replace the Google or LinkedIn session after a page that gave no result, so the next page is read."""
+    global _FOUND, _RESTARTED
+    with _LOCK:
+        if _FOUND is None or _RESTARTED >= RESTARTS or not stalled(_FOUND['directory']):
+            return
+        session, _FOUND = _FOUND, None
+        _RESTARTED += 1
+        print(f'Chrome session stalled. Starting a new one ({_RESTARTED} of {RESTARTS}).',
+              file=sys.stderr, flush=True)
+        _halt(session, RESTART_GRACE)
+        _FOUND = _launch(True)
 
 
 def _age(path):
@@ -244,6 +274,7 @@ def read(url):
     fixture = os.environ.get('JOBKIT_PAGE_FIXTURE')
     if fixture:
         return _fixture_page(fixture, url)
+    keep_discovery()
     if not enabled():
         ensure_pages()
     path = Path(os.environ[DIRECTORY])
@@ -262,7 +293,7 @@ def read(url):
         if response.exists():
             return json.loads(response.read_text())
         if stopped.exists():
-            raise Unavailable(stopped.read_text())
+            raise Unavailable(stopped.read_text().strip())
         if not path.is_dir():
             raise Unavailable(GONE)
         sent = _age(dispatched)
@@ -1049,7 +1080,9 @@ def session_result(trace_path, directory):
         # Only a failed session is a Claude limit. A normal report can quote a site that says "rate limit".
         elif event.get('is_error') and (event.get('api_error_status') == 429
                                         or re.search(r'hit your .*limit|usage limit', result, re.I)):
-            reason = f'Claude hit a usage limit: {result[:120]}'
+            reason = f'{LIMIT}: {result[:120]}'
+        elif event.get('is_error') and re.match(r'Failed to authenticate|Not logged in|Invalid API key', result, re.I):
+            reason = f'{NO_LOGIN} Claude said: {result[:120]}'
         if reason:
             try:
                 storage.write_text(Path(directory) / 'stopped', reason + '\n')

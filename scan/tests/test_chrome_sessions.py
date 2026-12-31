@@ -857,6 +857,42 @@ class StalledSessionTests(Profile):
         self.assertEqual(seen[0], str(launched[0]))
         self.assertEqual(seen[-1], str(launched[-1]))
 
+    def test_a_google_or_linkedin_session_is_replaced_after_a_page_with_no_result(self):
+        first = self.folder()
+        (first / 'stopped').write_text(chrome_bridge.NO_REPLY)
+        halted, launched = [], []
+
+        def launch(discovery):
+            directory = self.root / f'found-{len(launched)}'
+            directory.mkdir()
+            launched.append((directory, discovery))
+            os.environ[chrome_bridge.DIRECTORY] = str(directory)
+            os.environ[chrome_bridge.MODE] = 'discovery'
+            return {'directory': directory}
+
+        env = mock.patch.dict(os.environ, {chrome_bridge.DIRECTORY: str(first), chrome_bridge.MODE: 'discovery'})
+        env.start()
+        self.addCleanup(env.stop)
+        for name, value in (('_FOUND', {'directory': first}), ('_RESTARTED', 0), ('_launch', launch),
+                            ('_halt', lambda session, grace=None: halted.append((session['directory'], grace)))):
+            patch = mock.patch.object(chrome_bridge, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop('JOBKIT_PAGE_FIXTURE', None)
+        with mock.patch.object(sys, 'stderr', io.StringIO()):
+            chrome_bridge.keep_discovery()
+            chrome_bridge.keep_discovery()
+        self.assertEqual(halted, [(first, chrome_bridge.RESTART_GRACE)])
+        self.assertEqual(launched, [(self.root / 'found-0', True)])
+        self.assertEqual(os.environ[chrome_bridge.DIRECTORY], str(launched[0][0]))
+        # A reason that ends the run starts no new session.
+        (launched[0][0] / 'stopped').write_text(chrome_bridge.NO_LOGIN)
+        chrome_bridge.keep_discovery()
+        self.assertEqual(len(launched), 1)
+        with self.assertRaises(chrome_bridge.Unavailable) as failure:
+            chrome_bridge.read('https://www.google.com/search?q=qa')
+        self.assertEqual(str(failure.exception), chrome_bridge.NO_LOGIN)
+
     def test_a_healthy_session_is_kept(self):
         directory = self.folder()
         env = mock.patch.dict(os.environ, {chrome_bridge.DIRECTORY: str(directory), chrome_bridge.MODE: 'pages'})
@@ -965,6 +1001,45 @@ class ScriptTests(unittest.TestCase):
         report = 'Processed 40 pages.\nOne page returned a rate limit error (HTTP 429). usage limit text on a page.'
         self.assertEqual(self.result(result=report, is_error=False), (report + '\n', None))
         self.assertEqual(self.result(result='WRONG-PROFILE', is_error=False)[1], 'WRONG-PROFILE\n')
+
+    def test_a_failed_login_stops_the_pump_and_says_how_to_log_in(self):
+        expired = ('Failed to authenticate: this login reached its time limit and cannot be renewed. '
+                   'Run `claude auth login` to sign in again')
+        said, stopped = self.result(result=expired, is_error=True, api_error_status=None, terminal_reason='api_error')
+        self.assertEqual(said.strip(), expired)
+        self.assertTrue(stopped.startswith(chrome_bridge.NO_LOGIN))
+        self.assertIn('claude auth login', chrome_bridge.NO_LOGIN)
+        self.assertTrue(chrome_bridge.lost(stopped))
+        page = 'Read 3 pages. One page said: Failed to authenticate.'
+        self.assertEqual(self.result(result=page, is_error=False)[1], None)
+
+    def test_the_stop_reasons_that_end_a_run_are_known(self):
+        text = (SCAN / 'chrome_pump.sh').read_text()
+        self.assertIn(f'echo "{chrome_bridge.QUICK_END}; see $LOG" >"$DIR/stopped"', text)
+        for reason in (chrome_bridge.QUICK_END + '; see chrome-pump.log\n', 'WRONG-PROFILE\n', 'BROWSER-MISSING',
+                       chrome_bridge.LIMIT + ': resets 11am', chrome_bridge.NO_LOGIN):
+            self.assertTrue(chrome_bridge.lost(reason), reason)
+        for reason in (chrome_bridge.NO_REPLY, chrome_bridge.NO_PAGE, '', None):
+            self.assertFalse(chrome_bridge.lost(reason), reason)
+
+    def test_a_stop_reason_is_read_without_its_line_break(self):
+        directory = pathlib.Path(tempfile.mkdtemp(prefix='jobkit-stopped-'))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        (directory / 'stopped').write_text(chrome_bridge.QUICK_END + '; see chrome-pump.log\n')
+        with mock.patch.dict(os.environ, {chrome_bridge.DIRECTORY: str(directory), chrome_bridge.MODE: 'pages'}), \
+                self.assertRaises(chrome_bridge.Unavailable) as failure:
+            os.environ.pop('JOBKIT_PAGE_FIXTURE', None)
+            chrome_bridge.read('https://jobs.example/p/1')
+        self.assertEqual(str(failure.exception), chrome_bridge.QUICK_END + '; see chrome-pump.log')
+
+    def test_the_pump_logs_the_exit_status_of_the_claude_session(self):
+        text = (SCAN / 'chrome_pump.sh').read_text()
+        session = text.partition('session() {')[2].partition('\n}')[0]
+        self.assertIn('local status=${PIPESTATUS[0]}', session)
+        self.assertLess(session.index('PIPESTATUS'), session.index('--result'))
+        self.assertTrue(session.rstrip().endswith('return "$status"'))
+        self.assertIn('session "$@"\n    status=$?\n', text)
+        self.assertIn('session end, exit $status"', text)
 
     def test_the_pump_starts_chrome_and_reads_the_result_of_its_own_session(self):
         text = (SCAN / 'chrome_pump.sh').read_text()
