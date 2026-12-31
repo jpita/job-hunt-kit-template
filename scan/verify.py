@@ -257,6 +257,11 @@ def oldest_first(rows, saved):
     return sorted(rows, key=last_attempt)
 
 
+# One row can need several page loads, and each one waits behind the pages of the other workers.
+# Measured on 31 Dec 2026: 16 to 25 s for each page with 4 workers, so 64 to 100 s for one load of a row.
+ROW_SECONDS = 300
+
+
 # This many rows in a row with no Chrome session end the link check. The rest wait for the next run.
 CHROME_GONE_ROWS = 12
 
@@ -292,7 +297,7 @@ def check_rows(rows, stop_at=None):
     with ExitStack() as stack:
         workers = min(4, len(rows))
         for _ in range(workers):
-            available.put(stack.enter_context(LinkWorker(Path(__file__).resolve(),
+            available.put(stack.enter_context(LinkWorker(Path(__file__).resolve(), seconds=ROW_SECONDS,
                                                          prepare=chrome_bridge.keep_pages)))
         executor = stack.enter_context(cf.ThreadPoolExecutor(workers))
         pending = {executor.submit(read, row): row for row in rows[:workers]}
