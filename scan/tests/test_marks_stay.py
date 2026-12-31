@@ -1,7 +1,11 @@
 """A job that you marked must not come back."""
 import base64
+import contextlib
+import io
 import json
 import pathlib
+import pickle
+import re
 import shutil
 import subprocess
 import threading
@@ -10,7 +14,9 @@ import unittest
 from http.client import HTTPConnection
 from unittest import mock
 
-from test_report_holes import HolesCase, listing, marks, report, serve
+from test_report_holes import HolesCase, listing, marks, report, rule_reports, serve
+
+WATCHED = list(serve.WATCH)
 
 NODE = shutil.which("node")
 UUID = "403b3f43-a48d-4e5b-b22f-521fabd98a0e"
@@ -35,7 +41,7 @@ const document={body:{dataset:{built:String(input.built)}},createElement:element
  querySelector:()=>element(),querySelectorAll:s=>s==='.job'?rows:[],
  addEventListener:(n,f)=>(events[n]=events[n]||[]).push(f)};
 const window={addEventListener:(n,f)=>{wins[n]=f}};
-const says=[];const say=m=>says.push(m);
+const says=[];let undo;const say=(m,bad,back)=>{says.push(m);undo=back};
 const live=true,applyFilter=()=>{},saveView=()=>{},bumpCount=()=>{},location={reload(){}};
 const setTimeout=(f,ms)=>{timers.push({f,ms});return timers.length},clearTimeout=()=>{},setInterval=()=>{};
 const fetch=(path,o)=>new Promise((yes,no)=>sent.push({body:JSON.parse(o.body),
@@ -122,6 +128,18 @@ class PageTests(unittest.TestCase):
             await settle();sent[0].ok(2000);await settle();sent[1].ok(2001);await settle();log.push(states())""", rows)
         self.assertEqual(out["log"], [["applied", ""]])
         self.assertEqual(json.loads(out["disk"]["mark:" + self.URL])["state"], "")
+
+    def test_undo_shows_the_job_again_and_saves_that(self):
+        out = self.run_page("click(0,'wont');await settle();sent[0].ok(5);await settle();log.push(hidden());"
+                            "undo();await settle();log.push(hidden(),states(),sent[1].body.context.state);"
+                            "sent[1].ok(9);await settle();log.push(hidden(),!!undo)")
+        self.assertEqual(out["log"], [[True], [False], ["wont", ""], "wont", [False], False])
+
+    def test_undo_works_after_another_tab_dropped_the_saved_mark(self):
+        out = self.run_page("click(0,'wont');await settle();sent[0].ok(5);await settle();"
+                            f"wins.storage({{key:'mark:{self.URL}',newValue:null}});"
+                            "undo();await settle();log.push(hidden(),states())")
+        self.assertEqual(out["log"], [[False], ["wont", ""]])
 
     def test_a_mark_in_another_tab_hides_the_job_here(self):
         out = self.run_page("wins.storage({key:'mark:'+rows[0].dataset.jobUrl,newValue:"
@@ -274,29 +292,119 @@ class SaveTests(HolesCase):
         self.assertEqual(status, 500)
 
 
+class ClickTests(HolesCase):
+    """A click saves the mark and moves the job. The next page load needs no build."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("OUT", "OUT_NO", "OUT_SALARY", "ROWS"):
+            self.patch(report, name, self.root / f"{name}.html")
+        for name, file in (("PAGE", report.OUT), ("ASIDE", report.OUT_NO), ("SALARY", report.OUT_SALARY),
+                           ("ROWS", report.ROWS), ("WATCH", [self.board, self.google])):
+            self.patch(serve, name, file)
+        self.patch(serve, "_pages", {})
+        self.patch(report.runlog, "record", mock.Mock())
+        text = {"title": "SDET", "loc": "Remote", "body": "The same long text of one posting."}
+        report.bodies.load.return_value = {
+            "https://a.example/1": text, "https://b.example/9": text,
+            "https://c.example/3": dict(text, loc="Berlin")}
+        self.write_board({
+            "https://a.example/1": listing(title="SDET"),
+            "https://b.example/9": listing(title="SDET"),
+            "https://c.example/3": listing(title="SDET", check=["Location unclear"]),
+            "https://a.example/4": listing(title="QA Lead"),
+            "https://a.example/5": listing(title="QA Lead", company="other", blocked=["US only"]),
+            "https://boards.greenhouse.io/x/jobs/600": listing(title="QA Engineer", company="x"),
+            "https://a.example/careers?gh_jid=600": listing(title="QA Engineer II", company="x"),
+            "https://a.example/7": listing(title="Tester", company="gone", closed="2026-12-01")})
+        self.urls = list(json.loads(self.board.read_text()))
+        out = contextlib.redirect_stdout(io.StringIO())
+        out.__enter__()
+        self.addCleanup(out.__exit__, None, None, None)
+        report.main()
+        self.patch(serve, "build_report", mock.Mock(side_effect=AssertionError("a click started a build")))
+
+    def place(self, url):
+        """The page and the section that show this job."""
+        found = []
+        for which in (serve.PAGE, serve.ASIDE):
+            for section in serve.page(which).decode().split('<details id="')[1:]:
+                if f'data-job-url="{url}"' in section:
+                    found.append((which.name, section[:section.index('"')]))
+        return found
+
+    def click(self, url, state):
+        row = next(r for r in report.load(dashboard=True) if report.job_identity(r["url"]) == report.job_identity(url))
+        serve.set_mark(url, state=state, context=dict(
+            company=row["company"], title=row["title"], state=row["state"], urls=[url]))
+
+    def test_a_marked_job_moves_and_a_reopened_job_goes_back(self):
+        url = "https://a.example/4"
+        before = self.place(url)
+        self.assertEqual(before, [("OUT.html", "clean")])
+        for state in ("wont", "applied"):
+            self.click(url, state)
+            self.assertEqual(self.place(url), [("OUT_NO.html", "handled")])
+            self.click(url, "")
+            self.assertEqual(self.place(url), before)
+
+    def test_a_job_that_was_marked_before_the_build_can_be_reopened(self):
+        url = "https://a.example/4"
+        before = self.place(url)
+        self.click(url, "wont")
+        with mock.patch.object(serve, "build_report", report.main):
+            serve.build_report()
+        self.assertEqual(self.place(url), [("OUT_NO.html", "handled")])
+        self.click(url, "")
+        self.assertEqual(self.place(url), before)
+
+    def test_every_click_gives_the_lists_of_a_full_build(self):
+        first = pickle.loads(report.ROWS.read_bytes())
+        for url in self.urls:
+            for states in (("wont",), ("applied",), ("wont", ""), ("applied", ""), ("applied", "wont")):
+                marks.F.unlink(missing_ok=True)
+                for state in states:
+                    self.click(url, state)
+                quick = report.current_rows(first, marks.read(), [])
+                full = report.load(dashboard=True)
+                self.assertEqual(*[sorted((report.job_identity(r["url"]), r["bucket"], r["state"],
+                                           bool(r.get("application_warning"))) for r in rows)
+                                   for rows in (quick, full)], (url, states))
+
+    def test_a_reported_job_moves_without_a_build(self):
+        url = "https://a.example/4"
+        before = self.place(url)
+        rule_reports.load.return_value = [dict(url=url, note="hiring in India only", open=True)]
+        serve._pages.clear()
+        self.assertEqual(self.place(url), [("OUT.html", "reported")])
+        self.assertIn("hiring in India only", serve.page(serve.PAGE).decode())
+        rule_reports.load.return_value = []
+        serve._pages.clear()
+        self.assertEqual(self.place(url), before)
+
+    def test_the_page_is_newer_than_the_marks_on_it(self):
+        self.click("https://a.example/4", "wont")
+        built = int(re.search(r'data-built="(\d+)"', serve.page(serve.PAGE).decode())[1])
+        self.assertGreaterEqual(built, marks.F.stat().st_mtime_ns // 10**6)
+
+    def test_an_unreadable_file_gives_the_last_built_page(self):
+        serve.ROWS.write_bytes(b"damaged")
+        with mock.patch.object(serve.traceback, "print_exc"):
+            self.assertEqual(serve.page(serve.PAGE), serve.PAGE.read_bytes())
+
+    def test_the_files_of_your_clicks_start_no_build(self):
+        names = {f.name for f in WATCHED}
+        self.assertFalse(names & {"feedback.json", "rule-reports.json"})
+        self.assertIn("board-seen.json", names)
+
+
 class BuildTests(HolesCase):
     def setUp(self):
         super().setUp()
-        for name in ("OUT", "OUT_NO", "OUT_SALARY"):
+        for name in ("OUT", "OUT_NO", "OUT_SALARY", "ROWS"):
             patch = mock.patch.object(report, name, self.root / f"{name}.html")
             patch.start()
             self.addCleanup(patch.stop)
-
-    def test_a_page_built_while_a_mark_was_saved_counts_as_old(self):
-        real = report.load
-
-        def load(**options):
-            rows = real(**options)
-            time.sleep(0.02)
-            marks.set_fields("https://a.example/1", state="wont")
-            return rows
-
-        with mock.patch.object(report, "load", load), mock.patch.object(report.runlog, "record"):
-            report.main()
-        self.assertLess(report.OUT.stat().st_mtime_ns, marks.F.stat().st_mtime_ns)
-        with mock.patch.object(report.runlog, "record"):
-            report.main()
-        self.assertGreater(report.OUT.stat().st_mtime_ns, marks.F.stat().st_mtime_ns)
 
     def test_marks_that_cannot_be_read_stop_the_build(self):
         report.OUT.write_text("the last good page")
