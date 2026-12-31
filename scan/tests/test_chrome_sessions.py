@@ -410,6 +410,20 @@ class AskAheadTests(unittest.TestCase):
         self.assertEqual(chrome_bridge.read(self.NEXT)['body'], 'page')
         self.assertLess(time.monotonic() - started, 1)
 
+    def test_a_second_try_loads_the_page_again_and_not_the_saved_failure(self):
+        path = self.session()
+        chrome_bridge.ask(self.NEXT)
+        queue = chrome_bridge.Queue(path)
+        item = queue.take()[1]
+        queue.answer(item['id'], {'id': item['id'], 'url': self.NEXT, 'error': 'timed out'})
+        chrome_bridge.read_again(self.NEXT)
+        self.assertTrue(chrome_bridge.ask(self.NEXT))
+        queue = chrome_bridge.Queue(path)
+        item = queue.take()[1]
+        self.assertEqual(item['url'], self.NEXT)
+        queue.answer(item['id'], {'id': item['id'], 'url': self.NEXT, 'resolved_url': self.NEXT, 'body': 'page'})
+        self.assertEqual(chrome_bridge.read(self.NEXT)['body'], 'page')
+
 
 class QueueTests(unittest.TestCase):
     def queue(self, url='https://jobs.lever.co/example/1'):

@@ -62,6 +62,11 @@ def ask_ahead(row):
     return chrome_bridge.ask(page_url(row))
 
 
+def read_again(row):
+    """Load the posting page of a job once more at its next read."""
+    chrome_bridge.read_again(page_url(row))
+
+
 def ask_shot(row):
     """Queue one screenshot of the posting page of a job whose review failed."""
     return chrome_bridge.ask_shot(page_url(row))

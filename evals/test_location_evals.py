@@ -58,11 +58,13 @@ sys.path.insert(0, str(ROOT / "scan"))
 import bodies
 import browser_reader
 import marks
+import places
 import report
 import review_decisions
 import rule_reports
 import runlog
 import scan_agent as agent
+import scan_review
 import scan_agent_state as state
 import verify
 
@@ -129,7 +131,7 @@ class LocationEvals(unittest.TestCase):
                 mock.patch.object(agent, "classify", side_effect=classify or self.undecided), \
                 mock.patch.dict(os.environ, {"JOBKIT_REVIEW_MODE": "agent"}), \
                 contextlib.redirect_stdout(io.StringIO()):
-            agent.run(self.before, use_browser=True)
+            self.result = agent.run(self.before, use_browser=True)
         return times
 
     def sections(self):
@@ -196,6 +198,33 @@ class LocationEvals(unittest.TestCase):
         row = next(row for row in report.load(dashboard=True, salary=False) if row["url"] == never["url"])
         self.assertIn("could not read this posting", row["agent_pending_reason"])
 
+    def test_a_second_try_replaces_the_first_one_in_the_counts_and_the_failure_list(self):
+        late, never = PAGES[0], PAGES[1]
+        self.found(late, never)
+
+        def read(url, time):
+            if url == never["url"] or time == 1:
+                raise browser_reader.UnreadPage("Chrome could not read this posting")
+            return late["page"]
+        with mock.patch.object(browser_reader, "read_again") as again:
+            self.review([late, never], read)
+        self.assertEqual({call.args[0]["url"] for call in again.call_args_list}, {late["url"], never["url"]})
+        result = self.result
+        self.assertEqual((result["reviewed"], result["failed"], result["pending"]), (1, 1, 1))
+        self.assertEqual(len(list(self.before.parent.glob("**/failure.json"))), 1)
+
+    def test_a_review_that_had_the_rules_at_its_page_read_is_not_settled_again_from_saved_text(self):
+        case = PAGES[0]
+        self.found(case)
+        self.review([case])
+        store = review_decisions.load()
+        saved = store[review_decisions.identity(case["url"])]
+        self.assertEqual(saved["place_rules"], places.VERSION)
+        saved.update(bucket="check", location_eligible="unclear")
+        review_decisions.F.write_text(json.dumps(store))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(scan_review.settle_saved(self.shared, self.before.parent / "copy"), [])
+
     def test_a_page_with_no_posting_on_it_waits_for_a_person_and_is_never_location_unclear(self):
         case = PAGES[0]
         self.found(case)
@@ -205,6 +234,16 @@ class LocationEvals(unittest.TestCase):
         for _ in range(agent.READ_TRIES):
             self.review([case], classify=partial)
             self.assertEqual(self.sections()[case["url"]], "awaiting")
+
+    def test_a_bot_check_is_never_kept_as_the_text_of_a_job(self):
+        case = PAGES[0]
+        self.found(case)
+        cache = bodies.load()
+        bodies.put(cache, case["url"], dict(url=case["url"], title="Just a moment...", loc="", country="",
+                                            body="Verify you are human by completing the action below."))
+        bodies.save(cache)
+        self.review([case])
+        self.assertIn(case["title"], bodies.load()[case["url"]]["body"])
 
     def test_an_on_list_place_never_hides_a_restriction_the_posting_states(self):
         base = next(case for case in PAGES if case["id"] == "newsweek")

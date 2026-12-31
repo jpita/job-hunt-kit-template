@@ -273,7 +273,8 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
     if bucket != 'closed':
         store = review_decisions.load()
         cache = bodies.load()
-        scan_text = {key for key in aliases if ((cache.get(key) or {}).get('body') or '').strip()}
+        scan_text = {key for key in aliases if ((cache.get(key) or {}).get('body') or '').strip()
+                     and not places.walled(cache[key].get('title'), cache[key].get('body'))}
         scanned = {review_decisions.fingerprint(bodies.as_job(key, cache[key])) for key in scan_text}
         for key in aliases:
             reviewed_job = {**job, 'url':key}
@@ -282,7 +283,8 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
                 scan_fingerprints=sorted(scanned - {reviewed})[-review_decisions.KEPT:],
                 bucket=bucket, hard=[], soft=soft, geography_policy=GEOGRAPHY_POLICY,
                 luna_review_version=review_version, date=today, **{k:v for k,v in decision.items() if k != 'bucket'})
-            if key not in scan_text:
+            if (key not in scan_text and not places.walled(job.get('title'), job.get('body'))
+                    and not decision.get('reason', '').startswith(scan_agent.NO_FULL_POSTING)):
                 bodies.put(cache, key, reviewed_job)
         storage.write_json(review_decisions.F, store, indent=1)
         if aliases - scan_text:
@@ -333,7 +335,8 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
 def settle_saved(shared, backup):
     """Apply the fixed place rules to the reviews already saved, with no model call and one write per file.
 
-    Only reviews that read the posting page count. A job that you marked or reported, or that is closed, stays as it is.
+    Only reviews that read the posting page before these rules existed count: a later one had the rules on the
+    page itself, which can say more than the saved text. A job that you marked or reported, or that is closed, stays as it is.
     Returns [(url, old bucket, new bucket, reason)].
     """
     store, cache = review_decisions.load(), bodies.load()
@@ -347,7 +350,8 @@ def settle_saved(shared, backup):
         key = review_decisions.identity(row['url'])
         saved = store.get(key) or {}
         if (row.get('state') in ('applied', 'wont') or row.get('reported') or row.get('closed') or not review_decisions.page_was_read(saved)
-                or saved.get('access_status') != 'live' or saved.get('reason', '').startswith(scan_agent.NO_FULL_POSTING)):
+                or saved.get('access_status') != 'live' or saved.get('place_rules') == places.VERSION
+                or saved.get('reason', '').startswith(scan_agent.NO_FULL_POSTING)):
             continue
         body = cache.get(row['url']) or {}
         job = dict(bodies.as_job(row['url'], body), title=row.get('title') or body.get('title') or '')
@@ -363,6 +367,7 @@ def settle_saved(shared, backup):
             continue
         if new is saved:
             continue
+        new['place_rules'] = places.VERSION
         bucket, reason = new['bucket'], f'{NAME}: {new["reason"]}'
         soft = [review_decisions.PREFIX + bucket, reason]
         store[key] = dict(new, soft=soft, hard=[])

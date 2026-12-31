@@ -485,9 +485,11 @@ def salary(structured="", body=""):
 
 REMOTE_WORD = r'remote|remotely|remot[oa]s?|home[ -]office|teletrabalho|teletrabajo|[àa] dist[aâ]nc(?:e|ia)'
 OFFICE_WORD = r'hybrid|h[íi]brid[oa]|on[- ]?site|presencial|in[- ]office|in[- ]person'
+# In a location field these words mean remote work too. In a title or a text they can mean something else.
+REMOTE_PLACE = REMOTE_WORD + r'|work(?:ing)? (?:from|at) home|home[- ]based|wfh|distributed|virtual(?:ly)?|telecommut\w*|telework\w*'
 # Words in a location field that name no place.
 _NO_PLACE = re.compile(
-    r'\b(?:' + REMOTE_WORD + '|' + OFFICE_WORD + r'|fully|role|position|office|offices|headquarters|hq|multiple|various|several|any'
+    r'\b(?:' + REMOTE_PLACE + '|' + OFFICE_WORD + r'|international|see (?:below|above)|working hours|schedule|and|or|the|in|fully|role|position|office|offices|headquarters|hq|multiple|various|several|any'
     r'|other|locations?|flexible|to be determined|tbd|n/?a|not specified|unspecified|see description|full[- ]time|part[- ]time)\b|\d+', re.I)
 
 
@@ -500,6 +502,18 @@ HIRES_IN = re.compile(
     r"\b(?:hir(?:e|es|ing)|candidates?|applicants?|remote(?:ly)?|work(?:ing)? (?:from|in)|based|located|location|reside|residing|"
     r"living|open to|eligible|employ|contractors?|contrata\w*|candidat[oa]s?|vagas?|localiza\w+)\b[^.!?\n]{0,60}$", re.I)
 HIRED_THERE = re.compile(r"^[^.!?\n]{0,25}\b(?:remote|candidates|applicants|residents|only|welcome)\b", re.I)
+_HOME_PLACES = '|'.join(p for p in (_key('HOME_PLACES'), _key('NEW_SCOPE_PLACES'), REMOTE_REGIONS) if p)
+_HOME_PLACE = re.compile(r'\b(?:' + _HOME_PLACES + r')\b', re.I) if _HOME_PLACES else NEVER
+# "Eligible countries:" and then one country on each line.
+_HOME_LINE = (re.compile(r'(?m)^[ \t]*[-\u2022*\u00b7][ \t]*(?:' + _HOME_PLACES + r')[ \t.;,]*$', re.I) if _HOME_PLACES else NEVER)
+
+
+def hires_at_home(text):
+    """The text offers to hire in one of your places. A region named in legal text, a product or
+    a client list is not an offer."""
+    return bool(_HOME_LINE.search(text)) or any(
+        HIRES_IN.search(text[max(0, m.start() - 90):m.start()]) or HIRED_THERE.search(text[m.end():m.end() + 45])
+        for m in _HOME_PLACE.finditer(text))
 
 
 def advertised_elsewhere(loc, title, body):
@@ -514,15 +528,8 @@ def advertised_elsewhere(loc, title, body):
     text = re.split(r'(?im)^\s*(?:other jobs at|more jobs at|similar jobs|applicant privacy notice)\b', text)[0]
     text = re.sub(r'\b(?:colleagues in|offices in|employees across) [^.!?\n]{1,110}[.!?]', ' ', text, flags=re.I)
     text = re.sub(r'\b(?:EEA(?:/UK)? (?:applicant )?privacy notice|European Economic Area .EEA.|Português .Brasil.|partner of Spain)', ' ', text, flags=re.I)
-    home = '|'.join(p for p in (
-        getattr(config.S, 'HOME_PLACES', ''),
-        getattr(config.S, 'NEW_SCOPE_PLACES', ''),
-        getattr(config.S, 'REMOTE_REGIONS', '')) if p)
     if broader_hiring_evidence(text) or re.search(
             r'\b(?:work(?:ing)? (?:remotely )?from anywhere|hire (?:globally|worldwide)|worldwide remote|remote worldwide)\b',
             text, re.I):
         return False
-    # Your region named in legal text, a product or a client list is not an offer to hire there.
-    named = re.compile(r'\b(?:' + home + r')\b', re.I) if home else NEVER
-    return not any(HIRES_IN.search(text[max(0, m.start() - 90):m.start()]) or HIRED_THERE.search(text[m.end():m.end() + 45])
-                   for m in named.finditer(text))
+    return not hires_at_home(text)

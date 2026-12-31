@@ -851,6 +851,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             return False
         tried_again.add(key)
         todo.append(key)
+        browser_reader.read_again(row)
         if worker is None:
             reader.cache.pop(row['url'], None)
         return True
@@ -873,6 +874,10 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         row['remote'] = (cache.get(url) or {}).get('remote')
         audit = audit_root / hashlib.sha256(key.encode()).hexdigest()[:16]
         audit.mkdir(parents=True, exist_ok=True)
+        if key in tried_again and number > len(targets[:limit]):
+            # The first try is in the counts and in the failure list already. This try replaces it.
+            counts['failed'] -= 1
+            (audit / 'failure.json').unlink(missing_ok=True)
         before = script_verdict(row, cache)
         storage.write_json(audit / 'script-verdict.json', before, indent=2)
         source = {}
@@ -958,6 +963,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             decision = {field: value[field] for field in fields}
             decision.update(evidence=value['evidence'], model=value.get('model', MODEL), reasoning_effort=value.get('effort', EFFORT),
                             usage=value.get('usage'), seconds=value.get('seconds'), quote_rule=QUOTE_RULE)
+            decision['place_rules'] = places.VERSION
             if value.get('placed_by'):
                 decision['placed_by'] = value['placed_by']
             if use_browser:
@@ -1006,7 +1012,6 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             scan_agent_state.save(pending)
             if not source.get('no_chrome') and once_more(key, row):
                 print(f'{number}: page not read, one more try at the end: {url}', flush=True)
-                continue
             counts['failed'] += 1
             keep_failure(key, audit)
             print(f'{number}: pending: {url}: {str(error)[:160]}', flush=True)

@@ -13,16 +13,19 @@ import rules
 
 # The posting names a place on your list and also restricts hiring. Only you can settle that.
 DISPUTED = 'Hiring scope may include an eligible location. Check the restriction.'
+# Raise it when a rule changes, so the saved reviews get the new rules once.
+VERSION = 1
 REMOTE, OFFICE = 'Remote', 'Hybrid'
 names_place = rules.names_place
 _REMOTE_WORD, _OFFICE_WORD = rules.REMOTE_WORD, rules.OFFICE_WORD
 REMOTE_LABEL = re.compile(r'\b(?:' + _REMOTE_WORD + r')\b', re.I)
+REMOTE_PLACE = re.compile(r'\b(?:' + rules.REMOTE_PLACE + r')\b', re.I)
 OFFICE_LABEL = re.compile(r'\b(?:' + _OFFICE_WORD + r')\b', re.I)
 # "Remote sensing" and a remote office of the employer say nothing about the work arrangement.
 _OTHER_REMOTE = re.compile(
     r"\b(?:no|not|non|isn't|without|cannot be|nor)[ -](?:a |an |fully |currently |eligible for |available for |possible )*remot\w*"
     r'|\bremote(?:ly)?[ -](?:sens\w+|control\w*|desktop\w*|server\w*|device\w*|deployment\w*|monitor\w*|diagnos\w*|operat\w+'
-    r'|pilot\w*|access\w*|system\w*|debug\w*|software update\w*|field|location\w*|site\w*|area\w*|test site\w*|vehicle\w*|machine\w*|repositor\w*|host\w*|procedure\w*|api\w*)\b', re.I)
+    r'|pilot\w*|access|debug\w*|software update\w*|field|area\w*|vehicle\w*|machine\w*|repositor\w*|host\w*|procedure\w*|api\w*)\b', re.I)
 REMOTE_TEXT = re.compile(
     r'\b(?:remote|remotely|remot[oa]s?|home[ -]office|teletrabalho|teletrabajo|(?:work|working|works) (?:from|at) home|wfh|telecommut\w*|telework\w*'
     r'|from anywhere|anywhere in|location[- ]agnostic|distributed (?:team|company|workforce)|trabalh\w+ de casa)\b', re.I)
@@ -38,6 +41,7 @@ _LOCKS = (
     r'\b(?:authori[sz]\w*|eligible|eligibility|right|permit|visa|legally able) (?:to work|for work)?[^.\n]{0,30}\b(?:in|for)\b[^.\n]{0,20}?',
     r'\b(?:residir|residente|residência|residencia|radicad[oa]|viver|vivir|morar|autorizaci[oó]n|permiso)\b[^.\n]{0,40}?',
 )
+_MUST_LIVE = re.compile(_LOCKS[0] + r'\b(' + rules.COUNTRIES + r')\b', re.I)
 _ONLY = r'[^.\n]{0,30}\b(?:only|exclusively|solamente|únicamente|somente|apenas)\b'
 
 
@@ -69,7 +73,7 @@ def from_page(url, title, body):
     if not text:
         return ''
     if host.endswith('greenhouse.io'):
-        return clean(_first(r'\A(?:(?:Back to|Volver|Voltar|Retour|Zurück)\b[^\n]*\n)?[^\n]+\n([^\n]{2,500})\n(?:Apply(?: now)?|Aplicar|Solicitar|Candidatar-se|Postuler|Bewerben)\n', text + '\n'))
+        return clean(_first(r'\A(?:(?:Back to|Volver|Voltar|Retour|Zurück)\b[^\n]*\n)?(?!(?:Back to|Volver|Voltar|Retour|Zurück)\b)[^\n]+\n([^\n]{2,500})\n(?:Apply(?: now)?|Aplicar|Solicitar|Candidatar-se|Postuler|Bewerben)\n', text + '\n'))
     if host == 'jobs.ashbyhq.com':
         return _labelled(_first(r'\nLocation\n([^\n]+)\nEmployment Type\n', text),
                          _first(r'\nLocation Type\n([^\n]+)\n', text))
@@ -112,13 +116,15 @@ def from_page(url, title, body):
         second = clean(lines[1])
         if rules.location_allowed(second) or rules.COUNTRY_RX.fullmatch(second) or rules.CODE_RX.search(second):
             return second
-    return clean(_first(r'(?:\A|\n|\| ?)(?:Job )?(?:Location|Ubicaci[oó]n|Localiza[cç][aã]o)s? ?: ?([^\n|]{2,80}?)(?:\n| \||\. |\Z)', text))
+    named = clean(_first(r'(?:\A|\n|\| ?)(?:Job )?(?:Location|Ubicaci[oó]n|Localiza[cç][aã]o)s? ?: ?([^\n|]{2,80}?)(?:\n| \||\. |\Z)', text))
+    return named if known(named) else ''
 
 
-_SCOPE = r'(?:the )?(United States|U\.S\.A?\.?|USA?|Canada|UK|United Kingdom|India|LATAM|Latin America|Brazil|Europe|EU|EMEA|APAC)'
+# "Come build with us - remote" is not about the US, so the short codes count in capitals only.
+_SCOPE = r'(?:the )?(United States|(?-i:U\.S\.A?\.?|USA?|UK|EU)|Canada|United Kingdom|India|LATAM|Latin America|Brazil|Europe|EMEA|APAC)'
 _REMOTE_SCOPE = re.compile(
     r'\b' + _SCOPE + r'(?:[ -]based (?:fully )?remote (?:position|role|job|opportunity)| ?[-\u2013\u2014(,/] ?(?:fully )?remote\b)'
-    r'|\b(?:fully )?remote(?: ?[-\u2013\u2014(,/:] ?| (?:in|within|from|across) )' + _SCOPE + r'\b', re.I)
+    r'|\b(?:fully )?remote(?: ?[-\u2013\u2014(,/:] ?| (?:in|within|from|across) )' + _SCOPE + r'(?!\w)', re.I)
 
 
 def remote_scope(body):
@@ -168,6 +174,12 @@ def _named_market(loc):
     return bool(rules.COUNTRY_RX.search(loc) or rules.PLACE_RX.search(loc) or rules.CODE_RX.search(loc))
 
 
+def known(place):
+    """The words are a place these rules know, not a phrase such as "See below"."""
+    return bool(_named_market(place) or rules.location_allowed(place, remote=True) or rules.remote_country(place)
+                or config.HOME.search(place))
+
+
 def place_of(job, row=None):
     """The place on record. An empty location in one record does not hide the other."""
     return clean(job.get('loc')) or clean((row or {}).get('loc'))
@@ -178,11 +190,11 @@ def remote_offered(job, loc, arrangement=''):
     text = _OTHER_REMOTE.sub(' ', rules.strip(job.get('body') or ''))
     if REGION_WORK.search(text):
         return True
-    if OFFICE_LABEL.search(loc) and not REMOTE_LABEL.search(loc):
+    if OFFICE_LABEL.search(loc) and not REMOTE_PLACE.search(loc):
         # The posting's own label asks for an office. Only a direct offer of remote work outweighs it.
         return bool(arrangement == 'remote' or job.get('remote') or rules.REMOTE_BODY.search(text))
     return bool(arrangement == 'remote' or job.get('remote')
-                or REMOTE_LABEL.search(f"{job.get('title') or ''} {loc}") or REMOTE_TEXT.search(text))
+                or REMOTE_LABEL.search(job.get('title') or '') or REMOTE_PLACE.search(loc) or REMOTE_TEXT.search(text))
 
 
 def marked_remote(job, loc, arrangement=''):
@@ -190,7 +202,7 @@ def marked_remote(job, loc, arrangement=''):
     if OFFICE_LABEL.search(loc) or arrangement == 'onsite':
         return False
     return bool(arrangement == 'remote' or job.get('remote')
-                or REMOTE_LABEL.search(f"{job.get('title') or ''} {loc}"))
+                or REMOTE_LABEL.search(job.get('title') or '') or REMOTE_PLACE.search(loc))
 
 
 def locked_to(body, names):
@@ -198,6 +210,27 @@ def locked_to(body, names):
     text = rules.strip(body or '')
     name = r'\b(?:' + names + r')\b'
     return bool(any(re.search(lock + name, text, re.I) for lock in _LOCKS) or re.search(name + _ONLY, text, re.I))
+
+
+# The application form asks every candidate the same questions, and its lists name every country.
+_FORM = re.compile(r'\n(?:Create a Job Alert|Apply for this job\n(?=.*\n?.*(?:indicates a required|First Name))|Submit your application|First Name ?\*?)'
+                   r'[ \t]*\n', re.I)
+
+
+def advert(body):
+    """The text of the posting without its application form."""
+    text = re.sub(r'[ \t\xa0]*\n\s*', '\n', body or '')
+    form = _FORM.search(text, min(len(text), 600))
+    return text[:form.start()] if form else text
+
+
+def tied_elsewhere(body):
+    """The text asks candidates to live in, or to be allowed to work in, a place that is not on your list."""
+    text = rules.strip(body or '')
+    if any(rx.search(text) for _name, rx in rules.HARD):
+        return True
+    return any(match[1] not in ('us', 'eu') and not rules.location_allowed(match[1], remote=True) and not rules.remote_country(match[1])
+               for match in _MUST_LIVE.finditer(text))
 
 
 def settle(job, row=None, arrangement=''):
@@ -208,22 +241,23 @@ def settle(job, row=None, arrangement=''):
     and nothing in the posting offers remote work or hiring where you are.
     """
     loc = place_of(job, row)
-    if not loc or not names_place(loc):
-        return '', loc
-    body = job.get('body') or ''
+    body = advert(job.get('body'))
+    job = dict(job, body=body)
     # "LATAM QA Engineer" with the location "Remote - International" names its market in the title.
-    anywhere = bool(rules.REMOTE_LOC.search(loc) or config.HOME.search(job.get('title') or '')) and not _named_market(loc)
+    anywhere = not names_place(rules.REMOTE_LOC.sub(' ', loc)) and bool(
+        rules.REMOTE_LOC.search(loc) or config.HOME.search(job.get('title') or ''))
     home = bool(config.HOME.search(loc)) or anywhere and marked_remote(job, loc, arrangement)
     abroad = '' if home else rules.remote_country(loc, job.get('country'))
     if (home or abroad) and marked_remote(job, loc, arrangement):
-        barred = any(rx.search(rules.strip(body)) for _name, rx in rules.HARD)
-        return ('' if barred or abroad and locked_to(body, rules.REMOTE_COUNTRIES[abroad]) else 'valid'), loc
+        return ('' if tied_elsewhere(body) or abroad and locked_to(body, rules.REMOTE_COUNTRIES[abroad]) else 'valid'), loc
     if home:
         return 'home', loc
+    if not names_place(loc):
+        return '', loc
     if rules.location_allowed(loc) or rules.EUROPE_REGION.fullmatch(loc):
         return '', loc
     if (not rules.strip(body).strip() or remote_offered(job, loc, arrangement)
-            or rules.broader_hiring_evidence(body) or rules.says_anywhere(body)):
+            or rules.broader_hiring_evidence(body) or rules.says_anywhere(body) or rules.hires_at_home(rules.strip(body))):
         return '', loc
     return 'elsewhere', loc
 
@@ -242,14 +276,15 @@ def decide(job, value, shared):
     A review can only be moved where the page itself settles the place. Everything else stays as reviewed.
     """
     bucket = value['bucket']
-    if value.get('access_status') != 'live' or bucket in ('notqa', 'onsite', 'blocked', 'closed'):
+    # An exclusion has passed the check of its quote, so it stands.
+    if value.get('access_status') != 'live' or bucket in ('country', 'notqa', 'onsite', 'blocked', 'closed'):
         return value
     state, loc = settle(job, None, value.get('arrangement') or '')
     shown = loc if len(loc) <= 80 else loc[:77].rstrip() + '...'
     if state == 'elsewhere' and bucket == 'check':
         change = dict(bucket='country', location_eligible='no', category='Wrong country',
                       reason=f'Located in {shown}. The posting offers no remote work.')
-    elif (state == 'valid' and bucket in ('check', 'country') and value['location_eligible'] != 'yes'
+    elif (state == 'valid' and bucket == 'check' and value['location_eligible'] != 'yes'
           and value.get('reason') != DISPUTED):
         level = ('check' if value['software_qa'] != 'yes' else
                  'clean' if rules.TITLE_OK.search(job['title']) else

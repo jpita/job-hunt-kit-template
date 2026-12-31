@@ -58,6 +58,43 @@ class SettleTests(unittest.TestCase):
                 self.assertEqual(self.settle(loc), "")
 
 
+    def test_a_named_restriction_to_another_country_stops_a_match(self):
+        for text in ("Candidates must be based in Chile.", "You must be based in the United Kingdom."):
+            with self.subTest(text=text):
+                self.assertEqual(self.settle("Remote, Argentina", LONG + text), "")
+        self.assertEqual(self.settle("Remote, Argentina", LONG + "You must be based close to us in spirit."), "valid")
+
+    def test_the_questions_of_the_application_form_are_not_the_posting(self):
+        form = "\nCreate a Job Alert\nAre you authorized to work in the United States?\nMust you reside in Argentina?"
+        self.assertEqual(self.settle("Remote, Argentina", LONG * 4 + form), "valid")
+
+    def test_other_words_for_remote_work_in_the_location(self):
+        for loc in ("Work from home", "WFH", "Home based", "Distributed", "Virtual", "Telecommute"):
+            with self.subTest(loc=loc):
+                self.assertEqual(self.settle(loc), "")
+        self.assertEqual(self.settle("Work At Home-Connecticut"), "")
+
+    def test_a_job_that_also_hires_at_home_is_never_a_wrong_country(self):
+        for text in ("This role can be based in Toronto or São Paulo.", "Eligible countries:\n- Germany\n- Portugal\n",
+                     "You can work in a remote location.", "This is a remote site reliability role."):
+            with self.subTest(text=text):
+                self.assertEqual(self.settle("Toronto", LONG + text), "")
+
+    def test_the_title_gives_the_market_only_when_the_location_names_none(self):
+        self.assertEqual(self.settle("Remote - International", title="LATAM QA Engineer"), "valid")
+        for loc in ("Remote / Yerevan, Armenia", "Remote / Accra, Ghana"):
+            with self.subTest(loc=loc):
+                self.assertEqual(self.settle(loc, title="QA Engineer, LATAM accounts"), "")
+
+
+class DecideTests(unittest.TestCase):
+    def test_an_exclusion_with_a_checked_quote_stands(self):
+        for bucket in ("country", "onsite", "blocked", "notqa"):
+            value = dict(bucket=bucket, access_status="live", location_eligible="no", arrangement="remote", software_qa="yes")
+            job = dict(title="Senior QA Engineer", loc="Remote, Argentina", body=LONG)
+            self.assertIs(places.decide(job, value, None), value)
+
+
 class FindTests(unittest.TestCase):
     def find(self, url, body, loc="", row=None):
         return places.find(dict(url=url, title="QA Engineer", body=body, loc=loc), row)
@@ -79,6 +116,19 @@ class FindTests(unittest.TestCase):
         self.assertEqual(self.find(url, "Text", loc="", row=dict(loc="Colombia", remote=True)), "Remote / Colombia")
         self.assertEqual(self.find(url, "Text", loc="Hybrid / Colombia", row=dict(remote=True)), "Hybrid / Colombia")
 
+    def test_a_phrase_or_the_job_title_is_not_a_place(self):
+        greenhouse = "https://job-boards.greenhouse.io/a/jobs/1"
+        self.assertEqual(self.find(greenhouse, "Back to jobs\nQA Engineer\nApply\nAbout us"), "")
+        for line in ("Location: See below", "Location: Flexible working hours"):
+            self.assertEqual(self.find("https://jobs.example.com/1", "QA Engineer\n" + line + "\nText"), "")
+        self.assertEqual(self.find("https://jobs.example.com/1", "Welcome\nLocation: Toronto, Canada\nText"), "Toronto, Canada")
+
+    def test_the_pronoun_us_is_not_the_united_states(self):
+        url = "https://jobs.example.com/1"
+        self.assertEqual(self.find(url, "Come build with us - remote", loc="Remote"), "Remote")
+        for text in ("Remote within the U.S.", "Fully remote - U.S.", "Remote (US)"):
+            self.assertEqual(self.find(url, text, loc="Remote"), "Remote / United States")
+
     def test_a_bot_check_is_not_a_posting(self):
         self.assertTrue(places.walled("Just a moment...", ""))
         self.assertTrue(places.walled("QA Engineer", "Verify you are human by completing the action below."))
@@ -92,6 +142,7 @@ class AdvertisedElsewhereTests(unittest.TestCase):
         self.assertTrue(rules.advertised_elsewhere("Remote / Ireland", "QA Engineer", "We serve clients in the US, Europe and the UK."))
         self.assertFalse(rules.advertised_elsewhere("Remote / Ireland", "QA Engineer", "We hire in Ireland and Portugal."))
         self.assertFalse(rules.advertised_elsewhere("Remote", "QA Engineer", ""))
+        self.assertFalse(rules.advertised_elsewhere("Remote / Ireland", "QA Engineer", "Eligible countries:\n- Germany\n- Portugal"))
 
 
 if __name__ == "__main__":
