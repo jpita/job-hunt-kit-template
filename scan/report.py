@@ -12,7 +12,7 @@ Nothing is hidden. Every job either scanner saw appears here, tagged with where
 it came from and the day it first showed up.
 """
 import base64, contextlib, fcntl, functools
-import datetime, html, json, os, pathlib, re, time
+import datetime, html, json, os, pathlib, pickle, re, time
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -39,6 +39,8 @@ HERE = config.STATE
 OUT = HERE / "report.html"
 OUT_NO = HERE / "report-rejected.html"
 OUT_SALARY = HERE / "salary-boards.html"
+# The jobs of the last build. serve.py puts your marks on them, so a click needs no build.
+ROWS = HERE / "report-rows.pickle"
 BOARD = HERE / "board-seen.json"
 GOOGLE = HERE / "google-seen.json"
 
@@ -294,6 +296,81 @@ def role_identity(row):
             " ".join(row["title"].casefold().split()))
 
 
+def role_key(row):
+    """The opening, when load() compared the ads. Else the role."""
+    return row.get("opening") or role_identity(row)
+
+
+# Two copies of one ad can name another city. Two openings of one company share most of their
+# text too, so what counts is how many five-word pieces the shorter ad has of its own.
+OWN_PIECES, SAME_SHARE, ENOUGH_PIECES = 30, 0.9, 40
+LINKEDIN_AD = re.compile(r"\n\s*(?:About the job|Sobre a vaga)\s*\n(.*?)(?=\n\s*(?:Set alert for similar jobs|"
+                         r"About the company|Sobre a empresa)\s*\n|\Z)", re.S)
+
+
+# What a closed page or a list of jobs has in the place of a title.
+NOT_A_TITLE = re.compile(r"not found\b|(?:open |job |all )?(?:jobs?|roles|openings|positions|careers)\s*(?:\||$)")
+
+
+def name_parts(row):
+    """Company and title. A tab title such as "QA Lead | Acme" gives the company when the row has none."""
+    title, _, tail = (part.strip() for part in row["title"].rpartition("|"))
+    company, end = (re.sub(r"[\W_]+", "", text.casefold()) for text in (row["company"], tail))
+    unknown = row["company"].strip().casefold() in UNKNOWN_COMPANIES
+    if title and end and (unknown or end == company):
+        return end, " ".join(title.casefold().split()), unknown
+    return "" if unknown else company, " ".join(row["title"].casefold().split()), unknown
+
+
+def set_openings(rows, cache):
+    """Compare the ads that have the same title. One opening can have many links.
+
+    The same title at one company can also be two openings, so the texts decide.
+    With no text to compare, both show.
+    """
+    found = {}
+    for r in rows:
+        r["opening"], r["text"] = ("link", r["url"]), r["url"]
+        company, title, unknown = name_parts(r)
+        name = re.sub(r"[\W_]+", "", title)
+        if title and company and name != company and not NOT_A_TITLE.match(title):
+            found.setdefault(title, []).append((r, company))
+
+    def read(url):
+        text = rules.strip((cache.get(url) or {}).get("body") or "")
+        ad = LINKEDIN_AD.search(text) if "linkedin.com/" in url else None
+        words = re.findall(r"\w+", (ad[1] if ad else text).casefold())
+        return words, {tuple(words[i:i + 5]) for i in range(len(words) - 4)}
+
+    def place(r):
+        return " ".join(((cache.get(r["url"]) or {}).get("loc") or r.get("loc") or "").casefold().split())
+
+    def alike(company, ad, other_company, other_ad):
+        """The share of the shorter ad that the other one has. 0 is another opening."""
+        short, long = sorted((company, other_company), key=len)
+        if not long.startswith(short) or (short != long and len(short) < 5):
+            return 0
+        fewer, shared = min(len(ad), len(other_ad)), len(ad & other_ad)
+        if fewer < ENOUGH_PIECES or fewer - shared > OWN_PIECES or shared < SAME_SHARE * fewer:
+            return 0
+        return shared / fewer
+
+    for same in found.values():
+        texts = {r["url"]: read(r["url"]) for r, _ in same} if len(same) > 1 else {}
+        openings = {}
+        for r, company in sorted(same, key=lambda item: (item[0]["first_seen"], item[0]["url"])):
+            words, ad = texts.get(r["url"], ("", set()))
+            best = 0
+            for key, links in openings.items():
+                # It must match every link, or small changes one after the other join two jobs.
+                shares = [alike(company, ad, other, texts[old["url"]][1]) for old, other in links]
+                if min(shares) > 0 and max(shares) > best:
+                    best, r["opening"] = max(shares), key
+                    r["text"] = next((old["text"] for old, _ in links if place(r) and place(r) == place(old)
+                                      and words == texts[old["url"]][0]), r["url"])
+            openings.setdefault(r["opening"], []).append((r, company))
+
+
 def is_jobgether(row):
     """Rows from an aggregator named in HIDE_AGGREGATORS are left out of the lists."""
     if not AGGREGATORS:
@@ -335,9 +412,15 @@ def source_buckets(rows):
     return keys + [b for b in private_buckets(rows) if b not in keys]
 
 
-def load(include_verification=True, include_reviews=True, *, dashboard=False, review_sources=False, salary=True):
-    """Merge history, saved reviews and, when requested, discovered postings."""
-    marks = feedback.load()
+def shown_note(mark):
+    return re.sub(r"^Luna (?:country )?review (?=\(\d{4}-)", REVIEW_NAME + " ", mark.get("note", ""), flags=re.M)
+
+
+APPLIED_BEFORE = "Check application history: previously applied at this company"
+
+
+def marks_finder(marks):
+    """The mark that decides for a link. Yours covers the posting, a filter verdict covers the link."""
     marks_by_job, marks_by_link = {}, {}
     # A mark you made beats a filter verdict, and a newer mark beats an older one.
     def weight(mark):
@@ -348,6 +431,26 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
         for found, key in ((marks_by_job, job_identity(url)), (marks_by_link, link_identity(url))):
             if key not in found or weight(mark) >= weight(found[key]):
                 found[key] = mark
+
+    def find(url):
+        alias = marks_by_job.get(job_identity(url)) or {}
+        if alias.get("state") not in ("applied", "wont"):
+            alias = marks_by_link.get(link_identity(url)) or {}
+        return alias if feedback.is_handled(alias) else (marks.get(url) or alias)
+
+    return find
+
+
+@functools.lru_cache(maxsize=None)
+def pay_ranges(pay, body, ranges):
+    return compensation.extract(pay, body, json.loads(ranges))
+
+
+def load(include_verification=True, include_reviews=True, *, dashboard=False, review_sources=False, salary=True,
+         marks=None, reports=None):
+    """Merge history, saved reviews and, when requested, discovered postings."""
+    marks = feedback.load() if marks is None else marks
+    mark_of = marks_finder(marks)
     rows = {}
 
     if BOARD.exists():
@@ -479,7 +582,7 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             r.update(bucket=bucket, hard=[], soft=[review_decisions.PREFIX+bucket, f"{AGENT_NAME}: "+reason])
     reported = {}
     history = {}
-    for i in rule_reports.load():
+    for i in rule_reports.load() if reports is None else reports:
         history[job_identity(i["url"])] = i
         if i.get("open"):
             reported[job_identity(i["url"])] = i
@@ -495,13 +598,10 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
         # the rule behind it is fixed, so it stops competing for attention.
         if r["reported"] and not r.get("closed"):
             r["bucket"] = "reported"
-        alias = marks_by_job.get(identity) or {}
-        if alias.get("state") not in ("applied", "wont"):
-            alias = marks_by_link.get(link_identity(url)) or {}
-        m = alias if feedback.is_handled(alias) else (marks.get(url) or alias)
+        m = mark_of(url)
         r["mark"] = m.get("verdict", "")
         r["state"] = m.get("state", "")
-        r["note"] = re.sub(r"^Luna (?:country )?review (?=\(\d{4}-)", REVIEW_NAME + " ", m.get("note", ""), flags=re.M)
+        r["note"] = shown_note(m)
         r["soft"] = [re.sub(r"^Luna:", AGENT_NAME + ":", text) for text in r["soft"]]
         if r["state"] == "luna_filtered":
             decision = reviews.get(review_decisions.identity(url)) or {}
@@ -531,12 +631,14 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
         if item and r['state'] not in ('applied', 'wont'):
             r.update(agent_pending=True, agent_pending_reason=item.get('reason', ''),
                      soft=r['soft'] + [f'{AGENT_NAME} check pending: '+item.get('reason', '')])
-    # An application is to the role, not one regional/reposted URL. Retain
-    # explicit Won't marks; automatic exclusions must not resurrect a role
-    # already applied to. Historical rows also cover newly discovered URLs.
+    # An application is to the opening, not one regional/reposted URL. Retain
+    # explicit Won't marks; automatic exclusions must not resurrect an opening
+    # already applied to. Another ad with the same title stays, with a warning.
     cache = bodies.load()
     by_job = {job_identity(r["url"]): r for r in rows.values()}
-    applied_roles = set()
+    set_openings(rows.values(), cache)
+    applied_to = {by_job[job_identity(url)]["opening"] for url, mark in marks.items()
+                  if mark["state"] == "applied" and job_identity(url) in by_job}
     applied_companies = {}
     for url, mark in marks.items():
         if mark["state"] != "applied":
@@ -549,13 +651,12 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
         if not company:
             continue
         identity = role_identity({"company": company, "title": title})
-        if title and identity[1] != role_identity({"company": company, "title": company})[1]:
-            applied_roles.add(identity)
         applied_companies.setdefault(identity[0], []).append({
             "url": url, "title": title or company,
             "date": snapshot.get("date") or mark.get("date", "")})
     for r in rows.values():
-        if role_identity(r) in applied_roles and r["state"] != "wont":
+        r["ranked"] = r["bucket"] in ("clean", "check", "level")
+        if r["opening"] in applied_to and r["state"] != "wont":
             r.update(state="applied", bucket="handled")
         elif (r["bucket"] in ("clean", "check", "level")
               and r["state"] not in ("applied", "wont")
@@ -564,30 +665,21 @@ def load(include_verification=True, include_reviews=True, *, dashboard=False, re
             r.update(application_warning=previous)
             if r["bucket"] == "clean":
                 r["bucket"] = "check"
-            r["soft"].append("Check application history: previously applied at this company")
+            r["soft"].append(APPLIED_BEFORE)
     # A posting you passed on, put up again under a new link with the same text, is the
     # same decision. A link for another place has another location, so it stays open.
-    def text_print(url):
-        saved = cache.get(url) or {}
-        return (review_decisions.fingerprint(bodies.as_job(url, saved))
-                if (saved.get("body") or "").strip() else "")
-
-    passed = {}
-    for url, mark in marks.items():
-        row = by_job.get(job_identity(url))
-        if mark["state"] == "wont" and row and text_print(url):
-            passed.setdefault(role_identity(row), set()).add(text_print(url))
+    passed = {by_job[job_identity(url)]["text"] for url, mark in marks.items()
+              if mark["state"] == "wont" and job_identity(url) in by_job}
     for r in rows.values():
-        same_role = passed.get(role_identity(r))
-        if same_role and not r["state"] and text_print(r["url"]) in same_role:
+        if not r["state"] and r["text"] in passed:
             r.update(state="wont", bucket="handled")
     if not salary and not dashboard:
         return list(rows.values())
     rates = salary_rates.load()
     for row in rows.values():
         cached = cache.get(row['url']) or {}
-        ranges = compensation.extract(cached.get('pay') or row.get('pay', ''),
-                                      cached.get('body', ''), cached.get('pay_ranges'))
+        ranges = pay_ranges(cached.get('pay') or row.get('pay', ''),
+                            cached.get('body', ''), json.dumps(cached.get('pay_ranges')))
         ranges = [value for value in ranges if value.get('scope', '').strip().casefold()
                   not in ('united states', 'us', 'usa', 'canada', 'united kingdom', 'uk')]
         row['salary'] = compensation.best(ranges, rates)
@@ -774,6 +866,9 @@ details[open] .chev{transform:rotate(90deg)}
  background:#11191f;border:1px solid var(--line);border-radius:10px;padding:10px 15px;
  font-size:12px;color:var(--paper);box-shadow:var(--shadow);opacity:0;pointer-events:none;
  transition:.22s ease}
+.toast button{margin-left:8px;background:transparent;color:var(--sky);border:1px solid var(--line);border-radius:7px;
+ padding:4px 8px;font:inherit;cursor:pointer}
+.toast.show button{pointer-events:auto}
 .toast.show{opacity:1;transform:translate(-50%,0)}
 .toast.bad{border-color:rgba(255,143,120,.6);color:#ffc0b4}
 .offline{margin:14px 0 0;padding:11px 15px;border:1px solid rgba(244,189,103,.45);border-radius:12px;
@@ -889,10 +984,11 @@ def group_dupes(items):
     """
     groups = {}
     for r in items:
-        groups.setdefault((role_identity(r), r['url'] if set(r.get('sources', ())) - {'boards', 'google'} else ''), []).append(r)
+        groups.setdefault(role_key(r) if r.get("opening") else
+                          (role_identity(r), r['url'] if set(r.get('sources', ())) - {'boards', 'google'} else ''), []).append(r)
     out = []
     for g in groups.values():
-        g.sort(key=lambda x: (x.get("state") != "applied", x["first_seen"]))
+        g.sort(key=lambda x: (x.get("state") != "applied", bool(x.get("joined")), x["first_seen"]))
         head = dict(g[0])
         head["dupes"] = g[1:]
         seen = [x["first_seen"] for x in g if x["first_seen"]]
@@ -903,6 +999,40 @@ def group_dupes(items):
             head["posted"] = min(posted)
         out.append(head)
     return out
+
+
+def one_section(rows):
+    """Show an opening once, in the best of the sections that its links are in.
+
+    A job like one you passed on, with another text or place, stays and says so.
+    """
+    order = {key: i for i, key in enumerate(source_buckets(rows) + [key for key, _, _ in SECTIONS])}
+    viable = set(viable_buckets(rows))
+    groups, passed = {}, {}
+    for r in rows:
+        if r["bucket"] not in REJECTED:
+            groups.setdefault(role_key(r), []).append(r)
+        elif r.get("state") == "wont":
+            for key in {role_key(r), role_identity(r)}:
+                passed.setdefault(key, r)
+    moved = {}
+    for key, same in groups.items():
+        disputed = {r.get("loc", "") for r in same if r["bucket"] == "reported"}
+        elsewhere = any(r.get("loc", "") not in disputed for r in same)
+        choice = [r for r in same if (r["bucket"] == "reported") != elsewhere]
+        # A link that waits for a review comes before one that is ruled out for another place.
+        lead = min(choice, key=lambda r: (1 if r.get("agent_pending") else 0 if r["bucket"] in viable else 2,
+                                          order.get(r["bucket"], len(order))))
+        for r in same:
+            old = passed.get(key) or passed.get(role_identity(r))
+            new = {}
+            if (r["bucket"], bool(r.get("agent_pending"))) != (lead["bucket"], bool(lead.get("agent_pending"))):
+                new.update(bucket=lead["bucket"], agent_pending=lead.get("agent_pending"), joined=True)
+            if old:
+                new["passed_on"] = dict(url=old["url"], title=old["title"], loc=old.get("loc", ""))
+            if new:
+                moved[r["url"]] = dict(r, **new)
+    return [moved.get(r["url"], r) for r in rows]
 
 
 def viable_buckets(rows):
@@ -989,6 +1119,8 @@ def feedback_box(r):
 
 
 def render(rows, today, sections=None, aside=True, started=0):
+    rows = one_section(rows)
+
     rows = [r for r in rows if not is_jobgether(r)]
     waiting = [r for r in rows if r.get('agent_pending')
                and r.get('state') not in ('applied', 'wont')]
@@ -997,7 +1129,7 @@ def render(rows, today, sections=None, aside=True, started=0):
         rows = [r for r in rows if r['url'] not in waiting_urls]
     mark_groups = {}
     for row in rows:
-        mark_groups.setdefault(role_identity(row), []).append(row['url'])
+        mark_groups.setdefault(role_key(row), []).append(row['url'])
     def table(items):
         if not items:
             return '<div class="empty">none in this category</div>'
@@ -1043,6 +1175,12 @@ def render(rows, today, sections=None, aside=True, started=0):
                          f'for {html.escape(previous["title"])} '
                          f'({html.escape(previous["date"] or "date unknown")}). '
                          'This opening may be different.</span>')
+            if r.get("passed_on"):
+                old = r["passed_on"]
+                note += (f'<span class="note said">You said no to a similar opening: '
+                         f'<a href="{html.escape(old["url"], quote=True)}" target="_blank" '
+                         f'rel="noopener">{html.escape(old["title"])}</a>'
+                         f'{html.escape(" · " + old["loc"] if old["loc"] else "")}. This one may be different.</span>')
             # The board publishes some postings on the company's own domain,
             # and that URL rots while the posting stays open. Say which link
             # to click rather than leaving you to find the dead one.
@@ -1074,7 +1212,7 @@ def render(rows, today, sections=None, aside=True, started=0):
                      f' data-src="{"both" if len(r["sources"]) == 2 else next(iter(r["sources"]))}"'
                      f' data-mark="{r.get("mark") or "none"}"')
             context = dict(company=r['company'], title=r['title'], state=r.get('state', ''),
-                           urls=mark_groups[role_identity(r)])
+                           urls=mark_groups[role_key(r)])
             attrs += (f' data-job-url="{html.escape(r["url"], quote=True)}"'
                       f' data-state="{html.escape(r.get("state", ""), quote=True)}"'
                       f' data-context="{html.escape(json.dumps(context), quote=True)}"')
@@ -1132,9 +1270,9 @@ def render(rows, today, sections=None, aside=True, started=0):
     if aside:
         sections = [('awaiting', 'Awaiting review',
                      'unfinished checks · retained here until the full posting can be reviewed')] + sections
-        paid = {role_identity(row) for row in rows
+        paid = {role_key(row) for row in rows
                 if compensation.qualifies(row) and row['url'] not in waiting_urls}
-        high = [row for row in rows if role_identity(row) in paid and row['url'] not in waiting_urls
+        high = [row for row in rows if role_key(row) in paid and row['url'] not in waiting_urls
                 and row['bucket'] in ('clean', 'check', 'level') and not row.get('state')]
         high_urls = {row["url"] for row in high}
         parts.append(f'<details class="highsalary" open><summary><span class="chev">›</span>'
@@ -1320,9 +1458,14 @@ window.addEventListener('beforeunload',saveView);
 const live=location.protocol.startsWith('http');
 const toast=document.createElement('div');toast.className='toast';document.body.appendChild(toast);
 let toastTimer;
-function say(msg,bad){
- toast.textContent=msg;toast.classList.toggle('bad',!!bad);toast.classList.add('show');
- clearTimeout(toastTimer);toastTimer=setTimeout(()=>toast.classList.remove('show'),2600);
+function say(msg,bad,undo){
+ toast.textContent=msg;
+ if(undo){
+  const b=document.createElement('button');b.type='button';b.textContent='undo';
+  b.addEventListener('click',undo);toast.append(' ',b);
+ }
+ toast.classList.toggle('bad',!!bad);toast.classList.add('show');
+ clearTimeout(toastTimer);toastTimer=setTimeout(()=>toast.classList.remove('show'),undo?8000:2600);
 }
 if(!live){
  const w=document.createElement('div');w.className='offline';
@@ -1340,18 +1483,18 @@ function bumpCount(row,delta=-1){
 let known=null;
 let pendingWrites=0;
 async function post(path,body){
- const controller=path==='/mark'?new AbortController():null;
- const timer=controller&&setTimeout(()=>controller.abort(),30000);
+ const controller=new AbortController();
+ const timer=setTimeout(()=>controller.abort(),30000);
  const text=JSON.stringify(body);
  try{
-  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:text,keepalive:path==='/mark'&&text.length<20000,signal:controller?.signal});
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:text,keepalive:path==='/mark'&&text.length<20000,signal:controller.signal});
   const d=await r.json().catch(()=>({}));
   if(!r.ok) throw Object.assign(new Error(d.error||('http '+r.status)),{refused:r.status>=400&&r.status<500});
   if(path==='/mark'&&d.saved!==true) throw new Error('Save was not confirmed');
   if(path==='/rule-report'&&d.item?.url!==body.url) throw new Error('Save was not confirmed');
   if(d.version) known=d.version;
   return d;
- }finally{if(timer)clearTimeout(timer)}
+ }finally{clearTimeout(timer)}
 }
 
 // ---------- say what is wrong, in your own words
@@ -1367,25 +1510,51 @@ document.addEventListener('click',e=>{
  if(c) c.closest('.fb').classList.add('hidden');
 });
 
-async function sendFeedback(form){
+// A report waits in the browser like a mark, until the server has it.
+const reports=new Map();
+function keepReport(url,r){reports.set(url,r);try{localStorage.setItem('wrong:'+url,JSON.stringify(r))}catch(e){}}
+function dropReport(url){reports.delete(url);try{localStorage.removeItem('wrong:'+url)}catch(e){}}
+function reportedRow(url){return [...document.querySelectorAll('.job')].find(row=>row.dataset.jobUrl===url)}
+function hideReported(url){
+ const row=reportedRow(url);
+ if(!row||row.classList.contains('going')||row.closest('details')?.id==='reported') return;
+ row.classList.add('going','hidden');bumpCount(row);
+}
+let reporting=false,reportTimer,reportRounds=0;
+async function sendReports(){
+ if(reporting||!live||!reports.size) return;
+ reporting=true;pendingWrites++;clearTimeout(reportTimer);
+ try{
+  for(const [url,r] of [...reports]){
+   try{
+    await post('/rule-report',{url,note:r.note,context:r.context,key:r.key});
+    dropReport(url);say('Sent, and moved out of this list. Waiting on a rules fix.');
+   }catch(err){
+    if(!err.refused){keepReport(url,{...r,tries:(r.tries||0)+1});continue}
+    dropReport(url);
+    const row=reportedRow(url);
+    if(row){
+     row.classList.remove('going','hidden');bumpCount(row,1);applyFilter();
+     const box=row.querySelector('.fb');box.classList.remove('hidden');box.querySelector('textarea').value=r.note;
+    }
+    say('Could not send it: '+err.message,true);
+   }
+  }
+ }finally{reporting=false;pendingWrites--}
+ showWaiting();
+ if(reports.size) reportTimer=setTimeout(sendReports,Math.min(30000,2000*2**reportRounds++));
+ else reportRounds=0;
+}
+function sendFeedback(form){
  const row=form.closest('.job');
  if(row.classList.contains('going')) return;
- const text=form.querySelector('textarea').value.trim();
- if(!text){say('Write what is wrong first.',true);return}
- form.querySelectorAll('button,textarea').forEach(el=>el.disabled=true);
- pendingWrites++;
- row.classList.add('going','hidden');bumpCount(row);
+ const note=form.querySelector('textarea').value.trim();
+ if(!note){say('Write what is wrong first.',true);return}
+ const url=form.dataset.url;
+ keepReport(url,{note,context:JSON.parse(form.dataset.context),key:Date.now()+'-'+Math.random()});
+ form.classList.add('hidden');hideReported(url);
  say('Saving report…');
- try{
-  await post('/rule-report',{url:form.dataset.url,note:text,context:JSON.parse(form.dataset.context)});
-  form.classList.add('hidden');
-  say('Sent, and moved out of this list. Waiting on a rules fix.');
- }catch(err){
-  row.classList.remove('going','hidden');bumpCount(row,1);applyFilter();
-  say('Could not send it: '+err.message,true);
-  form.querySelectorAll('button,textarea').forEach(el=>el.disabled=false);
-  if(!row.classList.contains('hidden')) form.querySelector('textarea').focus();
- }finally{pendingWrites--}
+ sendReports();
 }
 document.addEventListener('submit',e=>{
  const form=e.target.closest('form.fb');
@@ -1427,9 +1596,9 @@ function restoreRows(url){
  applyFilter();
 }
 function showWaiting(){
- const n=[...marks.values()].filter(m=>!m.saved&&m.tries).length;
+ const n=[...marks.values(),...reports.values()].filter(m=>!m.saved&&m.tries).length;
  waiting.classList.toggle('hidden',!n);
- waiting.textContent=n?n+(n===1?' mark is':' marks are')+' not saved yet. This page sends '+(n===1?'it':'them')+' again until the server answers.':'';
+ waiting.textContent=n?n+(n===1?' click is':' clicks are')+' not saved yet. This page sends '+(n===1?'it':'them')+' again until the server answers.':'';
 }
 let sending=false,retryTimer,failedRounds=0;
 async function sendMarks(){
@@ -1439,22 +1608,31 @@ async function sendMarks(){
  try{
   let next;
   while(next=[...marks].find(([,m])=>!m.saved&&!tried.has(m.id))){
-   const [url,m]=next;tried.add(m.id);
+   const [url,m]=next,again=!!m.sent;tried.add(m.id);
+   m.sent=true;keepMark(url,m);
    let answer,problem;
-   try{answer=await post('/mark',{url,state:m.state,context:m.context,age:Math.max(0,Date.now()-(m.clicked||0))})}catch(err){problem=err}
+   try{answer=await post('/mark',{url,state:m.state,context:m.context,id:m.id,again,undo:m.undo,age:Math.max(0,Date.now()-(m.clicked||0))})}catch(err){problem=err}
    if(marks.get(url)?.id!==m.id) continue;
    if(answer){
     keepMark(url,{...m,saved:answer.at||Date.now()});
-    say(m.state?'Marked '+(m.state==='wont'?"won't apply":'applied')+', and moved to Handled.':'Reopened.');
+    say(m.undo?'Undone.':m.state?'Marked '+(m.state==='wont'?"won't apply":'applied')+', and moved to Handled.':'Reopened.',false,
+     m.undo?null:()=>undoMark(url,m));
    }else if(problem.refused){
-    dropMark(url);restoreRows(url);
-    say('Not saved. The job is back in the list. '+problem.message,true);
+    dropMark(url);
+    if(m.undo) hideMarked(url,m.context.state);else restoreRows(url);
+    say(m.undo?problem.message:'Not saved. The job is back in the list. '+problem.message,true);
    }else keepMark(url,{...m,tries:(m.tries||0)+1});
    showWaiting();
   }
  }finally{sending=false;pendingWrites--}
  if([...marks.values()].some(m=>!m.saved)) retryTimer=setTimeout(sendMarks,Math.min(30000,2000*2**failedRounds++));
  else failedRounds=0;
+}
+function undoMark(url,m){
+ keepMark(url,{state:m.context.state||'',context:{...m.context,state:m.state},undo:m.id,clicked:Date.now(),id:Date.now()+'-'+Math.random()});
+ restoreRows(url);
+ say('Undoing…');
+ sendMarks();
 }
 document.addEventListener('click',e=>{
  const b=e.target.closest('button[data-mark]');
@@ -1484,11 +1662,20 @@ function takeMark(key,text){
  marks.set(url,m);hideMarked(url,m.state);
 }
 try{Object.keys(localStorage).forEach(key=>takeMark(key,localStorage.getItem(key)))}catch(e){}
+window.addEventListener('pageshow',e=>{if(e.persisted) location.reload()});
 window.addEventListener('storage',e=>{
  takeMark(e.key,e.newValue);showWaiting();
+ const reopened=e.key?.startsWith('mark:')&&marks.get(e.key.slice(5));
+ if(reopened?.saved&&!reopened.state&&!pendingWrites&&!rowsOf(e.key.slice(5)).length){saveView();location.reload();return}
  if(!sending&&[...marks.values()].some(m=>!m.saved)){clearTimeout(retryTimer);retryTimer=setTimeout(sendMarks,5000)}
 });
 sendMarks();
+try{
+ Object.keys(localStorage).filter(key=>key.startsWith('wrong:')).forEach(key=>{
+  const url=key.slice(6);reports.set(url,JSON.parse(localStorage.getItem(key)));hideReported(url);
+ });
+}catch(e){}
+sendReports();
 
 // ---------- refresh when a scan finishes
 if(live){
@@ -1578,6 +1765,82 @@ def salary_board_page():
             + '</main></body></html>')
 
 
+def open_reports(reports):
+    return {job_identity(item["url"]): item.get("note", "") for item in reports if item.get("open")}
+
+
+def current_rows(built, marks, reports):
+    """The rows of the last build with what you clicked since then. Only the clicked jobs change."""
+    rows, states = list(built["rows"]), built["states"]
+    changed = {url for url in marks.keys() | states.keys()
+               if (marks.get(url) or {}).get("state", "") != states.get(url, "")}
+    reported = open_reports(reports)
+    jobs = {job_identity(url) for url in changed} | (reported.keys() ^ built["reports"].keys())
+    remarks = {job_identity(url) for url, mark in marks.items()
+               if (mark["verdict"], mark["note"]) != built["remarks"].get(url, ("", ""))}
+    if not jobs and not remarks:
+        return rows
+    mark_of = marks_finder(marks)
+    row_of = {job_identity(r["url"]): r for r in rows}
+
+    def role_of(url):
+        """The role you applied to, as it was then. Else the role as it is now."""
+        saved = (marks.get(url) or {}).get("application") or built["applications"].get(url) or {}
+        row = row_of.get(job_identity(url)) or {}
+        company = saved.get("company") or row.get("company", "")
+        return company and role_identity(dict(company=company, title=saved.get("title") or row.get("title", "")))
+    applied, past, passed = set(), {}, set()
+    for url, mark in marks.items():
+        role, row = role_of(url), row_of.get(job_identity(url))
+        if mark["state"] == "wont" and row:
+            passed.add(row["text"])
+        if mark["state"] == "applied" and row:
+            applied.add(row["opening"])
+        if mark["state"] == "applied" and role:
+            application = mark.get("application") or {}
+            past.setdefault(role[0], []).append({
+                "url": url, "title": application.get("title") or application.get("company", ""),
+                "date": application.get("date") or mark.get("date", "")})
+    roles = {role_of(url) for url in changed} | {role_identity(row_of[job]) for job in jobs if job in row_of}
+    roles.discard("")
+    openings = {row_of[job]["opening"] for job in jobs if job in row_of}
+    companies = {role[0] for role in roles}
+
+    def moved(r):
+        job, role = job_identity(r["url"]), role_identity(r)
+        if job in jobs or r["opening"] in openings:
+            state = mark_of(r["url"]).get("state", "")
+            if state != "wont" and r["opening"] in applied:
+                state = "applied"
+            if not state and r["text"] in passed:
+                state = "wont"
+            if state != r["state"] or (job in reported) != r["reported"]:
+                back = feedback.is_handled(r) or r["reported"] or r.get("application_warning")
+                r = dict(built["before"].get(job) or dict(r, bucket="check") if back else r)
+                r.update(state=state, reported=job in reported)
+                if state in ("applied", "wont"):
+                    r.update(bucket="handled", agent_pending=False)
+                elif state:
+                    r["bucket"] = "luna_filtered"
+                elif job in reported and not r.get("closed"):
+                    r.update(bucket="reported", reported_note=reported[job])
+        if role[0] in companies and r["state"] not in ("applied", "wont") and not r["reported"]:
+            new = max(past.get(role[0], []), key=lambda a: a["date"], default=None)
+            if r.get("application_warning"):
+                r = dict(built["before"].get(job) or r, state=r["state"], application_warning=None)
+            if new and r["ranked"]:
+                r = dict(r, application_warning=new,
+                         soft=[s for s in r["soft"] if s != APPLIED_BEFORE] + [APPLIED_BEFORE])
+                if r["bucket"] == "clean":
+                    r["bucket"] = "check"
+        if job in remarks:
+            mark = mark_of(r["url"])
+            r = dict(r, mark=mark.get("verdict", ""), note=shown_note(mark))
+        return r
+
+    return [moved(r) for r in rows]
+
+
 @contextlib.contextmanager
 def one_build():
     """One build at a time in all processes. A slow one must not put its older page over a newer one."""
@@ -1593,21 +1856,29 @@ def main():
 
 def build():
     started = time.time_ns()
-    feedback.read()
-    rows = [r for r in load(dashboard=True) if not is_jobgether(r)]
+    marks, reports = feedback.read(), rule_reports.load()
+    rows = [r for r in load(dashboard=True, marks=marks, reports=reports) if not is_jobgether(r)]
+    # What a job looks like without your mark, so that Reopen needs no new build.
+    away = {job_identity(r["url"]) for r in rows
+            if feedback.is_handled(r) or r["reported"] or r.get("application_warning")}
+    unmarked = {url: dict(mark, state="") for url, mark in marks.items()}
+    before = {job_identity(r["url"]): r for r in load(dashboard=True, marks=unmarked, reports=[])
+              if job_identity(r["url"]) in away}
     today = str(datetime.date.today())
     main_page = render(rows, today, MAIN, aside=True, started=started)
     archive_page = render(rows, today, ASIDE, aside=False, started=started)
     extra = [(b, b.replace("_", " ").capitalize(), "") for b in private_buckets(rows)]
     runlog.record("report", ok=True, rows=len(rows),
                   viable=viable_count(rows))
+    storage.write_bytes(ROWS, pickle.dumps(dict(
+        rows=rows, before=before, applications={url: mark["application"] for url, mark in marks.items()
+                                                if mark.get("application")},
+        states={url: mark["state"] for url, mark in marks.items()},
+        remarks={url: (mark["verdict"], mark["note"]) for url, mark in marks.items()},
+        reports=open_reports(reports))))
     storage.write_text(OUT, main_page)
     storage.write_text(OUT_NO, archive_page)
     storage.write_text(OUT_SALARY, salary_board_page())
-    if feedback.F.exists() and feedback.F.stat().st_mtime_ns > started:
-        # These pages do not have that mark. With this older time the server builds them again.
-        for page in (OUT, OUT_NO, OUT_SALARY):
-            os.utime(page, ns=(started, started))
     for key, name, _ in extra + SECTIONS:
         items = [r for r in rows if r["bucket"] == key]
         grouped = group_dupes(items)

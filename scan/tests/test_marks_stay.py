@@ -1,7 +1,11 @@
 """A job that you marked must not come back."""
 import base64
+import contextlib
+import io
 import json
 import pathlib
+import pickle
+import re
 import shutil
 import subprocess
 import threading
@@ -10,7 +14,9 @@ import unittest
 from http.client import HTTPConnection
 from unittest import mock
 
-from test_report_holes import HolesCase, listing, marks, report, serve
+from test_report_holes import HolesCase, listing, marks, report, rule_reports, serve
+
+WATCHED = list(serve.WATCH)
 
 NODE = shutil.which("node")
 UUID = "403b3f43-a48d-4e5b-b22f-521fabd98a0e"
@@ -35,11 +41,11 @@ const document={body:{dataset:{built:String(input.built)}},createElement:element
  querySelector:()=>element(),querySelectorAll:s=>s==='.job'?rows:[],
  addEventListener:(n,f)=>(events[n]=events[n]||[]).push(f)};
 const window={addEventListener:(n,f)=>{wins[n]=f}};
-const says=[];const say=m=>says.push(m);
+const says=[];let undo;const say=(m,bad,back)=>{says.push(m);undo=back};
 const live=true,applyFilter=()=>{},saveView=()=>{},bumpCount=()=>{},location={reload(){}};
 const setTimeout=(f,ms)=>{timers.push({f,ms});return timers.length},clearTimeout=()=>{},setInterval=()=>{};
 const fetch=(path,o)=>new Promise((yes,no)=>sent.push({body:JSON.parse(o.body),
- ok:at=>yes({ok:true,status:200,json:async()=>({saved:true,at})}),
+ ok:at=>yes({ok:true,status:200,json:async()=>({saved:true,at,item:{url:JSON.parse(o.body).url}})}),
  status:(s,error)=>yes({ok:false,status:s,json:async()=>({error})}),lost:()=>no(new Error('timeout'))}));
 const settle=async()=>{for(let i=0;i<20;i++)await new Promise(r=>setImmediate(r))};
 const click=(i,state)=>{
@@ -123,6 +129,51 @@ class PageTests(unittest.TestCase):
         self.assertEqual(out["log"], [["applied", ""]])
         self.assertEqual(json.loads(out["disk"]["mark:" + self.URL])["state"], "")
 
+    WRONG = ("const box={dataset:{},value:'US only',classList:element().classList};"
+             "const form={dataset:{url:rows[0].dataset.jobUrl,context:'{}'},classList:element().classList,"
+             "closest:()=>rows[0],querySelector:()=>box};rows[0].querySelector=()=>Object.assign(element(),{querySelector:()=>box});"
+             "sendFeedback(form);await settle();")
+
+    def test_a_wrong_report_is_sent_again_after_an_error(self):
+        out = self.run_page(self.WRONG + "sent[0].status(500,'busy');await settle();log.push(hidden(),reports.size);"
+                            "timers.filter(t=>t.f.name==='sendReports').pop().f();await settle();"
+                            "log.push(sent[1].body.key===sent[0].body.key,sent[1].body.note);"
+                            "sent[1].ok(1);await settle();log.push(hidden(),reports.size)")
+        self.assertEqual(out["log"], [[True], 1, True, "US only", [True], 0])
+        self.assertEqual(out["disk"], {})
+
+    def test_a_refused_wrong_report_puts_the_job_back_with_its_text(self):
+        out = self.run_page(self.WRONG + "box.value='';sent[0].status(400,'say what is wrong');await settle();"
+                            "log.push(hidden(),box.value,reports.size)")
+        self.assertEqual(out["log"], [[False], "US only", 0])
+
+    def test_an_unsent_wrong_report_is_sent_when_the_page_opens_again(self):
+        out = self.run_page("await settle();log.push(hidden(),sent[0].body.note)", disk={
+            "wrong:" + self.URL: json.dumps(dict(note="US only", context={}, key="k"))})
+        self.assertEqual(out["log"], [[True], "US only"])
+
+    def test_undo_shows_the_job_again_and_saves_that(self):
+        out = self.run_page("click(0,'wont');await settle();sent[0].ok(5);await settle();log.push(hidden());"
+                            "undo();await settle();log.push(hidden(),states(),sent[1].body.undo===sent[0].body.id);"
+                            "sent[1].ok(9);await settle();log.push(hidden(),!!undo)")
+        self.assertEqual(out["log"], [[True], [False], ["wont", ""], True, [False], False])
+
+    def test_the_page_says_when_it_sends_a_click_again(self):
+        out = self.run_page("click(0,'wont');await settle();sent[0].lost();await settle();again();await settle();"
+                            "log.push(...sent.map(s=>s.body.again),sent[0].body.id===sent[1].body.id)")
+        self.assertEqual(out["log"], [False, True, True])
+
+    def test_a_refused_undo_hides_the_job_again(self):
+        out = self.run_page("click(0,'wont');await settle();sent[0].ok(5);await settle();undo();await settle();"
+                            "sent[1].status(400,'too old');await settle();log.push(hidden(),says.pop())")
+        self.assertEqual(out["log"], [[True], "too old"])
+
+    def test_undo_works_after_another_tab_dropped_the_saved_mark(self):
+        out = self.run_page("click(0,'wont');await settle();sent[0].ok(5);await settle();"
+                            f"wins.storage({{key:'mark:{self.URL}',newValue:null}});"
+                            "undo();await settle();log.push(hidden(),states())")
+        self.assertEqual(out["log"], [[False], ["wont", ""]])
+
     def test_a_mark_in_another_tab_hides_the_job_here(self):
         out = self.run_page("wins.storage({key:'mark:'+rows[0].dataset.jobUrl,newValue:"
                             "JSON.stringify({state:'wont',context:{},id:'y',saved:2000})});log.push(hidden())")
@@ -185,6 +236,8 @@ class SameJobTests(HolesCase):
     def test_an_application_holds_when_the_company_name_is_spelled_with_spaces(self):
         self.write_board({"https://a.example/1": listing(company="Torc Robotics"),
                           "https://b.example/2": listing(company="torcrobotics")})
+        ad = dict(title="Senior Quality Engineer", loc="", body=" ".join(f"word{i}" for i in range(80)))
+        report.bodies.load.return_value = {"https://a.example/1": ad, "https://b.example/2": ad}
         marks.set_fields("https://a.example/1", row=dict(company="Torc Robotics", title="Senior Quality Engineer"), state="applied")
         self.assertEqual({r["state"] for r in report.load()}, {"applied"})
 
@@ -274,29 +327,147 @@ class SaveTests(HolesCase):
         self.assertEqual(status, 500)
 
 
+class ClickTests(HolesCase):
+    """A click saves the mark and moves the job. The next page load needs no build."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("OUT", "OUT_NO", "OUT_SALARY", "ROWS"):
+            self.patch(report, name, self.root / f"{name}.html")
+        for name, file in (("PAGE", report.OUT), ("ASIDE", report.OUT_NO), ("SALARY", report.OUT_SALARY),
+                           ("ROWS", report.ROWS), ("WATCH", [self.board, self.google])):
+            self.patch(serve, name, file)
+        self.patch(serve, "_pages", {})
+        self.patch(report.runlog, "record", mock.Mock())
+        text = {"title": "SDET", "loc": "Remote", "body": "The same long text of one posting."}
+        report.bodies.load.return_value = {
+            "https://a.example/1": text, "https://b.example/9": text,
+            "https://c.example/3": dict(text, loc="Berlin")}
+        self.write_board({
+            "https://a.example/1": listing(title="SDET"),
+            "https://b.example/9": listing(title="SDET"),
+            "https://c.example/3": listing(title="SDET", check=["Location unclear"]),
+            "https://a.example/4": listing(title="QA Lead"),
+            "https://a.example/5": listing(title="QA Lead", company="other", blocked=["US only"]),
+            "https://boards.greenhouse.io/x/jobs/600": listing(title="QA Engineer", company="x"),
+            "https://a.example/careers?gh_jid=600": listing(title="QA Engineer II", company="x"),
+            "https://a.example/7": listing(title="Tester", company="gone", closed="2026-12-01")})
+        self.urls = list(json.loads(self.board.read_text()))
+        out = contextlib.redirect_stdout(io.StringIO())
+        out.__enter__()
+        self.addCleanup(out.__exit__, None, None, None)
+        report.main()
+        self.patch(serve, "build_report", mock.Mock(side_effect=AssertionError("a click started a build")))
+
+    def place(self, url):
+        """The page and the section that show this job."""
+        found = []
+        for which in (serve.PAGE, serve.ASIDE):
+            for section in serve.page(which).decode().split('<details id="')[1:]:
+                if f'data-job-url="{url}"' in section:
+                    found.append((which.name, section[:section.index('"')]))
+        return found
+
+    def click(self, url, state):
+        row = next(r for r in report.load(dashboard=True) if report.job_identity(r["url"]) == report.job_identity(url))
+        serve.set_mark(url, state=state, context=dict(
+            company=row["company"], title=row["title"], state=row["state"], urls=[url]))
+
+    def test_a_marked_job_moves_and_a_reopened_job_goes_back(self):
+        url = "https://a.example/4"
+        before = self.place(url)
+        self.assertEqual(before, [("OUT.html", "clean")])
+        for state in ("wont", "applied"):
+            self.click(url, state)
+            self.assertEqual(self.place(url), [("OUT_NO.html", "handled")])
+            self.click(url, "")
+            self.assertEqual(self.place(url), before)
+
+    def test_a_job_that_was_marked_before_the_build_can_be_reopened(self):
+        url = "https://a.example/4"
+        before = self.place(url)
+        self.click(url, "wont")
+        with mock.patch.object(serve, "build_report", report.main):
+            serve.build_report()
+        self.assertEqual(self.place(url), [("OUT_NO.html", "handled")])
+        self.click(url, "")
+        self.assertEqual(self.place(url), before)
+
+    def test_every_click_gives_the_lists_of_a_full_build(self):
+        first = pickle.loads(report.ROWS.read_bytes())
+        for url in self.urls:
+            for states in (("wont",), ("applied",), ("wont", ""), ("applied", ""), ("applied", "wont")):
+                marks.F.unlink(missing_ok=True)
+                for state in states:
+                    self.click(url, state)
+                quick = report.current_rows(first, marks.read(), [])
+                full = report.load(dashboard=True)
+                self.assertEqual(*[sorted((report.job_identity(r["url"]), r["bucket"], r["state"],
+                                           bool(r.get("application_warning"))) for r in rows)
+                                   for rows in (quick, full)], (url, states))
+
+    def test_the_warning_goes_away_with_the_application(self):
+        self.write_board({"https://a.example/4": listing(title="QA Lead"), "https://a.example/8": listing(title="SDET")})
+        for state in ("", "wont"):
+            marks.F.unlink(missing_ok=True)
+            self.click("https://a.example/4", "applied")
+            report.main()
+            self.assertEqual(self.place("https://a.example/8"), [("OUT.html", "check")])
+            self.click("https://a.example/4", state)
+            self.assertEqual(self.place("https://a.example/8"), [("OUT.html", "clean")])
+
+    def test_the_warning_names_the_newest_application(self):
+        urls = [f"https://a.example/{i}" for i in (4, 5, 6)]
+        self.write_board({u: listing(title=title) for u, title in zip(urls, ("QA Lead", "SDET", "QA Architect"))})
+        self.click(urls[0], "applied")
+        report.main()
+        self.click(urls[1], "applied")
+        self.click(urls[0], "")
+        built = report.pickle.loads(report.ROWS.read_bytes())
+        for rows in (report.current_rows(built, marks.load(), []), report.load(dashboard=True)):
+            found = {r["url"]: (r.get("application_warning") or {}).get("url") for r in rows}
+            self.assertEqual(found, {urls[0]: urls[1], urls[1]: None, urls[2]: urls[1]})
+
+    def test_a_note_from_the_terminal_shows_without_a_build(self):
+        marks.set_fields("https://a.example/4", verdict="bad", note="pays too little")
+        page = serve.page(serve.PAGE).decode()
+        self.assertIn("pays too little", page)
+        self.assertIn('data-mark="bad"', page)
+
+    def test_a_reported_job_moves_without_a_build(self):
+        url = "https://a.example/4"
+        before = self.place(url)
+        rule_reports.load.return_value = [dict(url=url, note="hiring in India only", open=True)]
+        serve._pages.clear()
+        self.assertEqual(self.place(url), [("OUT.html", "reported")])
+        self.assertIn("hiring in India only", serve.page(serve.PAGE).decode())
+        rule_reports.load.return_value = []
+        serve._pages.clear()
+        self.assertEqual(self.place(url), before)
+
+    def test_the_page_is_newer_than_the_marks_on_it(self):
+        self.click("https://a.example/4", "wont")
+        built = int(re.search(r'data-built="(\d+)"', serve.page(serve.PAGE).decode())[1])
+        self.assertGreaterEqual(built, marks.F.stat().st_mtime_ns // 10**6)
+
+    def test_an_unreadable_file_gives_the_last_built_page(self):
+        serve.ROWS.write_bytes(b"damaged")
+        with mock.patch.object(serve.traceback, "print_exc"):
+            self.assertEqual(serve.page(serve.PAGE), serve.PAGE.read_bytes())
+
+    def test_the_files_of_your_clicks_start_no_build(self):
+        names = {f.name for f in WATCHED}
+        self.assertFalse(names & {"feedback.json", "rule-reports.json"})
+        self.assertIn("board-seen.json", names)
+
+
 class BuildTests(HolesCase):
     def setUp(self):
         super().setUp()
-        for name in ("OUT", "OUT_NO", "OUT_SALARY"):
+        for name in ("OUT", "OUT_NO", "OUT_SALARY", "ROWS"):
             patch = mock.patch.object(report, name, self.root / f"{name}.html")
             patch.start()
             self.addCleanup(patch.stop)
-
-    def test_a_page_built_while_a_mark_was_saved_counts_as_old(self):
-        real = report.load
-
-        def load(**options):
-            rows = real(**options)
-            time.sleep(0.02)
-            marks.set_fields("https://a.example/1", state="wont")
-            return rows
-
-        with mock.patch.object(report, "load", load), mock.patch.object(report.runlog, "record"):
-            report.main()
-        self.assertLess(report.OUT.stat().st_mtime_ns, marks.F.stat().st_mtime_ns)
-        with mock.patch.object(report.runlog, "record"):
-            report.main()
-        self.assertGreater(report.OUT.stat().st_mtime_ns, marks.F.stat().st_mtime_ns)
 
     def test_marks_that_cannot_be_read_stop_the_build(self):
         report.OUT.write_text("the last good page")

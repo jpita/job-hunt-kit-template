@@ -963,8 +963,9 @@ class DailyConfirmationTests(unittest.TestCase):
         """The whole flow: found, reviewed, shown, marked, read again by the board, put up again."""
         keep = self.posting(1)
         excluded = self.posting(2, title='Lead QA Engineer', loc='Remote Germany', body=self.GERMANY)
-        passed = self.posting(3, title='QA Manager')
-        applied = self.posting(4, title='Staff QA Engineer')
+        long = self.TEXT + ' ' + ' '.join(f'word{i}' for i in range(60))
+        passed = self.posting(3, title='QA Manager', body=long)
+        applied = self.posting(4, title='Staff QA Engineer', body=long)
         jobs = [keep, excluded, passed, applied]
         calls = []
         def shown():
@@ -981,7 +982,8 @@ class DailyConfirmationTests(unittest.TestCase):
             if day == 4:
                 # Three jobs are put up again under new links with the same text.
                 jobs += [self.posting(5, title='Lead QA Engineer', loc='Remote Germany', body=self.GERMANY),
-                         self.posting(6, title='QA Manager'), self.posting(7, title='Staff QA Engineer')]
+                         self.posting(6, title='QA Manager', body=long),
+                         self.posting(7, title='Staff QA Engineer', body=long)]
             if day == 6:
                 jobs[0] = dict(keep, body=keep['body'] + ' New: on-call duty one week each month.')
             result, call, _ = self.daily_run(*jobs)
@@ -1023,11 +1025,12 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual(report.load()[0]['bucket'], 'clean')
 
     def test_manual_states_and_an_applied_role_on_another_url_are_preserved(self):
-        self.add()
+        ad = 'Test the payments platform. ' + ' '.join(f'word{i}' for i in range(60))
+        self.add(body=ad)
         marks.set_fields(self.url, state='applied', note='Submitted')
         agent.snapshot(self.before)
         another = self.url[:-1] + '2'
-        self.add(another)
+        self.add(another, body=ad)
         untouched = marks.F.read_bytes()
         _, call = self.run_check()
         call.assert_not_called()
