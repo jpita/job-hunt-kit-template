@@ -66,8 +66,8 @@ class PostingTests(unittest.TestCase):
         snapshot = self.profile / "before.json"
         snapshot.write_text('{"version":1,"jobs":{}}')
         (temp / "board-seen.json").write_text(json.dumps({
-            url: {"title": "Unverified posting", "company": "Sample", "date": date.today().isoformat()}
-            for url in (match, removed)}))
+            url: {"title": f"Unverified posting {name}", "company": f"Sample {name}", "date": date.today().isoformat()}
+            for name, url in (("A", match), ("B", removed))}))
         self.command("scan/scan_agent.py", "--since", snapshot)
         summary = json.loads((self.profile / "summary.json").read_text())
         self.assertEqual(summary["reviewed"], 2)
