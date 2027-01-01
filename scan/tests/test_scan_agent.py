@@ -584,6 +584,10 @@ class DailyConfirmationTests(unittest.TestCase):
                  'We are hiring remote engineers in Argentina and Colombia for this team.', 'remote', 'check'),
                 ('Remote', 'It says "Candidates must reside in Argentina to apply for this remote role".',
                  'Candidates must reside in Argentina to apply for this remote role.', 'remote', 'country'),
+                ('Remote', 'It says "This remote position is based in Montréal and supports the QA team".',
+                 'This remote position is based in Montréal and supports the QA team.', 'remote', 'country'),
+                ('Remote', 'It says "This remote position is based in Irvine, CA and supports the QA team".',
+                 'This remote position is based in Irvine, CA and supports the QA team.', 'remote', 'country'),
                 ('', 'Abroad.', 'Test the product.', 'onsite', 'check'),
                 ('Office Two', 'Abroad.', 'Test the product.', 'onsite', 'check'),
                 ('São Paulo, Brazil', 'Outside the scope.', 'Test the product.', 'onsite', 'check')]:

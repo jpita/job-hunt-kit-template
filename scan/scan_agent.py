@@ -441,12 +441,19 @@ def foreign_place(job, value, quotes):
                and hires_abroad(quote) for quote in quotes)
 
 
+# "Irvine, CA". A plain code pattern would also match "web, API".
+CITY_STATE = re.compile(
+    r'\b[A-Z][a-z]+, (?:A[KLRZ]|C[AOT]|D[CE]|FL|GA|HI|I[ADLN]|K[SY]|LA|M[ADEINOST]|N[CDEHJMVY]|O[HKR]|PA|RI|S[CD]|T[NX]|UT|V[AT]|W[AIVY]'
+    r'|AB|BC|MB|NB|NS|ON|QC|SK)\b')
+
+
 def hires_abroad(quote):
     """The sentence names a country or city abroad, and no place where a remote job is valid for you."""
     # "Anywhere in Canada" is Canada, and the word "us" is not the United States.
     quote = re.sub(r'\b(?:[Aa]nywhere (?:in|within) |us\b)', '', quote)
     code = rules.remote_country(quote)
-    return bool((rules.COUNTRY_RX.search(quote) or rules.PLACE_RX.search(quote))
+    spelled = places._plain(quote) + ' / ' + quote
+    return bool((rules.COUNTRY_RX.search(spelled) or rules.PLACE_RX.search(spelled) or CITY_STATE.search(quote))
                 and not rules.location_allowed(quote, remote=True)
                 and not (code and not places.locked_to(quote, rules.REMOTE_COUNTRIES[code])))
 
