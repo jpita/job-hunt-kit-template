@@ -228,6 +228,16 @@ class SameJobTests(HolesCase):
         serve.set_mark(board, context=dict(company="circle", title="Senior Quality Engineer", state="", urls=[board]), state="wont")
         self.assertEqual({r["state"] for r in report.load()}, {"wont"})
 
+    def test_the_newest_review_of_one_link_decides_and_yours_always_wins(self):
+        old, new = (f"https://jobs.ashbyhq.com/{name}/{UUID}" for name in ("acme", "Acme"))
+        closed = dict(verdict="", state="luna_filtered", note="Closed", date="2026-10-19")
+        glance = dict(verdict="", state="", note="Worth a glance", date="2026-12-16")
+        self.assertEqual("", report.marks_finder({old: closed, new: glance})(new)["state"])
+        newer_filter = {old: dict(closed, date="2026-12-20"), new: glance}
+        self.assertEqual("luna_filtered", report.marks_finder(newer_filter)(new)["state"])
+        yours = {old: dict(closed, state="wont"), new: glance}
+        self.assertEqual("wont", report.marks_finder(yours)(new)["state"])
+
     def test_a_filter_verdict_on_another_link_does_not_hide_the_job(self):
         board, site = "https://boards.greenhouse.io/acme/jobs/6146737004", "https://acme.example/jobs?gh_jid=6146737004"
         self.write_board({board: listing(), site: listing()})

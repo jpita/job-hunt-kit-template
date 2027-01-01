@@ -441,8 +441,7 @@ def marks_finder(marks):
     marks_by_job, marks_by_link = {}, {}
     # A mark you made beats a filter verdict, and a newer mark beats an older one.
     def weight(mark):
-        return (feedback.is_handled(mark), mark.get("state") != "luna_filtered",
-                mark.get("date", ""))
+        return (mark.get("state") in ("applied", "wont"), mark.get("date", ""), feedback.is_handled(mark))
 
     for url, mark in marks.items():
         for found, key in ((marks_by_job, job_identity(url)), (marks_by_link, link_identity(url))):
