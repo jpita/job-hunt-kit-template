@@ -1239,6 +1239,28 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual((result['reviewed'], result['failed'], result['pending']), (1, 0, 0))
         self.assertFalse(list(self.root.glob('run/reviews/*/failure.json')))
 
+    def test_two_spellings_of_a_linkedin_job_are_covered_by_one_review(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        report.GOOGLE.write_text(json.dumps([
+            dict(url=url, company='example', title='Senior QA Engineer', hard=[], soft=[], bucket='check', loc='Remote LATAM',
+                 first_seen='2026-10-08', posted='', pay='', source_section='linkedin_jobs') for url in (link, link + '%23')]))
+        def gone(row, *_arguments, **_options):
+            return dict(input_type='url', access_status='closed', job=dict(url=row['url'], title='Senior QA Engineer', body=''),
+                        closure_evidence={'current_board_read': True, 'target_absent': True})
+        with mock.patch.object(agent, 'prepare_source', side_effect=gone):
+            result, _ = self.run_check(lambda source, *_: self.output(source, 'closed'))
+        self.assertEqual((result['reviewed'], result['cached'], result['failed'], result['pending']), (1, 1, 0, 0))
+
+    def test_a_failure_of_an_earlier_run_is_not_taken_from_this_count(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        for url in (link, link + '%23'):
+            self.add(url)
+        def no_answer(*_):
+            raise ValueError('no answer')
+        self.assertEqual(self.run_check(no_answer)[0]['failed'], 2)
+        result, _ = self.run_check(lambda source, *_: self.output(source))
+        self.assertEqual((result['reviewed'], result['failed'], result['pending']), (1, 0, 0))
+
     def test_a_link_you_marked_keeps_your_mark_when_its_other_spelling_is_reviewed(self):
         link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
         self.add(link)

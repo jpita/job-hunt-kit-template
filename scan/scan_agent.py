@@ -888,7 +888,10 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             browser_reader.ask_ahead(row)
         return excluded
 
+    failed = set()
+
     def keep_failure(key, audit):
+        failed.add(key)
         storage.write_json(audit / 'failure.json', pending[key], indent=2)
         row = use_browser and browser_limit == math.inf and rows.get(key)
         if row:
@@ -938,6 +941,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         if key in tried_again and number > len(targets[:limit]):
             # The first try is in the counts and in the failure list already. This try replaces it.
             counts['failed'] -= 1
+            failed.discard(key)
             (audit / 'failure.json').unlink(missing_ok=True)
         before = script_verdict(row, cache)
         storage.write_json(audit / 'script-verdict.json', before, indent=2)
@@ -1034,17 +1038,14 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 decision['closure_evidence'] = source.get('closure_evidence')
             outcome = persist(url, row, job, decision, audit,
                                           rebuild=False, review_version=version)
+            covered = outcome.pop('aliases', ())
             pending.pop(key)
             if outcome['status'] == 'routed':
-                # The review is saved for every spelling of this link that the board or Google store holds.
-                link = report.link_identity(url)
-                for other in [k for k in pending if k in rows and {'boards', 'google'} & set(rows[k].get('sources') or ())
-                              and report.link_identity(rows[k]['url']) == link]:
+                # The review is saved for these other spellings of the link too.
+                for other in [k for k in pending if k in rows and rows[k]['url'] in covered]:
                     pending.pop(other)
-                    failure = audit_root / hashlib.sha256(other.encode()).hexdigest()[:16] / 'failure.json'
-                    if failure.exists():
-                        failure.unlink()
-                        counts['failed'] -= 1
+                    (audit_root / hashlib.sha256(other.encode()).hexdigest()[:16] / 'failure.json').unlink(missing_ok=True)
+                    counts['failed'] -= other in failed
                     counts['cached'] += 1
             scan_agent_state.save(pending)
             counts['reviewed'] += 1

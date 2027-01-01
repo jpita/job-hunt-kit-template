@@ -329,7 +329,7 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
                      and actual.get('application_warning')))
     if actual['bucket'] != expected and not protected:
         raise ValueError('Routing verification failed: '+actual['bucket'])
-    return dict(status='routed', changed=True, destination=f'Done with → {NAME} filtered' if bucket in ARCHIVE else LABELS[bucket])
+    return dict(status='routed', changed=True, aliases=aliases, destination=f'Done with → {NAME} filtered' if bucket in ARCHIVE else LABELS[bucket])
 
 
 def settle_saved(shared, backup, pages=None):
