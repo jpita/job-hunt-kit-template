@@ -260,6 +260,16 @@ class RelayTests(Profile):
         self.assertIn({'type': 'screenshot_relay', 'status': 'saved'}, trace)
         self.assertFalse(any('QUJD' in json.dumps(event) for event in trace))
 
+    def test_a_screenshot_nobody_asked_for_is_not_kept_in_the_trace(self):
+        self.chrome({7001: 'https://jobs.example/p/1'})
+        trace = self.root / 'trace.jsonl'
+        lines = [call_line('c2', 'computer', action='screenshot', tabId=7001), picture_line('c2')]
+        with mock.patch.object(chrome_bridge, 'post_evidence', return_value='rejected'), \
+                mock.patch.object(sys, 'stdin', io.StringIO(''.join(lines))):
+            chrome_bridge.relay_chrome_output('http://127.0.0.1:1/route/next', str(trace))
+        self.assertNotIn('QUJD', trace.read_text())
+        self.assertIn('"rejected"', trace.read_text())
+
     def test_a_good_result_is_saved_and_other_script_results_are_ignored(self):
         evidence = {'resolved_url': 'https://jobs.example/p/1', 'page_title': 'Role', 'body': 'a=b; c&d'}
         sent, _ = self.relay([

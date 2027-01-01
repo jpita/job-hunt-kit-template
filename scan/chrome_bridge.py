@@ -990,7 +990,7 @@ def relay_chrome_output(next_url, trace_path):
             event = json.loads(line)
             message = event.get('message')
             blocks = message.get('content') or [] if isinstance(message, dict) else []
-            forwarded = False
+            forwarded = '"type":"image"' in line.replace(' ', '')
             for block in blocks:
                 if not isinstance(block, dict):
                     continue
