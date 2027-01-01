@@ -767,6 +767,7 @@ if (['www.linkedin.com', 'linkedin.com'].includes(location.hostname) && (jobs ||
           await S(100);
         }
       };
+      const promoted = /^\s*(?:promoted|promovido|patrocinado)(?:\s|$)/im;
       const embedLabel = /^(?:embed this post|incorporar (?:esta|essa) publicação)$/i;
       const deepAll = (selector, root = document) => {
         const found = [...root.querySelectorAll(selector)];
@@ -810,7 +811,7 @@ if (['www.linkedin.com', 'linkedin.com'].includes(location.hostname) && (jobs ||
           const card = candidates[index++];
           const control = card.querySelector('button[aria-label*="control menu for post" i], button[aria-label*="menu de controle" i]');
           const text = postText(card);
-          if (!control || text.length < 40) continue;
+          if (!control || text.length < 40 || promoted.test(card.innerText)) continue;
           control.scrollIntoView({block: 'center'});
           await S(200);
           if (!control.isConnected) continue;

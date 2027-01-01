@@ -440,6 +440,9 @@ class LinkedInFeedTests(unittest.TestCase):
     def test_the_feed_reader_returns_more_text_than_it_shows(self):
         self.assertIn("evidence: text.slice(0, 300), text: text.slice(0, 2500)", chrome_bridge.DISCOVERY_JS)
 
+    def test_the_feed_reader_leaves_the_menu_of_an_ad_closed(self):
+        self.assertIn("|| promoted.test(card.innerText)) continue;\n          control.scrollIntoView", chrome_bridge.DISCOVERY_JS)
+
     def test_the_filter_reads_the_whole_post(self):
         intro = "Our team is hiring a QA engineer. Recursos and benefits below. " * 6
         post = dict(url="https://www.linkedin.com/feed/update/urn:li:activity:1/", title=intro[:100],
