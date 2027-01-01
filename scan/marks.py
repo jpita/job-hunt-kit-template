@@ -132,7 +132,9 @@ def set_fields(url, *, row=None, by_review=False, at=None, **fields):
                         or str(datetime.date.today())}
         entry.update({k: v for k, v in fields.items()
                       if k in ("verdict", "state", "note")})
-        entry["date"] = str(datetime.date.today())
+        # The newest decision on a link counts. A rating or a note alone is no decision, so it keeps the old day.
+        if "state" in fields or by_review:
+            entry["date"] = str(datetime.date.today())
         if "state" in fields and not by_review:
             entry["at"] = at or now()
         marks[url] = entry
