@@ -84,7 +84,7 @@ NO_QUOTE = 'Exclusion lacked a verified posting quote.'
 # The reason of a removed rule that put a rejected role back on the list for words like "test automation".
 ROLE_OVERRIDE = 'Role title and required tools conflict with the exclusion.'
 # Raise it when guard_exclusion accepts more quotes, so the jobs the older check turned down are judged again.
-QUOTE_RULE = 3
+QUOTE_RULE = 4
 SAVED_TEXT = 'saved text'
 LIMIT = re.compile(r"you.ve hit your .*limit|usage limit|rate limit", re.I)
 
@@ -407,7 +407,7 @@ COUNTRY_QUOTE = re.compile(
 ABOUT_YOU = re.compile(
     r'\b(?:located|based|resid\w+|live|living|candidates?|applicants?|hir(?:e|es|ing)|eligible|authori[sz]\w+|open to|remote\w*'
     r'|work(?:ing)? (?:from|in|within)|(?:role|position|job|contract) (?:is|in)|relocat\w+)\b', re.I)
-ABOUT_OTHERS = re.compile(r'\b(?:customers?|clients?|users?|offices|headquarter\w*|founded)\b|' + rules.PAY_CONTEXT.pattern, re.I)
+ABOUT_OTHERS = re.compile(r'\b(?:customers?|clients?|users?|offices (?:in|across|around)|offices? (?:are|is)|headquarter\w*|founded)\b|' + rules.PAY_CONTEXT.pattern, re.I)
 # A posting states the work arrangement as a one or two word label.
 ONSITE_LABEL = re.compile(r'\b(?:hybrid|h[íi]brid[oa]|on[- ]?site|presencial|in[- ]office)\b', re.I)
 
@@ -432,15 +432,42 @@ def foreign_place(job, value, quotes):
     """The posting names the place abroad that the reviewer excludes, in its location or in a quoted sentence.
 
     The reviewer reads the sentence, so no list of restriction phrases is needed here. A job with remote work
-    needs the sentence: its location alone does not say who can apply."""
+    needs a sentence: its location alone does not say who can apply."""
     loc = job.get('loc') or ''
     if value.get('arrangement') != 'remote' and not (value.get('arrangement') != 'onsite' and places.remote_offered(job, loc)):
-        if places.names_place(loc):
-            return places.known(loc) and not rules.location_allowed(loc)
-    return any(len(quote.split()) >= 6 and ABOUT_YOU.search(quote) and not ABOUT_OTHERS.search(quote)
-               and hires_abroad(quote) for quote in quotes)
+        if places.names_place(loc) and places.known(loc):
+            return not rules.location_allowed(loc)
+        # A label such as "Hybrid" names no place. The country of the review counts when the posting names it too.
+        body = '\n'.join(line for line in _lines(job) if not ABOUT_OTHERS.search(line))
+        named = [match[0] for match in rules.COUNTRY_RX.finditer(value['reason'])]
+        if (value.get('arrangement') == 'onsite' and places.wants_office(loc) and named and not config.HOME.search(places.advert(job.get('body')))
+                and all(hires_abroad(name) and re.search(r'\b' + re.escape(name) + r'\b', body) for name in named)):
+            return True
+    if any(len(quote.split()) >= 6 and ABOUT_YOU.search(quote) and not ABOUT_OTHERS.search(quote) and hires_abroad(quote)
+           for quote in quotes):
+        return True
+    # A right answer without its quote: the posting itself must hold the sentence, and its location must be abroad.
+    place = re.sub('^' + places.REMOTE + ' / ', '', loc)
+    if not places.names_place(loc) or rules.location_allowed(loc, remote=True) or rules.remote_country(loc):
+        return False
+    if hires_abroad(loc) and any(HIRING_COUNTRY.search(quote) for quote in quotes):
+        return True
+    return any(TIED.search(line) and not ABOUT_OTHERS.search(line)
+               and (hires_abroad(line) or re.search(r'\b' + re.escape(place) + r'\b', line)
+                    and not rules.location_allowed(line, remote=True) and not rules.remote_country(line))
+               for line in _lines(job))
 
 
+def _lines(job):
+    return re.split(r'\n|(?<=[a-z)][.!?]) ', places.advert(job.get('body')))
+
+
+# An employer in many countries writes this too, so it counts only next to a location abroad.
+HIRING_COUNTRY = re.compile(r"\bin the country (?:you['’]?re|you are) hired in\b", re.I)
+# A sentence that ties the job or the person to one place. A company that is "based in Toronto" says nothing here.
+TIED = re.compile(
+    r'\b(?:role|position|job|contract)\b[^.]{0,20}\b(?:located|based) in\b|\b(?:role|position|job) is (?:fully )?remote (?:across|within|in)\b'
+    r'|\bcandidate\b[^.]{0,20}\b(?:needed|required|expected) to be in\b|^(?:location: ?)?(?:physically|currently) (?:located|living|based) in\b', re.I)
 # "Irvine, CA". A plain code pattern would also match "web, API".
 CITY_STATE = re.compile(
     r'\b[A-Z][a-z]+, (?:A[KLRZ]|C[AOT]|D[CE]|FL|GA|HI|I[ADLN]|K[SY]|LA|M[ADEINOST]|N[CDEHJMVY]|O[HKR]|PA|RI|S[CD]|T[NX]|UT|V[AT]|W[AIVY]'
