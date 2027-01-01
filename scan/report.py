@@ -11,7 +11,7 @@ run, and this merges them.
 Nothing is hidden. Every job either scanner saw appears here, tagged with where
 it came from and the day it first showed up.
 """
-import base64, contextlib, fcntl, functools
+import base64, contextlib, fcntl, functools, hashlib
 import datetime, html, json, os, pathlib, pickle, re, time
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
@@ -324,6 +324,10 @@ def name_parts(row):
     return "" if unknown else company, " ".join(row["title"].casefold().split()), unknown
 
 
+# The last comparison of each title. A long review run loads the rows many times and changes one job each time.
+_compared = {}
+
+
 def set_openings(rows, cache):
     """Compare the ads that have the same title. One opening can have many links.
 
@@ -357,8 +361,18 @@ def set_openings(rows, cache):
             return 0
         return shared / fewer
 
-    for same in found.values():
-        texts = {r["url"]: read(r["url"]) for r, _ in same} if len(same) > 1 else {}
+    for title, same in found.items():
+        if len(same) == 1:
+            continue
+        asked = sorted((r["url"], company, r["first_seen"], place(r), (cache.get(r["url"]) or {}).get("body") or "")
+                       for r, company in same)
+        asked = hashlib.sha256(repr(asked).encode("utf-8", "surrogatepass")).digest()
+        known, answer = _compared.get(title, (None, None))
+        if known == asked:
+            for r, _ in same:
+                r["opening"], r["text"] = answer[r["url"]]
+            continue
+        texts = {r["url"]: read(r["url"]) for r, _ in same}
         openings = {}
         for r, company in sorted(same, key=lambda item: (item[0]["first_seen"], item[0]["url"])):
             words, ad = texts.get(r["url"], ("", set()))
@@ -371,6 +385,7 @@ def set_openings(rows, cache):
                     r["text"] = next((old["text"] for old, _ in links if place(r) and place(r) == place(old)
                                       and words == texts[old["url"]][0]), r["url"])
             openings.setdefault(r["opening"], []).append((r, company))
+        _compared[title] = asked, {r["url"]: (r["opening"], r["text"]) for r, _ in same}
 
 
 def is_jobgether(row):
