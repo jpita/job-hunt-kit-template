@@ -936,6 +936,9 @@ def unreadable(body):
     return ''
 
 
+IMAGE_DATA = re.compile(r'("type": ?"base64"[^{}]*?"data": ?")[A-Za-z0-9+/=]+')
+
+
 def other_script(arguments):
     """The session ran a script of its own, so the result says nothing about the page script."""
     steps = [arguments] + [step.get('input') or {} for step in arguments.get('actions') or [] if isinstance(step, dict)]
@@ -990,7 +993,7 @@ def relay_chrome_output(next_url, trace_path):
             event = json.loads(line)
             message = event.get('message')
             blocks = message.get('content') or [] if isinstance(message, dict) else []
-            forwarded = '"type":"image"' in line.replace(' ', '')
+            forwarded = False
             for block in blocks:
                 if not isinstance(block, dict):
                     continue
@@ -1083,7 +1086,7 @@ def relay_chrome_output(next_url, trace_path):
                     state = post(evidence)
                     trace.write(json.dumps({'type': 'linkedin_relay', 'status': state}) + '\n')
             if not forwarded:
-                trace.write(line)
+                trace.write(IMAGE_DATA.sub(r'\1', line))
             trace.flush()
         closed = tabs.close_left()
         if closed:
