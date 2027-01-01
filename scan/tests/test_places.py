@@ -133,6 +133,34 @@ class DecideTests(unittest.TestCase):
             self.assertIs(places.decide(job, value, None), value)
 
 
+class SettledPlaceTests(unittest.TestCase):
+    def decide(self, loc, body, arrangement="unclear"):
+        import unittest.mock
+        shared = unittest.mock.Mock()
+        shared.evidence_registry.return_value = {"e1": dict(field="title", text="QA Engineer")}
+        shared.resolve_evidence.return_value = ["QA Engineer"]
+        value = dict(bucket="check", access_status="live", location_eligible="unclear", software_qa="yes", arrangement=arrangement,
+                     legal_restriction=False, reason="Unclear.", evidence_ids=["e1"])
+        return places.decide(dict(title="QA Engineer", loc=loc, body=body), value, shared)["bucket"]
+
+    def test_a_time_zone_to_live_in_is_a_place_abroad(self):
+        self.assertEqual(self.decide("Remote / Boston", "Must be located in the PST/MST timezone."), "country")
+        self.assertEqual(self.decide("Remote / Boston", "Must be based in the Pacific time zone."), "country")
+        for loc, body in (("Remote / Boston", "Must be located in the PST or EST time zone."),
+                          ("Remote / Boston", "Must be located in the Pacific or Eastern time zone."),
+                          ("Remote / Boston", "You overlap with the PST time zone."), ("Remote / Boston", "Must be located in the EST time zone."),
+                          ("Remote / Brazil", "Must be located in the PST/MST timezone.")):
+            self.assertNotEqual(self.decide(loc, body), "country")
+
+    def test_an_office_job_at_home_is_not_a_wrong_country(self):
+        self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", "Test the product.", "onsite"), "onsite")
+        self.assertEqual(self.decide("São Paulo, Brazil", "Test the product.", "onsite"), "check")
+
+    def test_a_remote_choice_in_the_location_line_counts_under_a_hybrid_label(self):
+        self.assertEqual(self.decide("Hybrid / Santa Clara, CA", "Location: Santa Clara, CA / Remote, US. Test the product."), "check")
+        self.assertEqual(self.decide("Hybrid / Santa Clara, CA", "Location: Santa Clara, CA. Test the product."), "country")
+
+
 class FindTests(unittest.TestCase):
     def find(self, url, body, loc="", row=None):
         return places.find(dict(url=url, title="QA Engineer", body=body, loc=loc), row)
