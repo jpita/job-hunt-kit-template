@@ -450,6 +450,7 @@ def review(url, *, dry_run=False, force=False, evidence=None):
     outcome = dict(status='dry_run', changed=False,
         destination=f'Done with → {NAME} filtered' if decision['bucket'] in ARCHIVE else LABELS[decision['bucket']]) \
         if dry_run else persist(url, row, job, decision, audit)
+    outcome.pop('aliases', None)
     result = dict(url=url, title=job['title'], finding=LABELS[decision['bucket']],
         reason=decision['reason'], evidence=decision['evidence'], model=MODEL,
         reasoning_effort=decision['reasoning_effort'], cache_hit=cache_hit, audit=str(audit), **outcome)
