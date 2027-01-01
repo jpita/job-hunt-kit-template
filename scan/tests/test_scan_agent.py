@@ -1141,6 +1141,26 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual(result['reviewed'], 1)
         self.assertTrue(all(r['bucket'] == 'luna_filtered' for r in report.load()))
 
+    def test_a_closed_job_with_two_spellings_of_its_link_is_closed_once_and_none_fails(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        self.add(link)
+        self.add(link + '%23')
+        def gone(row, *_arguments, **_options):
+            return dict(input_type='url', access_status='closed', job=dict(url=row['url'], title='Senior QA Engineer', body=''),
+                        closure_evidence={'current_board_read': True, 'target_absent': True})
+        with mock.patch.object(agent, 'prepare_source', side_effect=gone):
+            result, call = self.run_check(lambda source, *_: self.output(source, 'closed'))
+        self.assertEqual((call.call_count, result['reviewed'], result['cached'], result['failed'], result['pending']), (1, 1, 1, 0, 0))
+        self.assertEqual({r['bucket'] for r in report.load()}, {'luna_filtered'})
+
+    def test_a_link_you_marked_keeps_your_mark_when_its_other_spelling_is_reviewed(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        self.add(link)
+        self.add(link + '%23')
+        marks.set_fields(link, state='wont')
+        self.run_check(lambda source, *_: self.output(source, 'country'))
+        self.assertEqual(marks.load()[link]['state'], 'wont')
+
     def test_skill_changes_expire_automated_reviews_without_a_content_change(self):
         job = self.add()
         self.run_check()

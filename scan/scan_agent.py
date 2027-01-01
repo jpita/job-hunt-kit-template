@@ -819,7 +819,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         """Chrome loads the page of this job, then of the next job that needs one, while other steps run."""
         if not use_browser or browser_limit != math.inf:
             return
-        pages = (key for key in todo[position:] if open_row(key) and key not in no_page)
+        pages = (key for key in todo[position:] if open_row(key) and key in pending and key not in no_page)
         for key in itertools.islice(pages, 1 if todo[position] in no_page else 2):
             browser_reader.ask_ahead(rows[key])
 
@@ -859,6 +859,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     for number, key in enumerate(todo, 1):
         if stop_at and time.monotonic() >= stop_at:
             break
+        if key not in pending:
+            continue
         row = rows.get(key)
         if row is None:
             pending[key].update(status='missing_source', reason='Source row unavailable; retained for recovery')
@@ -974,6 +976,12 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             outcome = persist(url, row, job, decision, audit,
                                           rebuild=False, review_version=version)
             pending.pop(key)
+            if outcome['status'] == 'routed':
+                # The review is saved for every spelling of this link.
+                link = report.link_identity(url)
+                for other in [k for k in pending if k in rows and report.link_identity(rows[k]['url']) == link]:
+                    pending.pop(other)
+                    counts['cached'] += 1
             scan_agent_state.save(pending)
             counts['reviewed'] += 1
             counts['corrected' if before['bucket'] != decision['bucket'] else 'confirmed'] += 1
