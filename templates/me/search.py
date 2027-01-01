@@ -92,6 +92,10 @@ SHARE_EMAIL = False
 SHARE_EMAIL_TO = ""
 SHARE_EMAIL_HASHTAGS = "#RemoteJobs"
 
+# Remove saved links this many days after they were saved. Jobs that you marked, rated or reported stay.
+# A job that is still advertised comes back as new. 0 keeps every link.
+KEEP_LINKS_DAYS = 0
+
 # Report server. Use "0.0.0.0" to open the report from other devices on your
 # network, and list the host names they use in SERVE_EXTRA_HOSTS.
 SERVE_HOST = "127.0.0.1"
