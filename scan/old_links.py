@@ -27,8 +27,6 @@ import storage
 DAYS = int(getattr(config.S, 'KEEP_LINKS_DAYS', 0) or 0)
 # Jobs that can come back need a new review. More than this in one run would not fit in the review step.
 RETURNING = 100
-# Every board is read once in seven days, so a link not seen for longer is no longer advertised there.
-SEEN_DAYS = 8
 COPIES = config.STATE / 'work' / 'old-links'
 
 
@@ -41,13 +39,28 @@ def yours(mark):
 
 
 def read(path, empty):
-    return json.loads(path.read_text()) if path.exists() else empty
+    """A file that cannot be read stops the cleanup. Read as empty, it would hide what has to stay."""
+    if not path.exists():
+        return empty
+    data = json.loads(gzip.decompress(path.read_bytes()) if path.suffix == '.gz' else path.read_text())
+    if type(data) is not type(empty):
+        raise ValueError(f'{path.name} is not as expected')
+    return data
+
+
+def check():
+    """Every list that protects a link must be readable."""
+    for path, empty in ((marks.F, {}), (rule_reports.F, []), (scan_agent_state.F, {}),
+                        *((path, {}) for path in (report.HERE / 'sources').glob('*.json'))):
+        read(path, empty)
+    if report.LINKEDIN:
+        import linkedin_scan
+        read(linkedin_scan.CACHE, {})
 
 
 def choose(found, board, google, today):
     """(every link to remove now, how many more wait for a later run)."""
     cutoff = str(today - datetime.timedelta(days=DAYS))
-    seen_lately = str(today - datetime.timedelta(days=SEEN_DAYS))
     google_rows = {row['url']: row for row in google}
     stay = {url for url, mark in found.items() if yours(mark)}
     stay |= {item['url'] for item in [*rule_reports.load(), *scan_agent_state.load().values()] if item.get('url')}
@@ -67,8 +80,7 @@ def choose(found, board, google, today):
         if names(url) & keep:
             continue
         row, other = board.get(url) or {}, google_rows.get(url) or {}
-        open_on_board = row and not row.get('closed') and row.get('last_seen', '') >= seen_lately
-        if open_on_board or other and not other.get('closed') and not row.get('closed'):
+        if (row or other) and not row.get('closed') and not other.get('closed'):
             returning.append((saved[url], url))
         else:
             gone.add(url)
@@ -78,35 +90,73 @@ def choose(found, board, google, today):
     return now, len(set(returning) - now)
 
 
+def records(old, dropped):
+    """The saved records of these links, and what is left of each file without them."""
+    board, google = read(report.BOARD, {}), read(report.GOOGLE, [])
+    reviews, texts = read(review_decisions.F, {}), read(bodies.F, {})
+    taken = dict(board={url: row for url, row in board.items() if url in old},
+                 google=[row for row in google if row['url'] in old],
+                 reviews={key: item for key, item in reviews.items() if key in dropped},
+                 texts={url: text for url, text in texts.items() if url in old})
+    left = dict(board={url: row for url, row in board.items() if url not in old},
+                google=[row for row in google if row['url'] not in old],
+                reviews={key: item for key, item in reviews.items() if key not in dropped},
+                texts={url: text for url, text in texts.items() if url not in old})
+    return taken, left
+
+
+def write(data):
+    storage.write_json(review_decisions.F, data['reviews'], indent=1)
+    bodies.save(data['texts'])
+    # The rows go last: a run that stops before this finds the same links again.
+    storage.write_json(report.GOOGLE, data['google'], indent=1)
+    storage.write_json(report.BOARD, data['board'], indent=1)
+
+
+def put_back(taken, urls):
+    """Give these links their records again."""
+    _, now = records(set(), set())
+    keys = {review_decisions.identity(url) for url in urls}
+    present = {row['url'] for row in now['google']}
+    write(dict(board={**now['board'], **{url: row for url, row in taken['board'].items() if url in urls}},
+               google=now['google'] + [row for row in taken['google'] if row['url'] in urls - present],
+               reviews={**now['reviews'], **{key: item for key, item in taken['reviews'].items() if key in keys}},
+               texts={**now['texts'], **{url: text for url, text in taken['texts'].items() if url in urls}}))
+
+
 def remove(today, apply=False):
-    found = marks.read()
+    check()
+    found, reported = marks.read(), rule_reports.load()
     board, google = read(report.BOARD, {}), read(report.GOOGLE, [])
     old, later = choose(found, board, google, today)
     print(f'{len(old)} links saved over {DAYS} days ago' + (f', {later} more in the next runs' if later else ''))
     if not apply or not old:
         return old
-    reviews, texts = review_decisions.load(), bodies.load()
     stay = {review_decisions.identity(url) for url in {*found, *board, *(row['url'] for row in google)} - old}
     dropped = {review_decisions.identity(url) for url in old} - stay
-    removed = dict(marks={url: found[url] for url in old & set(found)},
-                   board={url: board[url] for url in old & set(board)},
-                   google=[row for row in google if row['url'] in old],
-                   reviews={key: reviews[key] for key in dropped & set(reviews)},
-                   texts={url: texts[url] for url in old & set(texts)})
+    taken, left = records(old, dropped)
     COPIES.mkdir(parents=True, exist_ok=True)
     copy = COPIES / f'{today}-{int(time.time())}.json.gz'
-    storage.write_bytes(copy, gzip.compress(json.dumps(removed).encode()))
-    storage.write_json(report.BOARD, {url: row for url, row in board.items() if url not in old}, indent=1)
-    storage.write_json(report.GOOGLE, [row for row in google if row['url'] not in old], indent=1)
-    storage.write_json(review_decisions.F, {key: item for key, item in reviews.items() if key not in dropped}, indent=1)
-    bodies.save({url: text for url, text in texts.items() if url not in old})
+    storage.write_bytes(copy, gzip.compress(json.dumps(
+        dict(taken, marks={url: found[url] for url in old & set(found)})).encode()))
+    write(left)
     # The page shows the saved rows with the live marks. Without this build, a removed mark would show its job again.
     report.main()
-    with marks.locked():
+    with marks.locked(), rule_reports.locked():
+        read(marks.F, {})
         now = marks.read()
-        marks.save({url: mark for url, mark in now.items() if url not in old or mark != found.get(url)})
+        # You can click on a job while this runs. That job gets its records back.
+        touched = {url for url in {*now, *found} if now.get(url) != found.get(url)}
+        touched |= {item['url'] for item in rule_reports.load() if item not in reported}
+        keep = set().union(*map(names, touched))
+        back = {url for url in old if names(url) & keep}
+        if back:
+            put_back(taken, back)
+        marks.save({url: mark for url, mark in now.items() if url not in old - back})
+    if back:
+        report.main()
     print(f'copy of the removed records: {copy}')
-    return old
+    return old - back
 
 
 if __name__ == '__main__':

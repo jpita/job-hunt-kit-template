@@ -137,12 +137,58 @@ class OldLinks(unittest.TestCase):
             old_links.remove(TODAY, apply=True)
         self.assertEqual(dict(marks={link('old'), link('mine')}, board={link('mine')}), seen)
 
-    def test_a_click_during_the_cleanup_is_kept(self):
-        self.fill()
-        with mock.patch.object(report, 'main', side_effect=lambda: marks.set_fields(
-                link('old'), row=dict(company='acme', title='QA'), state='applied')):
+    def everywhere(self, url):
+        return dict(mark=url in marks.read(), board=url in json.loads(report.BOARD.read_text()),
+                    google=url in [item['url'] for item in json.loads(report.GOOGLE.read_text())],
+                    review=review_decisions.identity(url) in review_decisions.load(), text=url in bodies.load())
+
+    def during(self, act):
+        calls = []
+
+        def build():
+            calls.append(1)
+            if len(calls) == 1:
+                act()
+        with mock.patch.object(report, 'main', side_effect=build):
             old_links.remove(TODAY, apply=True)
+        return len(calls)
+
+    def test_a_job_you_click_during_the_cleanup_gets_its_records_back(self):
+        self.fill()
+        before = [path.read_text() for path in (review_decisions.F,)], bodies.load()
+        builds = self.during(lambda: marks.set_fields(link('old'), row=dict(company='acme', title='QA'), state='applied'))
         self.assertEqual('applied', marks.read()[link('old')]['state'])
+        self.assertEqual(dict(mark=True, board=True, google=True, review=True, text=True), self.everywhere(link('old')))
+        self.assertEqual(before[1], bodies.load())
+        self.assertEqual(2, builds)
+
+    def test_a_job_you_reopen_or_report_during_the_cleanup_stays(self):
+        for act in (lambda: marks.set_fields(link('old'), state=''),
+                    lambda: rule_reports.add(link('old'), 'country')):
+            self.setUp()
+            self.fill()
+            self.during(act)
+            self.assertEqual({True}, set(self.everywhere(link('old')).values()))
+
+    def test_a_damaged_file_stops_the_cleanup_before_any_write(self):
+        sources = report.HERE / 'sources'
+        sources.mkdir(exist_ok=True)
+        for path in (marks.F, rule_reports.F, scan_agent_state.F, review_decisions.F, bodies.F, report.BOARD,
+                     report.GOOGLE, sources / 'gupy.json'):
+            with self.subTest(path.name):
+                self.setUp()
+                self.fill()
+                path.write_bytes(b'{"cut')
+                before = {file: file.read_bytes() for file in report.HERE.rglob('*') if file.is_file()}
+                with self.assertRaises((ValueError, OSError)), mock.patch.object(report, 'main'):
+                    old_links.remove(TODAY, apply=True)
+                self.assertEqual(before, {file: file.read_bytes() for file in report.HERE.rglob('*') if file.is_file()})
+
+    def test_open_jobs_wait_their_turn_after_weeks_without_a_scan(self):
+        found = {link(f'open{n}'): mark() for n in range(5)}
+        self.save(found, {url: row(last_seen='2026-12-05') for url in found})
+        with mock.patch.object(old_links, 'RETURNING', 2):
+            self.assertEqual(2, len(self.old()))
 
 
 if __name__ == '__main__':
