@@ -3,6 +3,7 @@
 evals/examples/location_pages.json holds public ad text, read in Chrome on the date in read_on. The expected
 section was set from the page before the kit ran on it. The reviewer here answers what the daily reviewer
 answered for most of these jobs: software QA, place unclear. The page must settle the place on its own.
+A page with an "answer" holds what the reviewer really said, for answers that a later check once undid.
 """
 import atexit
 import contextlib
@@ -108,6 +109,13 @@ class LocationEvals(unittest.TestCase):
 
     def undecided(self, source, *_):
         """The reviewer's answer under its rule that a place label alone excludes nothing."""
+        recorded = next((case["answer"] for case in PAGES if case.get("answer") and case["url"] == source["job"]["url"]), None)
+        if recorded:
+            # The real reviewer's answer to this page. The checks after it decide what it may exclude.
+            keys = list(self.shared.evidence_registry(source["job"]))[:1]
+            return agent.guard_exclusion(source["job"], dict(
+                recorded, access_status="live", legal_restriction=False, evidence_ids=keys, category="",
+                evidence=[source["job"]["title"]], model=agent.MODEL, effort="high", seconds=1.0, usage={}))
         remote = "remote" in source["job"]["body"][:900].casefold()
         decision = dict(bucket="check", access_status="live", location_eligible="unclear", software_qa="yes",
                         arrangement="remote" if remote else "unclear", legal_restriction=False,
@@ -161,10 +169,12 @@ class LocationEvals(unittest.TestCase):
         self.assertEqual(self.sections()[case["url"]], "country")
 
     def test_reviews_saved_before_the_place_rules_move_with_no_new_page_or_model_call(self):
-        self.found(*PAGES)
+        # A recorded answer is judged again by the model when its check changes, so it is not part of this.
+        pages = [case for case in PAGES if not case.get("answer")]
+        self.found(*pages)
         cache = bodies.load()
         old = {}
-        for case in PAGES:
+        for case in pages:
             job = bodies.as_job(case["url"], cache[case["url"]])
             verdict = self.undecided(dict(job=job))
             old[case["url"]] = dict(verdict, fingerprint=review_decisions.fingerprint(job), scan_fingerprints=[],
@@ -173,12 +183,12 @@ class LocationEvals(unittest.TestCase):
                                     geography_policy=report.rules.GEOGRAPHY_POLICY,
                                     luna_review_version=agent.signature())
         review_decisions.F.write_text(json.dumps({review_decisions.identity(url): item for url, item in old.items()}))
-        mine = PAGES[0]["url"]
+        mine = pages[0]["url"]
         marks.set_fields(mine, state="wont")
         agent.snapshot(self.before)
-        self.assertEqual(self.review(PAGES), {})
+        self.assertEqual(self.review(pages), {})
         found = self.sections()
-        for case in PAGES[1:]:
+        for case in pages[1:]:
             with self.subTest(page=case["id"], why=case["why"]):
                 self.assertEqual(found[case["url"]], SECTIONS[case["expected"]])
         self.assertEqual((marks.load()[mine]["state"], review_decisions.load()[review_decisions.identity(mine)]["bucket"]),

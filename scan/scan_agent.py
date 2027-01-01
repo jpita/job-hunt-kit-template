@@ -84,7 +84,7 @@ NO_QUOTE = 'Exclusion lacked a verified posting quote.'
 # The reason of a removed rule that put a rejected role back on the list for words like "test automation".
 ROLE_OVERRIDE = 'Role title and required tools conflict with the exclusion.'
 # Raise it when guard_exclusion accepts more quotes, so the jobs the older check turned down are judged again.
-QUOTE_RULE = 2
+QUOTE_RULE = 3
 SAVED_TEXT = 'saved text'
 LIMIT = re.compile(r"you.ve hit your .*limit|usage limit|rate limit", re.I)
 
@@ -401,7 +401,13 @@ COUNTRY_QUOTE = re.compile(
     r'|\b(?:remote|work(?:ing)?)(?: work)?[ :(,-]+(?:from )?within (?!.*(?:hours?|time ?zones?|miles?|km)\b)\w+'
     r'|\b(?:US|USA|UK|Canada|United States|Germany|India)[ -]only\b'
     r'|\bnot based in\b.{0,80}\bnot a fit\b'
-    r'|\blocals only\b|\b(?:necessary|required|need) to live\b', re.I)
+    r'|\breside in one of the following\b|\blocals only\b|\b(?:necessary|required|need) to live\b', re.I)
+# The sentence says where the person hired lives or works, not where the customers or the offices are,
+# and not what people in one country are paid.
+ABOUT_YOU = re.compile(
+    r'\b(?:located|based|resid\w+|live|living|candidates?|applicants?|hir(?:e|es|ing)|eligible|authori[sz]\w+|open to|remote\w*'
+    r'|work(?:ing)? (?:from|in|within)|(?:role|position|job|contract) (?:is|in)|relocat\w+)\b', re.I)
+ABOUT_OTHERS = re.compile(r'\b(?:customers?|clients?|users?|offices|headquarter\w*|founded)\b|' + rules.PAY_CONTEXT.pattern, re.I)
 # A posting states the work arrangement as a one or two word label.
 ONSITE_LABEL = re.compile(r'\b(?:hybrid|h[íi]brid[oa]|on[- ]?site|presencial|in[- ]office)\b', re.I)
 
@@ -413,15 +419,55 @@ def quoted_in(posting, quote):
     return any(parts) and all(part in posting for part in parts)
 
 
+def nearly_quoted(job, quote):
+    """A long quote with a word left out or changed. Four of five groups of three words are in the posting."""
+    def words(text):
+        return re.findall(r'\w+', text.casefold())
+    line, text = words(quote), ' '.join(words(' '.join(str(job.get(field) or '') for field in ('title', 'body'))))
+    groups = [' '.join(line[n:n + 3]) for n in range(len(line) - 2)]
+    return len(line) >= 8 and sum(group in text for group in groups) >= 0.8 * len(groups)
+
+
+def foreign_place(job, value, quotes):
+    """The posting names the place abroad that the reviewer excludes, in its location or in a quoted sentence.
+
+    The reviewer reads the sentence, so no list of restriction phrases is needed here. A job with remote work
+    needs the sentence: its location alone does not say who can apply."""
+    loc = job.get('loc') or ''
+    if value.get('arrangement') != 'remote' and not (value.get('arrangement') != 'onsite' and places.remote_offered(job, loc)):
+        if places.names_place(loc):
+            return places.known(loc) and not rules.location_allowed(loc)
+    return any(len(quote.split()) >= 6 and ABOUT_YOU.search(quote) and not ABOUT_OTHERS.search(quote)
+               and hires_abroad(quote) for quote in quotes)
+
+
+# "Irvine, CA". A plain code pattern would also match "web, API".
+CITY_STATE = re.compile(
+    r'\b[A-Z][a-z]+, (?:A[KLRZ]|C[AOT]|D[CE]|FL|GA|HI|I[ADLN]|K[SY]|LA|M[ADEINOST]|N[CDEHJMVY]|O[HKR]|PA|RI|S[CD]|T[NX]|UT|V[AT]|W[AIVY]'
+    r'|AB|BC|MB|NB|NS|ON|QC|SK)\b')
+
+
+def hires_abroad(quote):
+    """The sentence names a country or city abroad, and no place where a remote job is valid for you."""
+    # "Anywhere in Canada" is Canada, and the word "us" is not the United States.
+    quote = re.sub(r'\b(?:[Aa]nywhere (?:in|within) |us\b)', '', quote)
+    code = rules.remote_country(quote)
+    spelled = places._plain(quote) + ' / ' + quote
+    return bool((rules.COUNTRY_RX.search(spelled) or rules.PLACE_RX.search(spelled) or CITY_STATE.search(quote))
+                and not rules.location_allowed(quote, remote=True)
+                and not (code and not places.locked_to(quote, rules.REMOTE_COUNTRIES[code])))
+
+
 def guard_exclusion(job, value):
     if value['bucket'] not in ('country', 'blocked', 'onsite', 'notqa'):
         return value
-    posting = review_decisions.whole(job)
+    posting, quotes = review_decisions.whole(job), []
     for raw in re.findall(r'["“]([^"”]+)["”]', value['reason']):
         # A reviewer can write a line break of the posting as the two characters \n.
         quote = ' '.join(raw.replace(r'\n', ' ').split())
-        if not quoted_in(posting, quote):
+        if not quoted_in(posting, quote) and not (value['bucket'] == 'notqa' and nearly_quoted(job, quote)):
             continue
+        quotes.append(quote)
         if (len(quote.split()) < 3 and not re.search(r'[ぁ-ヿ一-鿿]{12,}', quote)
                 and not (value['bucket'] == 'onsite' and ONSITE_LABEL.search(quote))):
             continue
@@ -430,11 +476,22 @@ def guard_exclusion(job, value):
         if value['bucket'] == 'country' and not COUNTRY_QUOTE.search(quote):
             continue
         return value
+    if value['bucket'] == 'country' and foreign_place(job, value, quotes):
+        return value
+    # A place where you can work is no wrong country. Its office attendance still counts in places.decide.
+    office = value['bucket'] == 'country' and config.HOME.search(job.get('loc') or '')
     return dict(value, bucket='check', location_eligible='unclear' if value['location_eligible'] == 'no' else value['location_eligible'],
-                arrangement='unclear' if value['arrangement']=='onsite' else value['arrangement'],
+                arrangement='unclear' if value['arrangement']=='onsite' and not office else value['arrangement'],
                 software_qa='unclear' if value['software_qa']=='no' else value['software_qa'],
                 legal_restriction=False, category='Worth a glance',
                 reason=NO_QUOTE + ' Check eligibility and role scope.')
+
+
+def region_offer(body, onsite):
+    """The posting lets people work from a region that includes you. In an office job, "based in Europe" can be
+    about customers, so only work from the region or candidates in it count there."""
+    return any(not onsite or re.match(r'work(?:ing)? from|candidates|applicants', found[0], re.I)
+               for found in places.REGION_WORK.finditer(body))
 
 
 def review_conflict(job, decision):
@@ -451,8 +508,10 @@ def review_conflict(job, decision):
     if decision.get('placed_by'):
         return ''
     if bucket in ('country', 'blocked') and (
-            rules.location_allowed(loc, remote=True)
-            or (decision.get('arrangement') != 'onsite' and rules.broader_hiring_evidence(body))):
+            rules.location_allowed(loc, remote=True) or region_offer(body, decision.get('arrangement') == 'onsite')
+            or (decision.get('arrangement') != 'onsite' and (
+                rules.broader_hiring_evidence(body) or rules.says_anywhere(body)
+                or bucket == 'country' and rules.remote_country(loc) and not places.locked_to(body, rules.REMOTE_COUNTRIES[rules.remote_country(loc)])))):
         return places.DISPUTED
     return ''
 
