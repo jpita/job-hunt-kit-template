@@ -2,6 +2,7 @@
 import atexit
 import os
 import pathlib
+import re
 import sys
 import tempfile
 
@@ -544,7 +545,7 @@ class DailyConfirmationTests(unittest.TestCase):
                 ('onsite', r'The posting states "Location Type\n\nOn-site".', 'Location Type\n\nOn-site', 'onsite'),
                 ('onsite', 'The posting says "Remote".', 'Location Type: Remote', 'check'),
                 ('country', 'It says "Our partner is looking for a QA Engineer based in India."',
-                 'Our partner is looking for a QA Engineer based in India.', 'check'),
+                 'Our partner is looking for a QA Engineer based in India.', 'country'),
                 ('country', 'It says "Candidates must reside in the United States".',
                  'Our partner is looking for a QA Engineer based in the United States. '
                  'Candidates must reside in the United States.', 'country'),
@@ -553,6 +554,66 @@ class DailyConfirmationTests(unittest.TestCase):
                 ('country', 'It says "Remote United States".', 'Remote United States', 'check')]:
             with self.subTest(reason=reason):
                 self.assertEqual(guard(bucket, reason, body), expected)
+
+    def test_an_exclusion_stands_on_the_place_that_the_posting_names(self):
+        perk = ' We offer home office equipment, and most of us work from home.'
+        def guard(loc, reason, body, arrangement='onsite', bucket='country'):
+            return agent.guard_exclusion({'title': 'QA Engineer', 'loc': loc, 'body': body},
+                                         dict(bucket=bucket, location_eligible='no', arrangement=arrangement, software_qa='yes',
+                                              legal_restriction=False, reason=reason))['bucket']
+        for loc, reason, body, arrangement, expected in [
+                ('Hybrid / Bengaluru, India', 'The job is in Bengaluru.', 'Test the product.' + perk, 'onsite', 'country'),
+                ('Noida, India', 'No remote offer.', 'Test on remote/cloud devices.', 'unclear', 'country'),
+                ('Pune, India', 'No remote offer.', 'We are a fully remote team.', 'unclear', 'check'),
+                ('Remote / Canada', 'It says "open to candidates located anywhere in Canada for this position".',
+                 'We are open to candidates located anywhere in Canada for this position.', 'remote', 'country'),
+                ('Remote / Canada', 'Only Canada.', 'We hire in Canada.', 'remote', 'check'),
+                ('Remote / Canada', 'It says "open to candidates located anywhere in Canada for this position".',
+                 'Test the product.', 'remote', 'check'),
+                ('Remote', 'It says "three years of experience testing web applications with Selenium".',
+                 'Three years of experience testing web applications with Selenium.', 'remote', 'check'),
+                ('Remote', 'It says "Join us to test web applications and mobile products remotely".',
+                 'Join us to test web applications and mobile products remotely.', 'remote', 'check'),
+                ('Remote', 'It says "Our customers include large banks based in Germany and France".',
+                 'Our customers include large banks based in Germany and France.', 'remote', 'check'),
+                ('Remote', 'It says "This remote role covers testing of web, API and mobile applications".',
+                 'This remote role covers testing of web, API and mobile applications.', 'remote', 'check'),
+                ('Remote', 'It says "The salary range for applicants based in the United States is $100,000".',
+                 'The salary range for applicants based in the United States is $100,000.', 'remote', 'check'),
+                ('Remote', 'It says "We are hiring remote engineers in Argentina and Colombia for this team".',
+                 'We are hiring remote engineers in Argentina and Colombia for this team.', 'remote', 'check'),
+                ('Remote', 'It says "Candidates must reside in Argentina to apply for this remote role".',
+                 'Candidates must reside in Argentina to apply for this remote role.', 'remote', 'country'),
+                ('Remote', 'It says "This remote position is based in Montréal and supports the QA team".',
+                 'This remote position is based in Montréal and supports the QA team.', 'remote', 'country'),
+                ('Remote', 'It says "This remote position is based in Irvine, CA and supports the QA team".',
+                 'This remote position is based in Irvine, CA and supports the QA team.', 'remote', 'country'),
+                ('', 'Abroad.', 'Test the product.', 'onsite', 'check'),
+                ('Office Two', 'Abroad.', 'Test the product.', 'onsite', 'check'),
+                ('São Paulo, Brazil', 'Outside the scope.', 'Test the product.', 'onsite', 'check')]:
+            with self.subTest(loc=loc, reason=reason):
+                self.assertEqual(guard(loc, reason, body, arrangement), expected)
+        lab = 'Practical experience working with laboratory equipment such as oscilloscopes, multimeters, and power supplies.'
+        self.assertEqual(guard('', f'Hardware: "{lab.replace("working ", "")}"', lab, bucket='notqa'), 'notqa')
+        self.assertEqual(guard('', 'Hardware: "Design new radio hardware and lead the laboratory team at night".', lab, bucket='notqa'), 'check')
+
+    def test_an_offer_that_can_include_you_outweighs_an_exclusion(self):
+        # Another test module can have loaded settings with no region first.
+        region = re.compile(r'(?:work from|based in)\b[^.\n]{0,40}\bEurope(?:an Union)?\b', re.I)
+        patched = mock.patch.object(agent.places, 'REGION_WORK', region)
+        patched.start()
+        self.addCleanup(patched.stop)
+        decision = dict(bucket='country', location_eligible='no', arrangement='remote')
+        for loc, body, kept in [('Remote / Canada', 'Test the product.', True),
+                                ('Remote / Canada', 'This remote job hires candidates from anywhere in the world.', False),
+                                ('Remote / Brazil', 'Test the product.', False),
+                                ('Budapest', 'Work from the European Union region is required.', False)]:
+            with self.subTest(loc=loc, body=body):
+                self.assertEqual(agent.review_conflict({'loc': loc, 'body': body}, decision) == '', kept)
+        for loc, body, other in [('Remote / Argentina', 'Candidates must be citizens with security clearance.', dict(bucket='blocked')),
+                                 ('Bengaluru', 'You support customers based in Europe.', dict(arrangement='onsite'))]:
+            with self.subTest(loc=loc, body=body):
+                self.assertEqual(agent.review_conflict({'loc': loc, 'body': body}, dict(decision, **other)), '')
 
     def run_with_chrome(self, classifier=None, **options):
         """The daily review step. Chrome reads the posting page when the saved text does not settle the job."""

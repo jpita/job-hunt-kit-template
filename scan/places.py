@@ -15,7 +15,7 @@ import rules
 # The posting names a place on your list and also restricts hiring. Only you can settle that.
 DISPUTED = 'Hiring scope may include an eligible location. Check the restriction.'
 # Raise it when a rule changes, so the saved reviews get the new rules once.
-VERSION = 2
+VERSION = 3
 REMOTE, OFFICE = 'Remote', 'Hybrid'
 names_place = rules.names_place
 _REMOTE_WORD, _OFFICE_WORD = rules.REMOTE_WORD, rules.OFFICE_WORD
@@ -28,6 +28,7 @@ _OTHER_REMOTE = re.compile(
     r'|\bremote(?:ly)?[ -](?:sens\w+|control\w*|desktop\w*|server\w*|device\w*|deployment\w*|monitor\w*|diagnos\w*|operat\w+'
     r'|pilot\w*|access|debug\w*|software update\w*|field|area\w*|vehicle\w*|machine\w*|repositor\w*|host\w*|procedure\w*|api\w*|workers?)\b'
     # An answer of no, a perk or a tool is not an offer of remote work.
+    r'|\bremote ?/ ?(?:cloud|virtual) devices?\b'
     r'|\bremote(?: work\w*| option\w*)? (?:is|are) (?:not|un)\W?(?:an option|available|possible|offered|allowed|permitted|supported)?'
     r'|\b(?:[1-4]|one|two|three|four|a few|some)(?: \w+)? days?\b(?:(?!fully|100)[^.,\n]){0,40}\b(?:from home|home[ -]office|remote(?:ly)?|wfh)\b'
     r'|\b(?:from home|home[ -]office|remote(?:ly)?|wfh)\b[^.,\n]{0,20}\b(?:[1-4]|one|two|three|four)(?: \w+)? days?\b(?: (?:a|per|each) (?:week|month))?'
@@ -321,10 +322,16 @@ def wants_office(loc):
         re.sub(r'\bhybrid[ -/]{1,3}remote\b(?=\s*(?:$|/))|\bremote[ -/]{1,3}hybrid\b', ' ', loc, flags=re.I)))
 
 
+# "Location: Santa Clara, CA / Remote, US" under a hybrid label.
+_REMOTE_PLACE_LINE = re.compile(r'\blocations?: [^.\n]{0,60}(?:/|\bor\b|;) ?remote\b', re.I)
+
+
 def remote_offered(job, loc, arrangement=''):
     """Any sign of remote work, so a doubt keeps the job in view."""
     text = _OTHER_REMOTE.sub(' ', rules.strip(job.get('body') or ''))
     if REGION_WORK.search(text):
+        return True
+    if _REMOTE_PLACE_LINE.search(text):
         return True
     if wants_office(loc):
         # The posting's own label asks for an office. Only a direct offer of remote work outweighs it,
@@ -403,6 +410,12 @@ def settle(job, row=None, arrangement=''):
     return 'elsewhere', loc
 
 
+# The western half of North America. Nobody lives there and in a place on the usual lists at the same time.
+_FAR_ZONE = re.compile(r"(?<!not )(?<!n't )(?<!n’t )(?<!never )"
+                       r'\b(?:must|need to|required to) be (?:located|based) in (?:the |a )?(?:PST|PT|PDT|MST|MT|Pacific|Mountain)\b(?: ?(?:/|or|and) ?(?:PST|PT|PDT|MST|MT|Pacific|Mountain)\b)? time ?zones?\b'
+                       r'(?! ?(?:/|,|or\b|and\b) ?(?:the )?(?:[ECA][SD]?T|Eastern|Central|Atlantic|GMT|UTC|CET|BRT)\b)', re.I)
+
+
 def _evidence(job, shared):
     registry = shared.evidence_registry(job)
     fields = {}
@@ -429,10 +442,14 @@ def decide(job, value, shared):
     if value.get('access_status') != 'live' or bucket in ('country', 'notqa', 'onsite', 'blocked', 'closed'):
         return value
     state, loc = settle(job, None, value.get('arrangement') or '')
+    zone = _FAR_ZONE.search(advert(job.get('body')))
     shown = loc if len(loc) <= 80 else loc[:77].rstrip() + '...'
     if state == 'elsewhere' and bucket == 'check':
         change = dict(bucket='country', location_eligible='no', category='Wrong country',
                       reason=f'Located in {shown}. The posting offers no remote work.')
+    elif zone and state not in ('valid', 'home') and bucket == 'check' and not rules.location_allowed(loc, remote=True):
+        change = dict(bucket='country', location_eligible='no', category='Wrong country',
+                      reason=f'The posting says: "{" ".join(zone[0].split())}".')
     elif (state == 'valid' and bucket == 'check' and value['location_eligible'] != 'yes'
           and value.get('reason') != DISPUTED):
         level = ('check' if value['software_qa'] != 'yes' else
@@ -442,6 +459,9 @@ def decide(job, value, shared):
                       category={'clean': 'Strong matches', 'check': 'Worth a glance', 'level': 'Backup opportunities'}[level],
                       reason=f'Remote job in {shown}, a place on your list.'
                              + (' Verify role and seniority.' if level == 'check' else ''))
+    elif state == 'home' and bucket == 'check' and wants_office(loc) and value.get('arrangement') == 'onsite':
+        change = dict(bucket='onsite', location_eligible='yes', category='On-site / hybrid',
+                      reason=f'Located in {shown}. The posting asks for work at the office.')
     elif state == 'home' and bucket == 'check' and value['location_eligible'] != 'yes':
         change = dict(location_eligible='yes', reason=f'Located in {shown}. Check if the job is remote.')
     else:
