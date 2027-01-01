@@ -878,7 +878,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         """Chrome loads the page of this job, then of the next job that needs one, while other steps run."""
         if not use_browser or browser_limit != math.inf:
             return
-        pages = (key for key in todo[position:] if open_row(key) and key not in no_page)
+        pages = (key for key in todo[position:] if open_row(key) and key in pending and key not in no_page)
         for key in itertools.islice(pages, 1 if todo[position] in no_page else 2):
             browser_reader.ask_ahead(rows[key])
 
@@ -888,7 +888,10 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             browser_reader.ask_ahead(row)
         return excluded
 
+    failed = set()
+
     def keep_failure(key, audit):
+        failed.add(key)
         storage.write_json(audit / 'failure.json', pending[key], indent=2)
         row = use_browser and browser_limit == math.inf and rows.get(key)
         if row:
@@ -897,7 +900,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     def review_ahead(position):
         for later in todo[position:][:AHEAD]:
             later_row = open_row(later)
-            if later not in ahead and later_row and excluded_before(later, later_row):
+            if later in pending and later not in ahead and later_row and excluded_before(later, later_row):
                 folder = audit_root / hashlib.sha256(later.encode()).hexdigest()[:16]
                 folder.mkdir(parents=True, exist_ok=True)
                 ahead[later] = pool.submit(saved_text_review, later_row, folder)
@@ -918,6 +921,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     for number, key in enumerate(todo, 1):
         if stop_at and time.monotonic() >= stop_at:
             break
+        if key not in pending:
+            continue
         row = rows.get(key)
         if row is None:
             pending[key].update(status='missing_source', reason='Source row unavailable; retained for recovery')
@@ -936,6 +941,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         if key in tried_again and number > len(targets[:limit]):
             # The first try is in the counts and in the failure list already. This try replaces it.
             counts['failed'] -= 1
+            failed.discard(key)
             (audit / 'failure.json').unlink(missing_ok=True)
         before = script_verdict(row, cache)
         storage.write_json(audit / 'script-verdict.json', before, indent=2)
@@ -1032,7 +1038,15 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 decision['closure_evidence'] = source.get('closure_evidence')
             outcome = persist(url, row, job, decision, audit,
                                           rebuild=False, review_version=version)
+            covered = outcome.pop('aliases', ())
             pending.pop(key)
+            if outcome['status'] == 'routed':
+                # The review is saved for these other spellings of the link too.
+                for other in [k for k in pending if k in rows and rows[k]['url'] in covered]:
+                    pending.pop(other)
+                    (audit_root / hashlib.sha256(other.encode()).hexdigest()[:16] / 'failure.json').unlink(missing_ok=True)
+                    counts['failed'] -= other in failed
+                    counts['cached'] += 1
             scan_agent_state.save(pending)
             counts['reviewed'] += 1
             counts['corrected' if before['bucket'] != decision['bucket'] else 'confirmed'] += 1

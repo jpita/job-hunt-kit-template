@@ -1202,6 +1202,73 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual(result['reviewed'], 1)
         self.assertTrue(all(r['bucket'] == 'luna_filtered' for r in report.load()))
 
+    def test_a_closed_job_with_two_spellings_of_its_link_is_closed_once_and_none_fails(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        self.add(link)
+        self.add(link + '%23')
+        def gone(row, *_arguments, **_options):
+            return dict(input_type='url', access_status='closed', job=dict(url=row['url'], title='Senior QA Engineer', body=''),
+                        closure_evidence={'current_board_read': True, 'target_absent': True})
+        with mock.patch.object(agent, 'prepare_source', side_effect=gone):
+            result, call = self.run_check(lambda source, *_: self.output(source, 'closed'))
+        self.assertEqual((call.call_count, result['reviewed'], result['cached'], result['failed'], result['pending']), (1, 1, 1, 0, 0))
+        self.assertEqual({r['bucket'] for r in report.load()}, {'luna_filtered'})
+
+    def test_a_spelling_that_was_covered_does_not_stop_the_jobs_near_it(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-accountant'
+        others = [f'https://jobs.smartrecruiters.com/Example/7440001623352{n:02}-accountant' for n in range(8)]
+        for url in (link, *others, link + '?utm_source=x'):
+            self.add(url, title='Accountant')
+        with mock.patch.object(agent, 'share_with_waiting', side_effect=lambda first, waiting, share=4: [link, *others, link + '?utm_source=x']), \
+                mock.patch.object(agent, 'fill_page_gaps', side_effect=lambda targets, no_page, share=4: targets), \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            result, call = self.run_check(lambda source, *_: self.output(source, 'notqa'), use_browser=True, browser_limit=50)
+        self.assertEqual((call.call_count, result['reviewed'], result['cached'], result['failed'], result['pending']), (9, 9, 1, 0, 0))
+
+    def test_a_spelling_that_failed_first_leaves_no_failure_when_the_other_is_reviewed(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        for url in (link, link + '%23'):
+            self.add(url)
+        tried = []
+        def once(source, *_):
+            tried.append(source['job']['url'])
+            if len(tried) == 1:
+                raise ValueError('no answer')
+            return self.output(source)
+        result, _ = self.run_check(once)
+        self.assertEqual((result['reviewed'], result['failed'], result['pending']), (1, 0, 0))
+        self.assertFalse(list(self.root.glob('run/reviews/*/failure.json')))
+
+    def test_two_spellings_of_a_linkedin_job_are_covered_by_one_review(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        report.GOOGLE.write_text(json.dumps([
+            dict(url=url, company='example', title='Senior QA Engineer', hard=[], soft=[], bucket='check', loc='Remote LATAM',
+                 first_seen='2026-10-08', posted='', pay='', source_section='linkedin_jobs') for url in (link, link + '%23')]))
+        def gone(row, *_arguments, **_options):
+            return dict(input_type='url', access_status='closed', job=dict(url=row['url'], title='Senior QA Engineer', body=''),
+                        closure_evidence={'current_board_read': True, 'target_absent': True})
+        with mock.patch.object(agent, 'prepare_source', side_effect=gone):
+            result, _ = self.run_check(lambda source, *_: self.output(source, 'closed'))
+        self.assertEqual((result['reviewed'], result['cached'], result['failed'], result['pending']), (1, 1, 0, 0))
+
+    def test_a_failure_of_an_earlier_run_is_not_taken_from_this_count(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        for url in (link, link + '%23'):
+            self.add(url)
+        def no_answer(*_):
+            raise ValueError('no answer')
+        self.assertEqual(self.run_check(no_answer)[0]['failed'], 2)
+        result, _ = self.run_check(lambda source, *_: self.output(source))
+        self.assertEqual((result['reviewed'], result['failed'], result['pending']), (1, 0, 0))
+
+    def test_a_link_you_marked_keeps_your_mark_when_its_other_spelling_is_reviewed(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        self.add(link)
+        self.add(link + '%23')
+        marks.set_fields(link, state='wont')
+        self.run_check(lambda source, *_: self.output(source, 'country'))
+        self.assertEqual(marks.load()[link]['state'], 'wont')
+
     def test_skill_changes_expire_automated_reviews_without_a_content_change(self):
         job = self.add()
         self.run_check()

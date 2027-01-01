@@ -936,6 +936,16 @@ def unreadable(body):
     return ''
 
 
+IMAGE_DATA = re.compile(r'("type": ?"base64"[^{}]*?"data": ?")[A-Za-z0-9+/=]+')
+
+
+def other_script(arguments):
+    """The session ran a script of its own, so the result says nothing about the page script."""
+    steps = [arguments] + [step.get('input') or {} for step in arguments.get('actions') or [] if isinstance(step, dict)]
+    scripts = [step['text'] for step in steps if step.get('action') == 'javascript_exec' and step.get('text')]
+    return bool(scripts) and not any('jobKitContinueFeed' in text or '#jobscan-bridge' in text for text in scripts)
+
+
 def note_tab(tabs, arguments, block):
     """Keep the ledger of the tabs this session uses, so a stopped session leaves none."""
     text = '\n'.join(part.get('text', '') for part in block.get('content') or [] if isinstance(part, dict))
@@ -997,7 +1007,8 @@ def relay_chrome_output(next_url, trace_path):
                 if block.get('type') != 'tool_result':
                     continue
                 call = block.get('tool_use_id')
-                tab = note_tab(tabs, calls.pop(call, {}), block)
+                arguments = calls.pop(call, {})
+                tab = note_tab(tabs, arguments, block)
                 for part in block.get('content') or []:
                     if not isinstance(part, dict):
                         continue
@@ -1053,7 +1064,8 @@ def relay_chrome_output(next_url, trace_path):
                                                     'truncated': evidence.get('truncated', False)}) + '\n')
                             forwarded = True
                             continue
-                        reason = scripted and not block.get('is_error') and unreadable(body)
+                        reason = (scripted and not block.get('is_error') and not other_script(arguments)
+                                  and unreadable(body))
                         if reason:
                             # Fail the page now. The session must not wait on a result that cannot arrive.
                             state = post({'relay_error': reason})
@@ -1074,7 +1086,7 @@ def relay_chrome_output(next_url, trace_path):
                     state = post(evidence)
                     trace.write(json.dumps({'type': 'linkedin_relay', 'status': state}) + '\n')
             if not forwarded:
-                trace.write(line)
+                trace.write(IMAGE_DATA.sub(r'\1', line))
             trace.flush()
         closed = tabs.close_left()
         if closed:
