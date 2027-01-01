@@ -329,7 +329,7 @@ def persist(url, row, job, decision, audit, *, rebuild=True, review_version=VERS
                      and actual.get('application_warning')))
     if actual['bucket'] != expected and not protected:
         raise ValueError('Routing verification failed: '+actual['bucket'])
-    return dict(status='routed', changed=True, destination=f'Done with → {NAME} filtered' if bucket in ARCHIVE else LABELS[bucket])
+    return dict(status='routed', changed=True, aliases=aliases, destination=f'Done with → {NAME} filtered' if bucket in ARCHIVE else LABELS[bucket])
 
 
 def settle_saved(shared, backup, pages=None):
@@ -450,6 +450,7 @@ def review(url, *, dry_run=False, force=False, evidence=None):
     outcome = dict(status='dry_run', changed=False,
         destination=f'Done with → {NAME} filtered' if decision['bucket'] in ARCHIVE else LABELS[decision['bucket']]) \
         if dry_run else persist(url, row, job, decision, audit)
+    outcome.pop('aliases', None)
     result = dict(url=url, title=job['title'], finding=LABELS[decision['bucket']],
         reason=decision['reason'], evidence=decision['evidence'], model=MODEL,
         reasoning_effort=decision['reasoning_effort'], cache_hit=cache_hit, audit=str(audit), **outcome)

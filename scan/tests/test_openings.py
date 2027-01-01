@@ -66,6 +66,18 @@ class OpeningTests(HolesCase):
         marks.set_fields("https://a.example/0", state="applied")
         self.assertEqual([r["state"] for r in self.rows().values()], ["applied", "applied", ""])
 
+    def test_a_changed_ad_is_compared_again_and_an_unchanged_one_is_not(self):
+        ad = words("ad")
+        one, two = ("https://a.example/0", "acme", "SDET", "Brazil"), ("https://a.example/1", "acme", "SDET", "Brazil")
+        for other, openings in ((ad, 1), (words("other"), 2), (ad, 1)):
+            self.jobs((*one, ad, {}), (*two, other, {}))
+            first = {url: (r["opening"], r["text"]) for url, r in self.rows().items()}
+            self.assertEqual(len({opening for opening, _ in first.values()}), openings)
+            rows = [dict(r, opening="", text="") for r in self.rows().values()]
+            with mock.patch.object(report.rules, "strip", side_effect=AssertionError("compared again")):
+                report.set_openings(rows, report.bodies.load())
+            self.assertEqual({r["url"]: (r["opening"], r["text"]) for r in rows}, first)
+
     def test_too_little_text_joins_nothing(self):
         for text in ("", "Apply now"):
             for place in ("India", "Brazil"):

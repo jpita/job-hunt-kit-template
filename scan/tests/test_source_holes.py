@@ -350,6 +350,7 @@ def run_linkedin(jobs, feed_status="ok", runs=()):
             "linkedin_feed": {"status": feed_status, "items": []}}
     with tempfile.TemporaryDirectory() as directory:
         with mock.patch.object(linkedin_scan, "ENABLED", True), \
+             mock.patch.object(linkedin_scan, "SOURCES", ("linkedin_jobs", "linkedin_feed")), \
              mock.patch.object(linkedin_scan, "SEARCHES", ["search"]), \
              mock.patch.object(linkedin_scan, "CACHE", pathlib.Path(directory) / "results.json"), \
              mock.patch.object(linkedin_scan, "scan", return_value=(data, {})), \
@@ -417,6 +418,25 @@ class LinkedInEmptySearchTests(unittest.TestCase):
 
 
 class LinkedInFeedTests(unittest.TestCase):
+    def test_the_feed_stays_closed_until_it_is_turned_on(self):
+        opened = []
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(linkedin_scan, "ENABLED", True), \
+             mock.patch.object(linkedin_scan, "FEED", False), \
+             mock.patch.object(linkedin_scan, "SOURCES", ("linkedin_jobs",)), \
+             mock.patch.object(linkedin_scan, "SEARCHES", ["search"]), \
+             mock.patch.object(linkedin_scan, "CACHE", pathlib.Path(directory) / "results.json"), \
+             mock.patch.object(linkedin_scan.chrome_bridge, "connected", contextlib.nullcontext), \
+             mock.patch.object(linkedin_scan, "read_listing",
+                               side_effect=lambda url: opened.append(url) or [linkedin_job(1)]), \
+             mock.patch.object(linkedin_scan.runlog, "load", return_value=[]), \
+             mock.patch.object(linkedin_scan.runlog, "record") as record, \
+             contextlib.redirect_stdout(io.StringIO()):
+            code = linkedin_scan.main()
+        self.assertEqual(opened, ["search"])
+        self.assertEqual((code, record.call_args.kwargs["ok"]), (0, True))
+        self.assertNotIn("linkedin_feed", record.call_args.kwargs)
+
     def test_the_feed_reader_returns_more_text_than_it_shows(self):
         self.assertIn("evidence: text.slice(0, 300), text: text.slice(0, 2500)", chrome_bridge.DISCOVERY_JS)
 
@@ -425,6 +445,7 @@ class LinkedInFeedTests(unittest.TestCase):
         post = dict(url="https://www.linkedin.com/feed/update/urn:li:activity:1/", title=intro[:100],
                     evidence=intro[:300], text=intro + "The role is fully remote.", posted="")
         with mock.patch.object(linkedin_scan.chrome_bridge, "connected", contextlib.nullcontext), \
+             mock.patch.object(linkedin_scan, "FEED", True), \
              mock.patch.object(linkedin_scan, "read_jobs", return_value={"status": "ok", "items": []}), \
              mock.patch.object(linkedin_scan, "read_feed", return_value={"status": "ok", "items": [post]}), \
              contextlib.redirect_stdout(io.StringIO()):

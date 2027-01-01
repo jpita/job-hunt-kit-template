@@ -8,7 +8,7 @@ All state and output is in `me/scan/`.
 1. `old_links.py --apply` if `KEEP_LINKS_DAYS` is set, then private `me/sources/*.py`, then `scan_agent.py --snapshot` when the classify skill is present.
 2. `discover.py` and `scan.py --slice`. No browser.
 3. `claude_login.py` reads `claude auth status` and records a `login` run.
-4. `linkedin_scan.py` if `LINKEDIN_SCAN` is on. It uses the signed-in Chrome profile.
+4. `linkedin_scan.py` if `LINKEDIN_SCAN` is on. It uses the signed-in Chrome profile. It reads the feed only if `LINKEDIN_FEED` is on.
 5. `harvest.py`: each query in `GOOGLE_QUERIES` × Lever, Greenhouse and Ashby, in the signed-in Chrome profile. One result page per query, never pagination. Listing cards in `LISTING_CARDS` run after Google.
 6. `google_scan.py`, `verify.py`, `reported_check.py` (if `REPORTED_CHECK`), then the posting review. Board APIs stay HTTP. Posting pages use the signed-in Chrome profile.
    - With the job-classify skill at `CLASSIFY_SKILL`: `scan_agent.py --since`.

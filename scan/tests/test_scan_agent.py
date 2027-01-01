@@ -2,6 +2,7 @@
 import atexit
 import os
 import pathlib
+import re
 import sys
 import tempfile
 
@@ -544,7 +545,7 @@ class DailyConfirmationTests(unittest.TestCase):
                 ('onsite', r'The posting states "Location Type\n\nOn-site".', 'Location Type\n\nOn-site', 'onsite'),
                 ('onsite', 'The posting says "Remote".', 'Location Type: Remote', 'check'),
                 ('country', 'It says "Our partner is looking for a QA Engineer based in India."',
-                 'Our partner is looking for a QA Engineer based in India.', 'check'),
+                 'Our partner is looking for a QA Engineer based in India.', 'country'),
                 ('country', 'It says "Candidates must reside in the United States".',
                  'Our partner is looking for a QA Engineer based in the United States. '
                  'Candidates must reside in the United States.', 'country'),
@@ -553,6 +554,96 @@ class DailyConfirmationTests(unittest.TestCase):
                 ('country', 'It says "Remote United States".', 'Remote United States', 'check')]:
             with self.subTest(reason=reason):
                 self.assertEqual(guard(bucket, reason, body), expected)
+
+    def test_an_exclusion_stands_on_the_place_that_the_posting_names(self):
+        perk = ' We offer home office equipment, and most of us work from home.'
+        def guard(loc, reason, body, arrangement='onsite', bucket='country'):
+            return agent.guard_exclusion({'title': 'QA Engineer', 'loc': loc, 'body': body},
+                                         dict(bucket=bucket, location_eligible='no', arrangement=arrangement, software_qa='yes',
+                                              legal_restriction=False, reason=reason))['bucket']
+        for loc, reason, body, arrangement, expected in [
+                ('Hybrid / Bengaluru, India', 'The job is in Bengaluru.', 'Test the product.' + perk, 'onsite', 'country'),
+                ('Noida, India', 'No remote offer.', 'Test on remote/cloud devices.', 'unclear', 'country'),
+                ('Pune, India', 'No remote offer.', 'We are a fully remote team.', 'unclear', 'check'),
+                ('Remote / Canada', 'It says "open to candidates located anywhere in Canada for this position".',
+                 'We are open to candidates located anywhere in Canada for this position.', 'remote', 'country'),
+                ('Remote / Canada', 'Only Canada.', 'We hire in Canada.', 'remote', 'check'),
+                ('Remote / Canada', 'It says "open to candidates located anywhere in Canada for this position".',
+                 'Test the product.', 'remote', 'check'),
+                ('Remote', 'It says "three years of experience testing web applications with Selenium".',
+                 'Three years of experience testing web applications with Selenium.', 'remote', 'check'),
+                ('Remote', 'It says "Join us to test web applications and mobile products remotely".',
+                 'Join us to test web applications and mobile products remotely.', 'remote', 'check'),
+                ('Remote', 'It says "Our customers include large banks based in Germany and France".',
+                 'Our customers include large banks based in Germany and France.', 'remote', 'check'),
+                ('Remote', 'It says "This remote role covers testing of web, API and mobile applications".',
+                 'This remote role covers testing of web, API and mobile applications.', 'remote', 'check'),
+                ('Remote', 'It says "The salary range for applicants based in the United States is $100,000".',
+                 'The salary range for applicants based in the United States is $100,000.', 'remote', 'check'),
+                ('Remote', 'It says "We are hiring remote engineers in Argentina and Colombia for this team".',
+                 'We are hiring remote engineers in Argentina and Colombia for this team.', 'remote', 'check'),
+                ('Remote', 'It says "Candidates must reside in Argentina to apply for this remote role".',
+                 'Candidates must reside in Argentina to apply for this remote role.', 'remote', 'country'),
+                ('Remote', 'It says "This remote position is based in Montréal and supports the QA team".',
+                 'This remote position is based in Montréal and supports the QA team.', 'remote', 'country'),
+                ('Remote', 'It says "This remote position is based in Irvine, CA and supports the QA team".',
+                 'This remote position is based in Irvine, CA and supports the QA team.', 'remote', 'country'),
+                ('Hybrid', 'Hybrid role in Japan.',
+                 'Holidays: every national holiday (in Japan). Work in the office.', 'onsite', 'country'),
+                ('Hybrid', 'Hybrid role in Japan.',
+                 'Work in the office.', 'onsite', 'check'),
+                ('Hybrid', 'Hybrid role in Japan.',
+                 'National holidays (in Japan). We also have a team in Brazil.', 'onsite', 'check'),
+                ('Remote / 00000 Canadian Headquarters', 'Vancouver only.',
+                 'The successful candidate is needed to be in the greater Vancouver, BC area.', 'onsite', 'country'),
+                ('Remote / Monaco', 'Monaco only.',
+                 'Requirements\nLocation: Physically located in Monaco.\nTest the app.', 'remote', 'country'),
+                ('Remote / Canada', 'Canada only.',
+                 'This is a 3 month contract, located in Ontario Canada.', 'remote', 'country'),
+                ('Remote / Canada', 'Canada only.',
+                 'We are a company based in Toronto, Canada.', 'remote', 'check'),
+                ('Remote / Brazil', 'Canada only.',
+                 'This role is based in Toronto, Canada.', 'remote', 'check'),
+                ('Remote / United States', 'It says "keep a home base in the country you\'re hired in".',
+                 'You need to keep a home base in the country you\'re hired in.', 'remote', 'country'),
+                ('Remote, USA', 'It says "This role is remote across the U.S., with hybrid options near our New York City offices".',
+                 'This role is remote across the U.S., with hybrid options near our New York City offices.', 'remote', 'country'),
+                ('Hybrid', 'Hybrid role in Japan.',
+                 'We serve customers in Japan. Work in the office.', 'onsite', 'check'),
+                ('Remote / Canada', 'Canada only.',
+                 'This role is remote within Canada, Brazil or Mexico.', 'remote', 'check'),
+                ('Remote', 'It says "keep a home base in the country you\'re hired in".',
+                 'You need to keep a home base in the country you\'re hired in.', 'remote', 'check'),
+                ('Remote', 'It says "Our offices are located in London and New York".',
+                 'Our offices are located in London and New York.', 'remote', 'check'),
+                ('Remote / Canada', 'Canada only.', 'This role is based in our Toronto offices.', 'remote', 'country'),
+                ('Remote / Canada', 'Canada only.', 'This role is based in our office in Toronto.', 'remote', 'country'),
+                ('', 'Abroad.', 'Test the product.', 'onsite', 'check'),
+                ('Office Two', 'Abroad.', 'Test the product.', 'onsite', 'check'),
+                ('São Paulo, Brazil', 'Outside the scope.', 'Test the product.', 'onsite', 'check')]:
+            with self.subTest(loc=loc, reason=reason):
+                self.assertEqual(guard(loc, reason, body, arrangement), expected)
+        lab = 'Practical experience working with laboratory equipment such as oscilloscopes, multimeters, and power supplies.'
+        self.assertEqual(guard('', f'Hardware: "{lab.replace("working ", "")}"', lab, bucket='notqa'), 'notqa')
+        self.assertEqual(guard('', 'Hardware: "Design new radio hardware and lead the laboratory team at night".', lab, bucket='notqa'), 'check')
+
+    def test_an_offer_that_can_include_you_outweighs_an_exclusion(self):
+        # Another test module can have loaded settings with no region first.
+        region = re.compile(r'(?:work from|based in)\b[^.\n]{0,40}\bEurope(?:an Union)?\b', re.I)
+        patched = mock.patch.object(agent.places, 'REGION_WORK', region)
+        patched.start()
+        self.addCleanup(patched.stop)
+        decision = dict(bucket='country', location_eligible='no', arrangement='remote')
+        for loc, body, kept in [('Remote / Canada', 'Test the product.', True),
+                                ('Remote / Canada', 'This remote job hires candidates from anywhere in the world.', False),
+                                ('Remote / Brazil', 'Test the product.', False),
+                                ('Budapest', 'Work from the European Union region is required.', False)]:
+            with self.subTest(loc=loc, body=body):
+                self.assertEqual(agent.review_conflict({'loc': loc, 'body': body}, decision) == '', kept)
+        for loc, body, other in [('Remote / Argentina', 'Candidates must be citizens with security clearance.', dict(bucket='blocked')),
+                                 ('Bengaluru', 'You support customers based in Europe.', dict(arrangement='onsite'))]:
+            with self.subTest(loc=loc, body=body):
+                self.assertEqual(agent.review_conflict({'loc': loc, 'body': body}, dict(decision, **other)), '')
 
     def run_with_chrome(self, classifier=None, **options):
         """The daily review step. Chrome reads the posting page when the saved text does not settle the job."""
@@ -1140,6 +1231,73 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual(call.call_count, 1)
         self.assertEqual(result['reviewed'], 1)
         self.assertTrue(all(r['bucket'] == 'luna_filtered' for r in report.load()))
+
+    def test_a_closed_job_with_two_spellings_of_its_link_is_closed_once_and_none_fails(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        self.add(link)
+        self.add(link + '%23')
+        def gone(row, *_arguments, **_options):
+            return dict(input_type='url', access_status='closed', job=dict(url=row['url'], title='Senior QA Engineer', body=''),
+                        closure_evidence={'current_board_read': True, 'target_absent': True})
+        with mock.patch.object(agent, 'prepare_source', side_effect=gone):
+            result, call = self.run_check(lambda source, *_: self.output(source, 'closed'))
+        self.assertEqual((call.call_count, result['reviewed'], result['cached'], result['failed'], result['pending']), (1, 1, 1, 0, 0))
+        self.assertEqual({r['bucket'] for r in report.load()}, {'luna_filtered'})
+
+    def test_a_spelling_that_was_covered_does_not_stop_the_jobs_near_it(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-accountant'
+        others = [f'https://jobs.smartrecruiters.com/Example/7440001623352{n:02}-accountant' for n in range(8)]
+        for url in (link, *others, link + '?utm_source=x'):
+            self.add(url, title='Accountant')
+        with mock.patch.object(agent, 'share_with_waiting', side_effect=lambda first, waiting, share=4: [link, *others, link + '?utm_source=x']), \
+                mock.patch.object(agent, 'fill_page_gaps', side_effect=lambda targets, no_page, share=4: targets), \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            result, call = self.run_check(lambda source, *_: self.output(source, 'notqa'), use_browser=True, browser_limit=50)
+        self.assertEqual((call.call_count, result['reviewed'], result['cached'], result['failed'], result['pending']), (9, 9, 1, 0, 0))
+
+    def test_a_spelling_that_failed_first_leaves_no_failure_when_the_other_is_reviewed(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        for url in (link, link + '%23'):
+            self.add(url)
+        tried = []
+        def once(source, *_):
+            tried.append(source['job']['url'])
+            if len(tried) == 1:
+                raise ValueError('no answer')
+            return self.output(source)
+        result, _ = self.run_check(once)
+        self.assertEqual((result['reviewed'], result['failed'], result['pending']), (1, 0, 0))
+        self.assertFalse(list(self.root.glob('run/reviews/*/failure.json')))
+
+    def test_two_spellings_of_a_linkedin_job_are_covered_by_one_review(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        report.GOOGLE.write_text(json.dumps([
+            dict(url=url, company='example', title='Senior QA Engineer', hard=[], soft=[], bucket='check', loc='Remote LATAM',
+                 first_seen='2026-10-08', posted='', pay='', source_section='linkedin_jobs') for url in (link, link + '%23')]))
+        def gone(row, *_arguments, **_options):
+            return dict(input_type='url', access_status='closed', job=dict(url=row['url'], title='Senior QA Engineer', body=''),
+                        closure_evidence={'current_board_read': True, 'target_absent': True})
+        with mock.patch.object(agent, 'prepare_source', side_effect=gone):
+            result, _ = self.run_check(lambda source, *_: self.output(source, 'closed'))
+        self.assertEqual((result['reviewed'], result['cached'], result['failed'], result['pending']), (1, 1, 0, 0))
+
+    def test_a_failure_of_an_earlier_run_is_not_taken_from_this_count(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        for url in (link, link + '%23'):
+            self.add(url)
+        def no_answer(*_):
+            raise ValueError('no answer')
+        self.assertEqual(self.run_check(no_answer)[0]['failed'], 2)
+        result, _ = self.run_check(lambda source, *_: self.output(source))
+        self.assertEqual((result['reviewed'], result['failed'], result['pending']), (1, 0, 0))
+
+    def test_a_link_you_marked_keeps_your_mark_when_its_other_spelling_is_reviewed(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        self.add(link)
+        self.add(link + '%23')
+        marks.set_fields(link, state='wont')
+        self.run_check(lambda source, *_: self.output(source, 'country'))
+        self.assertEqual(marks.load()[link]['state'], 'wont')
 
     def test_skill_changes_expire_automated_reviews_without_a_content_change(self):
         job = self.add()

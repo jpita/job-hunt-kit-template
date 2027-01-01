@@ -72,7 +72,8 @@ Each one is off until you turn it on in `me/search.py`.
 
 | Key | What it does |
 |---|---|
-| `LINKEDIN_SCAN = True` | Reads the LinkedIn searches in `LINKEDIN_SEARCHES` and hiring posts in the signed-in Chrome profile. |
+| `LINKEDIN_SCAN = True` | Reads the LinkedIn searches in `LINKEDIN_SEARCHES` in the signed-in Chrome profile. |
+| `LINKEDIN_FEED = True` | With `LINKEDIN_SCAN`, also reads hiring posts in your LinkedIn feed. It opens the menu of a post and clicks **Embed this post** to get its link. |
 | `REPORTED_CHECK = True` | Rechecks the jobs you reported as being in the wrong list, once a day. |
 | `SHARE_EMAIL = True` | After a clean run, queues a short email about new jobs to `SHARE_EMAIL_TO`. `install-launchd.sh` adds the sender agent. |
 | `GOOGLE_ROLES` | Adds one Google search per extra job site, plus salary searches. |

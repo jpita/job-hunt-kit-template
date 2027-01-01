@@ -260,6 +260,16 @@ class RelayTests(Profile):
         self.assertIn({'type': 'screenshot_relay', 'status': 'saved'}, trace)
         self.assertFalse(any('QUJD' in json.dumps(event) for event in trace))
 
+    def test_a_screenshot_nobody_asked_for_is_not_kept_in_the_trace(self):
+        self.chrome({7001: 'https://jobs.example/p/1'})
+        trace = self.root / 'trace.jsonl'
+        lines = [call_line('c2', 'computer', action='screenshot', tabId=7001), picture_line('c2')]
+        with mock.patch.object(chrome_bridge, 'post_evidence', return_value='rejected'), \
+                mock.patch.object(sys, 'stdin', io.StringIO(''.join(lines))):
+            chrome_bridge.relay_chrome_output('http://127.0.0.1:1/route/next', str(trace))
+        self.assertNotIn('QUJD', trace.read_text())
+        self.assertIn('"rejected"', trace.read_text())
+
     def test_a_good_result_is_saved_and_other_script_results_are_ignored(self):
         evidence = {'resolved_url': 'https://jobs.example/p/1', 'page_title': 'Role', 'body': 'a=b; c&d'}
         sent, _ = self.relay([
@@ -268,6 +278,25 @@ class RelayTests(Profile):
             call_line('c2', 'javascript_tool', tabId=7001), result_line('c2', 'Repeat the identical call', error=True),
         ])
         self.assertEqual(sent, [evidence])
+
+    def test_a_script_of_the_session_itself_does_not_fail_the_page(self):
+        own = '[...document.querySelectorAll("[role=menuitem]")].map(i => i.innerText)'
+        evidence = {'resolved_url': 'https://www.linkedin.com/feed/', 'page_title': 'Feed', 'linkedin_items': []}
+        listed = json.dumps([['Save', 705, 479], ['Embed this post', 705, 575]])
+        sent, _ = self.relay([
+            call_line('c1', 'javascript_tool', action='javascript_exec', text=own, tabId=7001), result_line('c1', listed),
+            call_line('b1', 'browser_batch', actions=[{'name': 'javascript_tool', 'input': {
+                'action': 'javascript_exec', 'text': own, 'tabId': 7001}}]),
+            result_line('b1', '[javascript_tool:javascript_exec] ' + listed),
+            call_line('c2', 'javascript_tool', action='javascript_exec', text=chrome_bridge.DISCOVERY_JS, tabId=7001),
+            result_line('c2', parts_text(evidence))])
+        self.assertEqual(sent, [evidence])
+
+    def test_a_bad_result_of_the_page_script_still_fails_the_page(self):
+        for script in (chrome_bridge.PUMP_JS, chrome_bridge.DISCOVERY_JS):
+            sent, _ = self.relay([call_line('c1', 'javascript_tool', action='javascript_exec', text=script, tabId=7001),
+                                  result_line('c1', '[["Save", 705]]')])
+            self.assertEqual(sent, [{'relay_error': 'Chrome returned an unreadable page result'}])
 
     def test_a_redirect_host_is_recorded_from_the_tab_list_when_the_result_is_unreadable(self):
         context = ('\n\nTab Context:\n- Executed on tabId: 7001\n- Available tabs:\n'

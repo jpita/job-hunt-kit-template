@@ -133,6 +133,44 @@ class DecideTests(unittest.TestCase):
             self.assertIs(places.decide(job, value, None), value)
 
 
+class SettledPlaceTests(unittest.TestCase):
+    def decide(self, loc, body, arrangement="unclear"):
+        import unittest.mock
+        shared = unittest.mock.Mock()
+        shared.evidence_registry.return_value = {"e1": dict(field="title", text="QA Engineer")}
+        shared.resolve_evidence.return_value = ["QA Engineer"]
+        value = dict(bucket="check", access_status="live", location_eligible="unclear", software_qa="yes", arrangement=arrangement,
+                     legal_restriction=False, reason="Unclear.", evidence_ids=["e1"])
+        return places.decide(dict(title="QA Engineer", loc=loc, body=body), value, shared)["bucket"]
+
+    def test_a_time_zone_to_live_in_is_a_place_abroad(self):
+        self.assertEqual(self.decide("Remote / Boston", "Must be located in the PST/MST timezone."), "country")
+        self.assertEqual(self.decide("Remote / Boston", "Must be based in the Pacific time zone."), "country")
+        for loc, body in (("Remote / Boston", "Must be located in the PST or EST time zone."),
+                          ("Remote / Boston", "Must be located in the Pacific or Eastern time zone."),
+                          ("Remote / Boston", "You do not need to be located in the Pacific time zone."),
+                          ("Remote / Boston", "You overlap with the PST time zone."), ("Remote / Boston", "Must be located in the EST time zone."),
+                          ("Remote / Brazil", "Must be located in the PST/MST timezone.")):
+            self.assertNotEqual(self.decide(loc, body), "country")
+
+    def test_an_office_job_at_home_is_not_a_wrong_country(self):
+        self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", "Test the product.", "onsite"), "onsite")
+        self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", "Test the product."), "onsite")
+        self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", "You can work remotely from anywhere in Brazil."), "check")
+        for text in ("You can choose hybrid or remote.", "Remote option available.", "Join our fully remote team.",
+                     "We create more jobs each year. You can work remotely.",
+                     "More jobs at Acme\nQA Engineer\nThis job is remote friendly."):
+            self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", text), "check")
+        self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", LONG * 4 + "\nMore jobs\nQA Analyst (Remote)"), "onsite")
+        self.assertEqual(self.decide("São Paulo, Brazil", "Test the product.", "onsite"), "check")
+
+    def test_a_remote_choice_in_the_location_line_counts_under_a_hybrid_label(self):
+        self.assertEqual(self.decide("Hybrid / Santa Clara, CA", "Location: Santa Clara, CA / Remote, US. Test the product."), "check")
+        self.assertEqual(self.decide("Hybrid / Santa Clara, CA", "Location: Santa Clara, CA. Test the product."), "country")
+        self.assertEqual(self.decide("Hybrid / Santa Clara, CA", "You will join a fully remote QA team."), "check")
+        self.assertEqual(self.decide("Hybrid / Santa Clara, CA", "As a fully remote employer, we pay local rates."), "country")
+
+
 class FindTests(unittest.TestCase):
     def find(self, url, body, loc="", row=None):
         return places.find(dict(url=url, title="QA Engineer", body=body, loc=loc), row)
@@ -152,6 +190,8 @@ class FindTests(unittest.TestCase):
         for url, body, place in (
                 ("https://job-boards.greenhouse.io/a/jobs/1", "Back to jobs\nQA Engineer\nCambridge, UK\nStart your application\nText", "Cambridge, UK"),
                 ("https://a.breezy.hr/p/1", "Company\nQA Engineer\nSingapore, SGFull-Time\nJob Openings\nText", "Singapore, SG"),
+                ("https://a.breezy.hr/p/2", "QA at Acme\nKaunas, LTFull-TimeLithuania€3,500 / Month\nJob OpeningsQA at Acme\nText", "Kaunas, LT"),
+                ("https://a.breezy.hr/p/3", "QA at Acme\nEngineeringFull-Time\nJob OpeningsQA at Acme\nText", ""),
                 ("https://a.recruitee.com/o/1", "Jobs\nQA Engineer\nRemote\nCork, Munster, Ireland\nJob details", "Remote / Cork, Munster, Ireland"),
                 ("https://a.recruitee.com/o/1", "QA Engineer\nZdalnie\nKraków, małopolskie, Polska\nOpis", "Remote / Kraków, małopolskie, Polska"),
                 ("https://a.teamtailor.com/jobs/1", "Share page\nSAAS · CIO · BUDAPEST\nQA Engineer\nText", "Budapest"),

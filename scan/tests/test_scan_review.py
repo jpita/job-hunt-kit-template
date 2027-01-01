@@ -31,6 +31,8 @@ _me.mkdir()
 scan_fixture.bind(_me)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import contextlib
+import io
 import json
 import pathlib
 import tempfile
@@ -72,6 +74,17 @@ class OneShotTests(unittest.TestCase):
         return dict(bucket=bucket, location_eligible='yes', software_qa='yes', arrangement='remote',
             legal_restriction=False, reason='Remote Europe software testing role below senior level.',
             evidence_ids=['e001'], evidence=['QA Engineer'], model=luna.MODEL, reasoning_effort='low')
+
+    def test_the_command_for_one_job_prints_and_saves_its_result(self):
+        evidence = self.root/'evidence.json'
+        evidence.write_text(json.dumps(self.job))
+        printed = io.StringIO()
+        with mock.patch.object(luna, 'classify', return_value=self.decision()), \
+                mock.patch.object(luna.config, 'STATE', self.root), contextlib.redirect_stdout(printed):
+            self.assertEqual(luna.main([self.url, '--evidence', str(evidence)]), 0)
+        result = json.loads(printed.getvalue())
+        self.assertEqual((result['status'], result['url']), ('routed', self.url))
+        self.assertEqual(json.loads((pathlib.Path(result['audit'])/'result.json').read_text()), result)
 
     def test_promotion_reopens_only_automatic_archive_and_survives_judging(self):
         marks.set_fields(self.url,state='luna_filtered',note='Human note\nLuna review (old): old finding')

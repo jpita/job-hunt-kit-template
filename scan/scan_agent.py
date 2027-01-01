@@ -84,7 +84,7 @@ NO_QUOTE = 'Exclusion lacked a verified posting quote.'
 # The reason of a removed rule that put a rejected role back on the list for words like "test automation".
 ROLE_OVERRIDE = 'Role title and required tools conflict with the exclusion.'
 # Raise it when guard_exclusion accepts more quotes, so the jobs the older check turned down are judged again.
-QUOTE_RULE = 2
+QUOTE_RULE = 5
 SAVED_TEXT = 'saved text'
 LIMIT = re.compile(r"you.ve hit your .*limit|usage limit|rate limit", re.I)
 
@@ -401,7 +401,13 @@ COUNTRY_QUOTE = re.compile(
     r'|\b(?:remote|work(?:ing)?)(?: work)?[ :(,-]+(?:from )?within (?!.*(?:hours?|time ?zones?|miles?|km)\b)\w+'
     r'|\b(?:US|USA|UK|Canada|United States|Germany|India)[ -]only\b'
     r'|\bnot based in\b.{0,80}\bnot a fit\b'
-    r'|\blocals only\b|\b(?:necessary|required|need) to live\b', re.I)
+    r'|\breside in one of the following\b|\blocals only\b|\b(?:necessary|required|need) to live\b', re.I)
+# The sentence says where the person hired lives or works, not where the customers or the offices are,
+# and not what people in one country are paid.
+ABOUT_YOU = re.compile(
+    r'\b(?:located|based|resid\w+|live|living|candidates?|applicants?|hir(?:e|es|ing)|eligible|authori[sz]\w+|open to|remote\w*'
+    r'|work(?:ing)? (?:from|in|within)|(?:role|position|job|contract) (?:is|in)|relocat\w+)\b', re.I)
+ABOUT_OTHERS = re.compile(r'\b(?:customers?|clients?|users?|offices (?:in|across|around)|offices? (?:are|is)|headquarter\w*|founded)\b|' + rules.PAY_CONTEXT.pattern, re.I)
 # A posting states the work arrangement as a one or two word label.
 ONSITE_LABEL = re.compile(r'\b(?:hybrid|h[íi]brid[oa]|on[- ]?site|presencial|in[- ]office)\b', re.I)
 
@@ -413,15 +419,82 @@ def quoted_in(posting, quote):
     return any(parts) and all(part in posting for part in parts)
 
 
+def nearly_quoted(job, quote):
+    """A long quote with a word left out or changed. Four of five groups of three words are in the posting."""
+    def words(text):
+        return re.findall(r'\w+', text.casefold())
+    line, text = words(quote), ' '.join(words(' '.join(str(job.get(field) or '') for field in ('title', 'body'))))
+    groups = [' '.join(line[n:n + 3]) for n in range(len(line) - 2)]
+    return len(line) >= 8 and sum(group in text for group in groups) >= 0.8 * len(groups)
+
+
+def foreign_place(job, value, quotes):
+    """The posting names the place abroad that the reviewer excludes, in its location or in a quoted sentence.
+
+    The reviewer reads the sentence, so no list of restriction phrases is needed here. A job with remote work
+    needs a sentence: its location alone does not say who can apply."""
+    loc = job.get('loc') or ''
+    if value.get('arrangement') != 'remote' and not (value.get('arrangement') != 'onsite' and places.remote_offered(job, loc)):
+        if places.names_place(loc) and places.known(loc):
+            return not rules.location_allowed(loc)
+        # A label such as "Hybrid" names no place. The country of the review counts when the posting names it too.
+        body = '\n'.join(line for line in _lines(job) if not ABOUT_OTHERS.search(line))
+        named = [match[0] for match in rules.COUNTRY_RX.finditer(value['reason'])]
+        if (value.get('arrangement') == 'onsite' and places.wants_office(loc) and named and not config.HOME.search(places.advert(job.get('body')))
+                and all(hires_abroad(name) and re.search(r'\b' + re.escape(name) + r'\b', body) for name in named)):
+            return True
+    if any(len(quote.split()) >= 6 and ABOUT_YOU.search(quote) and not ABOUT_OTHERS.search(quote) and hires_abroad(quote)
+           for quote in quotes):
+        return True
+    # A right answer without its quote: the posting itself must hold the sentence, and its location must be abroad.
+    place = re.sub('^' + places.REMOTE + ' / ', '', loc)
+    if not places.names_place(loc) or rules.location_allowed(loc, remote=True) or rules.remote_country(loc):
+        return False
+    if hires_abroad(loc) and any(HIRING_COUNTRY.search(quote) for quote in quotes):
+        return True
+    return any(TIED.search(line) and not ABOUT_OTHERS.search(line)
+               and (hires_abroad(line) or re.search(r'\b' + re.escape(place) + r'\b', line)
+                    and not rules.location_allowed(line, remote=True) and not rules.remote_country(line))
+               for line in _lines(job))
+
+
+def _lines(job):
+    return re.split(r'\n|(?<=[a-z)][.!?]) ', places.advert(job.get('body')))
+
+
+# An employer in many countries writes this too, so it counts only next to a location abroad.
+HIRING_COUNTRY = re.compile(r"\bin the country (?:you['’]?re|you are) hired in\b", re.I)
+# A sentence that ties the job or the person to one place. A company that is "based in Toronto" says nothing here.
+TIED = re.compile(
+    r'\b(?:role|position|job|contract)\b[^.]{0,20}\b(?:located|based) in\b|\b(?:role|position|job) is (?:fully )?remote (?:across|within|in)\b'
+    r'|\bcandidate\b[^.]{0,20}\b(?:needed|required|expected) to be in\b|^(?:location: ?)?(?:physically|currently) (?:located|living|based) in\b', re.I)
+# "Irvine, CA". A plain code pattern would also match "web, API".
+CITY_STATE = re.compile(
+    r'\b[A-Z][a-z]+, (?:A[KLRZ]|C[AOT]|D[CE]|FL|GA|HI|I[ADLN]|K[SY]|LA|M[ADEINOST]|N[CDEHJMVY]|O[HKR]|PA|RI|S[CD]|T[NX]|UT|V[AT]|W[AIVY]'
+    r'|AB|BC|MB|NB|NS|ON|QC|SK)\b')
+
+
+def hires_abroad(quote):
+    """The sentence names a country or city abroad, and no place where a remote job is valid for you."""
+    # "Anywhere in Canada" is Canada, and the word "us" is not the United States.
+    quote = re.sub(r'\b(?:[Aa]nywhere (?:in|within) |us\b)', '', quote)
+    code = rules.remote_country(quote)
+    spelled = places._plain(quote) + ' / ' + quote
+    return bool((rules.COUNTRY_RX.search(spelled) or rules.PLACE_RX.search(spelled) or CITY_STATE.search(quote))
+                and not rules.location_allowed(quote, remote=True)
+                and not (code and not places.locked_to(quote, rules.REMOTE_COUNTRIES[code])))
+
+
 def guard_exclusion(job, value):
     if value['bucket'] not in ('country', 'blocked', 'onsite', 'notqa'):
         return value
-    posting = review_decisions.whole(job)
+    posting, quotes = review_decisions.whole(job), []
     for raw in re.findall(r'["“]([^"”]+)["”]', value['reason']):
         # A reviewer can write a line break of the posting as the two characters \n.
         quote = ' '.join(raw.replace(r'\n', ' ').split())
-        if not quoted_in(posting, quote):
+        if not quoted_in(posting, quote) and not (value['bucket'] == 'notqa' and nearly_quoted(job, quote)):
             continue
+        quotes.append(quote)
         if (len(quote.split()) < 3 and not re.search(r'[ぁ-ヿ一-鿿]{12,}', quote)
                 and not (value['bucket'] == 'onsite' and ONSITE_LABEL.search(quote))):
             continue
@@ -430,11 +503,22 @@ def guard_exclusion(job, value):
         if value['bucket'] == 'country' and not COUNTRY_QUOTE.search(quote):
             continue
         return value
+    if value['bucket'] == 'country' and foreign_place(job, value, quotes):
+        return value
+    # A place where you can work is no wrong country. Its office attendance still counts in places.decide.
+    office = value['bucket'] == 'country' and config.HOME.search(job.get('loc') or '')
     return dict(value, bucket='check', location_eligible='unclear' if value['location_eligible'] == 'no' else value['location_eligible'],
-                arrangement='unclear' if value['arrangement']=='onsite' else value['arrangement'],
+                arrangement='unclear' if value['arrangement']=='onsite' and not office else value['arrangement'],
                 software_qa='unclear' if value['software_qa']=='no' else value['software_qa'],
                 legal_restriction=False, category='Worth a glance',
                 reason=NO_QUOTE + ' Check eligibility and role scope.')
+
+
+def region_offer(body, onsite):
+    """The posting lets people work from a region that includes you. In an office job, "based in Europe" can be
+    about customers, so only work from the region or candidates in it count there."""
+    return any(not onsite or re.match(r'work(?:ing)? from|candidates|applicants', found[0], re.I)
+               for found in places.REGION_WORK.finditer(body))
 
 
 def review_conflict(job, decision):
@@ -451,8 +535,10 @@ def review_conflict(job, decision):
     if decision.get('placed_by'):
         return ''
     if bucket in ('country', 'blocked') and (
-            rules.location_allowed(loc, remote=True)
-            or (decision.get('arrangement') != 'onsite' and rules.broader_hiring_evidence(body))):
+            rules.location_allowed(loc, remote=True) or region_offer(body, decision.get('arrangement') == 'onsite')
+            or (decision.get('arrangement') != 'onsite' and (
+                rules.broader_hiring_evidence(body) or rules.says_anywhere(body)
+                or bucket == 'country' and rules.remote_country(loc) and not places.locked_to(body, rules.REMOTE_COUNTRIES[rules.remote_country(loc)])))):
         return places.DISPUTED
     return ''
 
@@ -819,7 +905,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         """Chrome loads the page of this job, then of the next job that needs one, while other steps run."""
         if not use_browser or browser_limit != math.inf:
             return
-        pages = (key for key in todo[position:] if open_row(key) and key not in no_page)
+        pages = (key for key in todo[position:] if open_row(key) and key in pending and key not in no_page)
         for key in itertools.islice(pages, 1 if todo[position] in no_page else 2):
             browser_reader.ask_ahead(rows[key])
 
@@ -829,7 +915,10 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
             browser_reader.ask_ahead(row)
         return excluded
 
+    failed = set()
+
     def keep_failure(key, audit):
+        failed.add(key)
         storage.write_json(audit / 'failure.json', pending[key], indent=2)
         row = use_browser and browser_limit == math.inf and rows.get(key)
         if row:
@@ -838,7 +927,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     def review_ahead(position):
         for later in todo[position:][:AHEAD]:
             later_row = open_row(later)
-            if later not in ahead and later_row and excluded_before(later, later_row):
+            if later in pending and later not in ahead and later_row and excluded_before(later, later_row):
                 folder = audit_root / hashlib.sha256(later.encode()).hexdigest()[:16]
                 folder.mkdir(parents=True, exist_ok=True)
                 ahead[later] = pool.submit(saved_text_review, later_row, folder)
@@ -859,6 +948,8 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     for number, key in enumerate(todo, 1):
         if stop_at and time.monotonic() >= stop_at:
             break
+        if key not in pending:
+            continue
         row = rows.get(key)
         if row is None:
             pending[key].update(status='missing_source', reason='Source row unavailable; retained for recovery')
@@ -877,6 +968,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
         if key in tried_again and number > len(targets[:limit]):
             # The first try is in the counts and in the failure list already. This try replaces it.
             counts['failed'] -= 1
+            failed.discard(key)
             (audit / 'failure.json').unlink(missing_ok=True)
         before = script_verdict(row, cache)
         storage.write_json(audit / 'script-verdict.json', before, indent=2)
@@ -973,7 +1065,15 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                 decision['closure_evidence'] = source.get('closure_evidence')
             outcome = persist(url, row, job, decision, audit,
                                           rebuild=False, review_version=version)
+            covered = outcome.pop('aliases', ())
             pending.pop(key)
+            if outcome['status'] == 'routed':
+                # The review is saved for these other spellings of the link too.
+                for other in [k for k in pending if k in rows and rows[k]['url'] in covered]:
+                    pending.pop(other)
+                    (audit_root / hashlib.sha256(other.encode()).hexdigest()[:16] / 'failure.json').unlink(missing_ok=True)
+                    counts['failed'] -= other in failed
+                    counts['cached'] += 1
             scan_agent_state.save(pending)
             counts['reviewed'] += 1
             counts['corrected' if before['bucket'] != decision['bucket'] else 'confirmed'] += 1

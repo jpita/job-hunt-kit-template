@@ -515,7 +515,8 @@ class VerificationOrderTests(unittest.TestCase):
         failing.update(row["url"] for row in self.rows(60)[10:])
         results = checked()
         self.assertEqual(sum(result[0] == "live" for _, result in results), 10)
-        self.assertLessEqual(len(results), 10 + verify.CHROME_GONE_ROWS + 4)
+        # A live row that answers late starts the count again once.
+        self.assertLessEqual(len(results), 10 + 2 * verify.CHROME_GONE_ROWS + 4)
         self.assertLess(len(results), 60)
         failing.clear()
         failing.update(row["url"] for row in self.rows(60)[10:20])

@@ -12,6 +12,7 @@ import storage
 
 CACHE = config.STATE / 'work' / 'linkedin' / 'results.json'
 ENABLED = bool(getattr(config.S, 'LINKEDIN_SCAN', False))
+FEED = bool(getattr(config.S, 'LINKEDIN_FEED', False))
 SEARCHES = list(getattr(config.S, 'LINKEDIN_SEARCHES', []))
 FEED_MATCH = getattr(config.S, 'LINKEDIN_FEED_MATCH', '') or (
     f'active {config.ROLE_NOUN} vacancies, any seniority or pay, explicitly fully remote '
@@ -23,7 +24,7 @@ ENGLISH = {'unknown': 'Not stated', 'partial_feed': 'Feed only partly read',
 TEXT = ({'unknown': 'Não informada', 'partial_feed': 'Leitura parcial do feed',
          'failed': 'Falha na leitura', 'bad_link': 'Leitura parcial, link inválido'}
         if LANGUAGE == 'Portuguese' else ENGLISH)
-SOURCES = ('linkedin_jobs', 'linkedin_feed')
+SOURCES = ('linkedin_jobs', 'linkedin_feed') if FEED else ('linkedin_jobs',)
 
 def load():
     return json.loads(CACHE.read_text()) if CACHE.exists() else {}
@@ -61,7 +62,7 @@ def scan():
     with chrome_bridge.connected():
         jobs = read_jobs()
         try:
-            feed_result = read_feed()
+            feed_result = read_feed() if FEED else {'status': 'off', 'items': []}
         except (ValueError, chrome_bridge.Unavailable) as error:
             feed_result = {'status': str(error)[:150], 'items': []}
     counts = {'screenshot': 0}
@@ -116,7 +117,7 @@ def main():
     today = dt.date.today()
     previous = load()
     rows = {u:r for u,r in previous.get('rows', {}).items()
-            if (today - dt.date.fromisoformat(r['last_seen'])).days < 7}
+            if r.get('bucket') in SOURCES and (today - dt.date.fromisoformat(r['last_seen'])).days < 7}
     try:
         data, counts = scan()
     except (OSError, chrome_bridge.Unavailable, ValueError, KeyError, TypeError) as exc:
