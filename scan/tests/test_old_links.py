@@ -202,6 +202,40 @@ class OldLinks(unittest.TestCase):
         self.assertEqual({True}, set(self.everywhere(link('old')).values()))
         self.assertEqual({link('old'), link('mine')}, set(marks.read()))
 
+    def test_a_click_is_kept_when_the_cleanup_is_killed(self):
+        for moment in ('build', 'put back'):
+            with self.subTest(moment):
+                self.setUp()
+                self.fill()
+                texts = bodies.load()
+
+                def build():
+                    marks.set_fields(link('old'), row=dict(company='acme', title='QA'), state='wont')
+                    if moment == 'build':
+                        raise KeyboardInterrupt
+                stop = mock.patch.object(old_links, 'put_back', side_effect=KeyboardInterrupt if moment != 'build' else None)
+                with mock.patch.object(report, 'main', side_effect=build), stop, self.assertRaises(KeyboardInterrupt):
+                    old_links.remove(TODAY, apply=True)
+                self.assertFalse(self.everywhere(link('old'))['board'])
+                with mock.patch.object(report, 'main'):
+                    self.assertEqual(set(), old_links.remove(TODAY, apply=True))
+                self.assertEqual({True}, set(self.everywhere(link('old')).values()))
+                self.assertEqual(texts, bodies.load())
+                self.assertFalse(old_links.UNFINISHED.exists())
+
+    def test_a_killed_cleanup_runs_again_and_keeps_newer_records(self):
+        self.fill()
+        with mock.patch.object(report, 'main', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            old_links.remove(TODAY, apply=True)
+        board = json.loads(report.BOARD.read_text())
+        report.BOARD.write_text(json.dumps({**board, link('old'): row(NEW, title='Newer')}))
+        with mock.patch.object(report, 'main'):
+            old_links.recover(TODAY)
+            self.assertEqual('Newer', json.loads(report.BOARD.read_text())[link('old')]['title'])
+            report.BOARD.write_text(json.dumps({**board, link('old'): row()}))
+            self.assertEqual({link('old')}, old_links.remove(TODAY, apply=True))
+        self.assertEqual({link('mine')}, set(marks.read()))
+
     def test_open_jobs_wait_their_turn_after_weeks_without_a_scan(self):
         found = {link(f'open{n}'): mark() for n in range(5)}
         self.save(found, {url: row(last_seen='2026-12-05') for url in found})

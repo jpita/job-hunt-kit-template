@@ -28,6 +28,7 @@ DAYS = int(getattr(config.S, 'KEEP_LINKS_DAYS', 0) or 0)
 # Jobs that can come back need a new review. More than this in one run would not fit in the review step.
 RETURNING = 100
 COPIES = config.STATE / 'work' / 'old-links'
+UNFINISHED = COPIES / 'unfinished.json.gz'
 
 
 def names(url):
@@ -116,18 +117,35 @@ def write(data):
 
 
 def put_back(taken, urls):
-    """Give these links their records again."""
+    """Give these links their records again. A record that was saved since then stays."""
     _, now = records(set(), set())
     keys = {review_decisions.identity(url) for url in urls}
     present = {row['url'] for row in now['google']}
-    write(dict(board={**now['board'], **{url: row for url, row in taken['board'].items() if url in urls}},
+    write(dict(board={**{url: row for url, row in taken['board'].items() if url in urls}, **now['board']},
                google=now['google'] + [row for row in taken['google'] if row['url'] in urls - present],
-               reviews={**now['reviews'], **{key: item for key, item in taken['reviews'].items() if key in keys}},
-               texts={**now['texts'], **{url: text for url, text in taken['texts'].items() if url in urls}}))
+               reviews={**{key: item for key, item in taken['reviews'].items() if key in keys}, **now['reviews']},
+               texts={**{url: text for url, text in taken['texts'].items() if url in urls}, **now['texts']}))
+
+
+def finish(name):
+    UNFINISHED.replace(COPIES / name)
+    return COPIES / name
+
+
+def recover(today):
+    """A run that stopped halfway gives every record back. This run then chooses again, with your newest marks."""
+    if not UNFINISHED.exists():
+        return
+    taken = read(UNFINISHED, {})
+    put_back(taken, {*taken['board'], *(row['url'] for row in taken['google']), *taken['texts'], *taken['marks']})
+    finish(f'{today}-{int(time.time())}-stopped.json.gz')
+    print('an earlier cleanup stopped halfway, its records are back')
 
 
 def remove(today, apply=False):
     check()
+    if apply:
+        recover(today)
     found, reported = marks.read(), rule_reports.load()
     board, google = read(report.BOARD, {}), read(report.GOOGLE, [])
     old, later = choose(found, board, google, today)
@@ -138,8 +156,7 @@ def remove(today, apply=False):
     dropped = {review_decisions.identity(url) for url in old} - stay
     taken, left = records(old, dropped)
     COPIES.mkdir(parents=True, exist_ok=True)
-    copy = COPIES / f'{today}-{int(time.time())}.json.gz'
-    storage.write_bytes(copy, gzip.compress(json.dumps(
+    storage.write_bytes(UNFINISHED, gzip.compress(json.dumps(
         dict(taken, marks={url: found[url] for url in old & set(found)})).encode()))
     write(left)
     # The page shows the saved rows with the live marks. Without this build, a removed mark would show its job again.
@@ -160,6 +177,7 @@ def remove(today, apply=False):
             put_back(taken, back)
         if failed:
             raise failed
+        copy = finish(f'{today}-{int(time.time())}.json.gz')
         marks.save({url: mark for url, mark in now.items() if url not in old - back})
     if back:
         report.main()
