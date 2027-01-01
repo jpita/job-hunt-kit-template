@@ -1153,6 +1153,31 @@ class DailyConfirmationTests(unittest.TestCase):
         self.assertEqual((call.call_count, result['reviewed'], result['cached'], result['failed'], result['pending']), (1, 1, 1, 0, 0))
         self.assertEqual({r['bucket'] for r in report.load()}, {'luna_filtered'})
 
+    def test_a_spelling_that_was_covered_does_not_stop_the_jobs_near_it(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-accountant'
+        others = [f'https://jobs.smartrecruiters.com/Example/7440001623352{n:02}-accountant' for n in range(8)]
+        for url in (link, *others, link + '?utm_source=x'):
+            self.add(url, title='Accountant')
+        with mock.patch.object(agent, 'share_with_waiting', side_effect=lambda first, waiting, share=4: [link, *others, link + '?utm_source=x']), \
+                mock.patch.object(agent, 'fill_page_gaps', side_effect=lambda targets, no_page, share=4: targets), \
+                mock.patch.dict(os.environ, {'JOBKIT_REVIEW_MODE': 'agent'}):
+            result, call = self.run_check(lambda source, *_: self.output(source, 'notqa'), use_browser=True, browser_limit=50)
+        self.assertEqual((call.call_count, result['reviewed'], result['cached'], result['failed'], result['pending']), (9, 9, 1, 0, 0))
+
+    def test_a_spelling_that_failed_first_leaves_no_failure_when_the_other_is_reviewed(self):
+        link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
+        for url in (link, link + '%23'):
+            self.add(url)
+        tried = []
+        def once(source, *_):
+            tried.append(source['job']['url'])
+            if len(tried) == 1:
+                raise ValueError('no answer')
+            return self.output(source)
+        result, _ = self.run_check(once)
+        self.assertEqual((result['reviewed'], result['failed'], result['pending']), (1, 0, 0))
+        self.assertFalse(list(self.root.glob('run/reviews/*/failure.json')))
+
     def test_a_link_you_marked_keeps_your_mark_when_its_other_spelling_is_reviewed(self):
         link = 'https://jobs.smartrecruiters.com/Example/744000162335140-qa-engineer'
         self.add(link)

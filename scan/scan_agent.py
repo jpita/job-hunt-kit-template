@@ -838,7 +838,7 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
     def review_ahead(position):
         for later in todo[position:][:AHEAD]:
             later_row = open_row(later)
-            if later not in ahead and later_row and excluded_before(later, later_row):
+            if later in pending and later not in ahead and later_row and excluded_before(later, later_row):
                 folder = audit_root / hashlib.sha256(later.encode()).hexdigest()[:16]
                 folder.mkdir(parents=True, exist_ok=True)
                 ahead[later] = pool.submit(saved_text_review, later_row, folder)
@@ -977,10 +977,15 @@ def run(path, *, recheck=False, use_browser=False, limit=None, urls=None, browse
                                           rebuild=False, review_version=version)
             pending.pop(key)
             if outcome['status'] == 'routed':
-                # The review is saved for every spelling of this link.
+                # The review is saved for every spelling of this link that the board or Google store holds.
                 link = report.link_identity(url)
-                for other in [k for k in pending if k in rows and report.link_identity(rows[k]['url']) == link]:
+                for other in [k for k in pending if k in rows and {'boards', 'google'} & set(rows[k].get('sources') or ())
+                              and report.link_identity(rows[k]['url']) == link]:
                     pending.pop(other)
+                    failure = audit_root / hashlib.sha256(other.encode()).hexdigest()[:16] / 'failure.json'
+                    if failure.exists():
+                        failure.unlink()
+                        counts['failed'] -= 1
                     counts['cached'] += 1
             scan_agent_state.save(pending)
             counts['reviewed'] += 1
