@@ -617,6 +617,7 @@ class DailyConfirmationTests(unittest.TestCase):
                 ('Remote', 'It says "Our offices are located in London and New York".',
                  'Our offices are located in London and New York.', 'remote', 'check'),
                 ('Remote / Canada', 'Canada only.', 'This role is based in our Toronto offices.', 'remote', 'country'),
+                ('Remote / Canada', 'Canada only.', 'This role is based in our office in Toronto.', 'remote', 'country'),
                 ('', 'Abroad.', 'Test the product.', 'onsite', 'check'),
                 ('Office Two', 'Abroad.', 'Test the product.', 'onsite', 'check'),
                 ('São Paulo, Brazil', 'Outside the scope.', 'Test the product.', 'onsite', 'check')]:

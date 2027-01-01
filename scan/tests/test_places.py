@@ -158,9 +158,10 @@ class SettledPlaceTests(unittest.TestCase):
         self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", "Test the product."), "onsite")
         self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", "You can work remotely from anywhere in Brazil."), "check")
         for text in ("You can choose hybrid or remote.", "Remote option available.", "Join our fully remote team.",
-                     "We create more jobs each year. You can work remotely."):
+                     "We create more jobs each year. You can work remotely.",
+                     "More jobs at Acme\nQA Engineer\nThis job is remote friendly."):
             self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", text), "check")
-        self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", "Test the product.\nMore jobs\nQA Analyst (Remote)"), "onsite")
+        self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", LONG * 4 + "\nMore jobs\nQA Analyst (Remote)"), "onsite")
         self.assertEqual(self.decide("São Paulo, Brazil", "Test the product.", "onsite"), "check")
 
     def test_a_remote_choice_in_the_location_line_counts_under_a_hybrid_label(self):

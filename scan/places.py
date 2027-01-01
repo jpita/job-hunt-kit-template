@@ -348,7 +348,11 @@ def remote_offered(job, loc, arrangement=''):
 def mentions_remote(job, loc, arrangement=''):
     """Any word of remote work in the posting. A job at home stays in view for it, even under a hybrid label."""
     # A job site lists other jobs under the posting, with their own remote labels.
-    body = re.split(r'(?m)^[ \t]*(?:More|Similar|Related|Other) jobs\b.{0,40}$', job.get('body') or '')[0]
+    body = job.get('body') or ''
+    heading = re.compile(r'^[ \t]*(?:(?:More|Similar|Related|Recommended|Other) (?:jobs|roles)|Vagas (?:similares|relacionadas))\b.{0,40}$', re.I | re.M)
+    # The same words above the posting are a link of the site's menu.
+    below = heading.search(body, min(len(body), 600))
+    body = body[:below.start()] if below else body
     job = dict(job, body=body)
     text = _REMOTE_COMPANY.sub(' ', _OTHER_REMOTE.sub(' ', rules.strip(body)))
     return remote_offered(job, loc, arrangement) or bool(REMOTE_TEXT.search(text))

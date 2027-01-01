@@ -407,7 +407,7 @@ COUNTRY_QUOTE = re.compile(
 ABOUT_YOU = re.compile(
     r'\b(?:located|based|resid\w+|live|living|candidates?|applicants?|hir(?:e|es|ing)|eligible|authori[sz]\w+|open to|remote\w*'
     r'|work(?:ing)? (?:from|in|within)|(?:role|position|job|contract) (?:is|in)|relocat\w+)\b', re.I)
-ABOUT_OTHERS = re.compile(r'\b(?:customers?|clients?|users?|offices? (?:are|is|in|across|around)|headquarter\w*|founded)\b|' + rules.PAY_CONTEXT.pattern, re.I)
+ABOUT_OTHERS = re.compile(r'\b(?:customers?|clients?|users?|offices (?:in|across|around)|offices? (?:are|is)|headquarter\w*|founded)\b|' + rules.PAY_CONTEXT.pattern, re.I)
 # A posting states the work arrangement as a one or two word label.
 ONSITE_LABEL = re.compile(r'\b(?:hybrid|h[íi]brid[oa]|on[- ]?site|presencial|in[- ]office)\b', re.I)
 
@@ -450,8 +450,8 @@ def foreign_place(job, value, quotes):
     place = re.sub('^' + places.REMOTE + ' / ', '', loc)
     if not places.names_place(loc) or rules.location_allowed(loc, remote=True) or rules.remote_country(loc):
         return False
-    if any(HIRING_COUNTRY.search(quote) for quote in quotes):
-        return hires_abroad(loc)
+    if hires_abroad(loc) and any(HIRING_COUNTRY.search(quote) for quote in quotes):
+        return True
     return any(TIED.search(line) and not ABOUT_OTHERS.search(line)
                and (hires_abroad(line) or re.search(r'\b' + re.escape(place) + r'\b', line)
                     and not rules.location_allowed(line, remote=True) and not rules.remote_country(line))
