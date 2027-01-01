@@ -41,7 +41,9 @@ REMOTE_TEXT = re.compile(
     r'|(?:work\w*|live|based|hire|remote) (?:\w+ ){0,3}from anywhere|anywhere in|location[- ]agnostic|distributed company|trabalh\w+ de casa)\b', re.I)
 # "Work from the European Union region is required" hires in a whole region you can work in.
 # "As a fully remote employer" describes the company. It does not outweigh the office label of the job.
-_REMOTE_COMPANY = re.compile(r"\b(?:an?|our) (?:fully |100% |truly )?remote(?:-first)?,?(?: [\w-]+)? (?:employer|company|organi[sz]ation|team)\b", re.I)
+_REMOTE_COMPANY = re.compile(
+    r"\b(?:an?|our) (?:fully |100% |truly )?remote(?:-first)?,?(?: [\w-]+)? (?:employer|company|organi[sz]ation)\b"
+    r"|\b(?:we['’]re|we are) a (?:fully |100% |truly )?remote(?:-first)?,?(?: [\w-]+)? team\b", re.I)
 REGION_WORK = (re.compile(
     r'\b(?:work(?:ing)? (?:from|in|within)|(?:based|located|residing|living) (?:in|within|anywhere in)|reside in'
     r'|(?:candidates|applicants) (?:from|in|based in|across)|hir(?:e|ing) (?:in|across))\b[^.\n]{0,40}\b(?:'
@@ -343,6 +345,15 @@ def remote_offered(job, loc, arrangement=''):
                 or REMOTE_LABEL.search(job.get('title') or '') or REMOTE_PLACE.search(loc) or REMOTE_TEXT.search(text))
 
 
+def mentions_remote(job, loc, arrangement=''):
+    """Any word of remote work in the posting. A job at home stays in view for it, even under a hybrid label."""
+    # A job site lists other jobs under the posting, with their own remote labels.
+    body = re.split(r'(?m)^[ \t]*(?:More|Similar|Related|Other) jobs\b.{0,40}$', job.get('body') or '')[0]
+    job = dict(job, body=body)
+    text = _REMOTE_COMPANY.sub(' ', _OTHER_REMOTE.sub(' ', rules.strip(body)))
+    return remote_offered(job, loc, arrangement) or bool(REMOTE_TEXT.search(text))
+
+
 def marked_remote(job, loc, arrangement=''):
     """The posting itself marks this job remote, and no label asks for an office."""
     if wants_office(loc) or arrangement == 'onsite':
@@ -462,7 +473,7 @@ def decide(job, value, shared):
                       reason=f'Remote job in {shown}, a place on your list.'
                              + (' Verify role and seniority.' if level == 'check' else ''))
     elif state == 'home' and bucket == 'check' and wants_office(loc) and (
-            value.get('arrangement') == 'onsite' or not remote_offered(job, loc, value.get('arrangement') or '')):
+            value.get('arrangement') == 'onsite' or not mentions_remote(job, loc, value.get('arrangement') or '')):
         change = dict(bucket='onsite', location_eligible='yes', arrangement='onsite', category='On-site / hybrid',
                       reason=f'Located in {shown}. The posting asks for work at the office.')
     elif state == 'home' and bucket == 'check' and value['location_eligible'] != 'yes':
