@@ -5,6 +5,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
@@ -500,11 +501,17 @@ class VerificationOrderTests(unittest.TestCase):
 
     def test_the_link_check_stops_when_the_chrome_session_is_gone(self):
         failing = set()
+        answered, all_live = set(), threading.Event()
 
         class Worker(self.Worker):
             def request(_self, value):
                 if value["url"] in failing:
+                    # On a busy computer, a live row could answer after many failing ones.
+                    all_live.wait(5)
                     raise OSError("link not checked: " + verify.chrome_bridge.NO_CALLS)
+                answered.add(value["url"])
+                if len(answered) == 10:
+                    all_live.set()
                 return "live", value["url"], None
 
         def checked():

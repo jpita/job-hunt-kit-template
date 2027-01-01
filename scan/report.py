@@ -439,7 +439,7 @@ APPLIED_BEFORE = "Check application history: previously applied at this company"
 def marks_finder(marks):
     """The mark that decides for a link. Yours covers the posting, a filter verdict covers the link."""
     marks_by_job, marks_by_link = {}, {}
-    # A mark you made beats a filter verdict, and a newer mark beats an older one.
+    # A mark you made beats every review. Of the rest, the newest one decides.
     def weight(mark):
         return (mark.get("state") in ("applied", "wont"), mark.get("date", ""), feedback.is_handled(mark))
 
@@ -452,7 +452,9 @@ def marks_finder(marks):
         alias = marks_by_job.get(job_identity(url)) or {}
         if alias.get("state") not in ("applied", "wont"):
             alias = marks_by_link.get(link_identity(url)) or {}
-        return alias if feedback.is_handled(alias) else (marks.get(url) or alias)
+        own = marks.get(url)
+        # A newer review of another spelling also ends an older filter verdict on this one.
+        return alias if feedback.is_handled(alias) or feedback.is_handled(own) else (own or alias)
 
     return find
 

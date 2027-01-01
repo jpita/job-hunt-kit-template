@@ -238,6 +238,22 @@ class SameJobTests(HolesCase):
         yours = {old: dict(closed, state="wont"), new: glance}
         self.assertEqual("wont", report.marks_finder(yours)(new)["state"])
 
+    def test_a_newer_review_ends_an_older_filter_when_the_board_goes_back_to_the_old_spelling(self):
+        old, new = (f"https://jobs.ashbyhq.com/{name}/{UUID}" for name in ("acme", "Acme"))
+        self.write_board({new: listing(closed="2026-12-20"), old: listing()})
+        marks.save({old: dict(verdict="", state="luna_filtered", note="Wrong country", date="2026-10-19"),
+                    new: dict(verdict="", state="", note="Worth a glance", date="2026-12-16")})
+        self.assertEqual([(r["url"], r["state"], r["bucket"]) for r in report.load(dashboard=True)], [(old, "", "clean")])
+
+    def test_a_rating_does_not_bring_back_a_filtered_job(self):
+        old, new = (f"https://jobs.ashbyhq.com/{name}/{UUID}" for name in ("acme", "Acme"))
+        self.write_board({old: listing(closed="2026-12-20"), new: listing()})
+        marks.save({old: dict(verdict="", state="luna_filtered", note="Wrong country", date="2026-10-19")})
+        marks.set_fields(new, verdict="bad", note="pays too little")
+        self.assertEqual([(r["url"], r["state"]) for r in report.load(dashboard=True)], [(new, "luna_filtered")])
+        marks.set_fields(new, by_review=True, note="Worth a glance")
+        self.assertEqual([(r["url"], r["state"]) for r in report.load(dashboard=True)], [(new, "")])
+
     def test_a_filter_verdict_on_another_link_does_not_hide_the_job(self):
         board, site = "https://boards.greenhouse.io/acme/jobs/6146737004", "https://acme.example/jobs?gh_jid=6146737004"
         self.write_board({board: listing(), site: listing()})
