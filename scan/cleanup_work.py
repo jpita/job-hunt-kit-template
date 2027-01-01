@@ -93,6 +93,7 @@ def prune_old(apply, cutoff):
     for path in state.glob('board-seen.json.backup-*'):
         if path.stat().st_mtime < cutoff:
             targets.append(path)
+    targets += [path for path in (work / 'old-links').glob('*.json.gz') if path.stat().st_mtime < cutoff]
     checks = work / 'agent-checks'
     if checks.is_dir():
         for folder in checks.iterdir():

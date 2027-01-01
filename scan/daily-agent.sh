@@ -114,6 +114,9 @@ cd "$SCAN_DIR" || exit 1
 # Close the tabs of sessions that an earlier run left behind.
 step 60 chrome_tabs.py --sweep >>"$PUMP_LOG" 2>&1 || true
 
+# Old links go before the snapshot, so a job that comes back in this run is reviewed in this run.
+step 600 old_links.py --apply >>"$STATE/old-links.log" 2>&1 || fail
+
 # Steps without a browser first, so the Chrome session is not kept idle.
 # Private sources: every me/sources/*.py writes STATE/sources/<name>.json.
 for source in "$ME"/sources/*.py; do
