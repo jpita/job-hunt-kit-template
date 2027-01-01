@@ -2,6 +2,7 @@
 import datetime
 import gzip
 import json
+import sys
 import unittest
 from unittest import mock
 
@@ -33,9 +34,11 @@ class OldLinks(unittest.TestCase):
         for path in folder.rglob('*'):
             if path.is_file():
                 path.unlink()
-        patch = mock.patch.object(old_links, 'DAYS', 30)
-        patch.start()
-        self.addCleanup(patch.stop)
+        # Imports inside the scanner must find the modules loaded above, not your own profile.
+        for patch in (mock.patch.object(old_links, 'DAYS', 30),
+                      mock.patch.dict(sys.modules, config=report.config, report=report, bodies=bodies)):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def save(self, found, board=None, google=()):
         marks.F.write_text(json.dumps(found))

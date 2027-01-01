@@ -14,7 +14,8 @@ import unittest
 from http.client import HTTPConnection
 from unittest import mock
 
-from test_report_holes import HolesCase, listing, marks, report, rule_reports, serve
+import scan_fixture
+from test_report_holes import HolesCase, listing, marks, report, rule_reports, scan_agent_state, serve
 
 WATCHED = list(serve.WATCH)
 
@@ -233,6 +234,32 @@ class SameJobTests(HolesCase):
         marks.set_fields(site, state="luna_filtered")
         self.assertEqual([(r["url"], r["state"]) for r in report.load(dashboard=True)], [(board, "")])
 
+    def test_a_new_link_on_the_board_keeps_the_open_job_on_the_page(self):
+        scan = scan_fixture.load("scan")
+        today = report.datetime.date.today().isoformat()
+        job = dict(listing(company="acme"), src="greenhouse")
+        for old, new in (
+                ("https://boards.greenhouse.io/acme/jobs/6146737004", "https://job-boards.greenhouse.io/acme/jobs/6146737004"),
+                ("https://acme.example/jobs?gh_jid=6146737004", "https://acme.example/careers/open-roles?gh_jid=6146737004")):
+            seen = {old: {**job, "last_seen": "2026-12-25"}, new: {**job, "last_seen": today}}
+            self.assertEqual(scan.close_missing(seen, {("greenhouse", "acme")}, today), ([old], []))
+            self.write_board(seen)
+            self.assertEqual([(r["url"], r["bucket"], r["variants"]) for r in report.load(dashboard=True)],
+                             [(new, "clean", [old])])
+            for state in ("wont", "applied"):
+                with self.subTest(new=new, state=state):
+                    marks.F.unlink(missing_ok=True)
+                    marks.set_fields(old, state=state)
+                    self.assertEqual([r["state"] for r in report.load(dashboard=True)], [state])
+            marks.F.unlink()
+
+    def test_a_link_from_a_search_does_not_open_a_job_that_its_board_closed(self):
+        board, found = "https://boards.greenhouse.io/acme/jobs/6146737004", "https://acme.example/jobs?gh_jid=6146737004"
+        self.write_board({board: listing(company="acme", closed="2026-12-30")})
+        self.google.write_text(json.dumps([dict(
+            url=found, company="acme", title="Senior Quality Engineer", bucket="clean", hard=[], soft=[], first_seen="2026-12-01")]))
+        self.assertEqual([(r["url"], r["bucket"]) for r in report.load(dashboard=True)], [(board, "closed")])
+
     def test_an_application_holds_when_the_company_name_is_spelled_with_spaces(self):
         self.write_board({"https://a.example/1": listing(company="Torc Robotics"),
                           "https://b.example/2": listing(company="torcrobotics")})
@@ -444,6 +471,18 @@ class ClickTests(HolesCase):
         rule_reports.load.return_value = []
         serve._pages.clear()
         self.assertEqual(self.place(url), before)
+
+    def test_a_reported_job_leaves_awaiting_review(self):
+        url = "https://a.example/4"
+        scan_agent_state.F.write_text(json.dumps({url: {"stage": "review"}}))
+        report.main()
+        self.assertEqual(self.place(url), [("OUT.html", "awaiting")])
+        rule_reports.load.return_value = [dict(url=url, note="hiring in India only", open=True)]
+        serve._pages.clear()
+        self.assertEqual(self.place(url), [("OUT.html", "reported")])
+        report.main()
+        serve._pages.clear()
+        self.assertEqual(self.place(url), [("OUT.html", "reported")])
 
     def test_the_page_is_newer_than_the_marks_on_it(self):
         self.click("https://a.example/4", "wont")

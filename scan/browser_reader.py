@@ -54,7 +54,9 @@ class IncompletePage(ValueError):
 
 
 def page_url(row):
-    return posting_url(row.get('alt_url') or row['url'])
+    link = row.get('alt_url') or ''
+    # The frame page of a Greenhouse job can have the form without the job text.
+    return posting_url(row['url'] if not link or urlsplit(link).path == '/embed/job_app' else link)
 
 
 def ask_ahead(row):

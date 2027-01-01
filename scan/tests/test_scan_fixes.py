@@ -15,9 +15,9 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import scan_fixture
 
-(agent, bodies, chrome_bridge, config, google_scan, judge, marks, notify, page_read, rank, report,
+(agent, bodies, browser_reader, chrome_bridge, config, google_scan, judge, marks, notify, page_read, rank, report,
  review_decisions, rules, runlog, scan, serve, storage, verify) = scan_fixture.load(
-    "scan_agent", "bodies", "chrome_bridge", "config", "google_scan", "judge", "marks", "notify",
+    "scan_agent", "bodies", "browser_reader", "chrome_bridge", "config", "google_scan", "judge", "marks", "notify",
     "page_read", "rank", "report", "review_decisions", "rules", "runlog", "scan", "serve", "storage", "verify")
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -66,6 +66,25 @@ class LinkTests(unittest.TestCase):
             with self.subTest(final=final), \
                  mock.patch.object(google_scan, "page_state", return_value=(200, final, "<title>Role</title>", "")):
                 self.assertEqual(verify.link_works("https://example.com/careers?gh_jid=1234567", "1234567"), works)
+
+    def test_a_greenhouse_frame_link_is_checked_by_the_page_that_it_opens(self):
+        frame = "https://job-boards.greenhouse.io/embed/job_app"
+        job = (200, frame, "<title>Job Application for Senior QA Engineer at Example</title>", "")
+        for answer, link in ((job, frame + "?for=example&token=1234567"),
+                             ((200, "https://job-boards.greenhouse.io/embed/job_board", "<title>Jobs at Example</title>", ""), ""),
+                             ((200, frame, "<title>Jobs at Example</title>", ""), "")):
+            def page_state(url, answer=answer):
+                return answer if "/embed/" in url else (200, "https://example.com/careers", "<title>Careers</title>", "")
+            with self.subTest(link=link), mock.patch.object(google_scan, "page_state", side_effect=page_state):
+                self.assertEqual(verify.working_link(
+                    "greenhouse", "example", "1234567", "https://example.com/careers?gh_jid=1234567"), link)
+
+    def test_a_review_does_not_read_a_greenhouse_frame_link(self):
+        url = "https://example.com/careers?gh_jid=1234567"
+        for other, page in (("https://job-boards.greenhouse.io/embed/job_app?for=example&token=1234567", url),
+                            ("https://job-boards.greenhouse.io/example/jobs/1234567",
+                             "https://job-boards.greenhouse.io/example/jobs/1234567"), ("", url)):
+            self.assertEqual(browser_reader.page_url({"url": url, "alt_url": other}), page)
 
 
 class StateTests(unittest.TestCase):
