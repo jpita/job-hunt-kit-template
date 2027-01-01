@@ -190,6 +190,8 @@ class FindTests(unittest.TestCase):
         for url, body, place in (
                 ("https://job-boards.greenhouse.io/a/jobs/1", "Back to jobs\nQA Engineer\nCambridge, UK\nStart your application\nText", "Cambridge, UK"),
                 ("https://a.breezy.hr/p/1", "Company\nQA Engineer\nSingapore, SGFull-Time\nJob Openings\nText", "Singapore, SG"),
+                ("https://a.breezy.hr/p/2", "QA at Acme\nKaunas, LTFull-TimeLithuania€3,500 / Month\nJob OpeningsQA at Acme\nText", "Kaunas, LT"),
+                ("https://a.breezy.hr/p/3", "QA at Acme\nEngineeringFull-Time\nJob OpeningsQA at Acme\nText", ""),
                 ("https://a.recruitee.com/o/1", "Jobs\nQA Engineer\nRemote\nCork, Munster, Ireland\nJob details", "Remote / Cork, Munster, Ireland"),
                 ("https://a.recruitee.com/o/1", "QA Engineer\nZdalnie\nKraków, małopolskie, Polska\nOpis", "Remote / Kraków, małopolskie, Polska"),
                 ("https://a.teamtailor.com/jobs/1", "Share page\nSAAS · CIO · BUDAPEST\nQA Engineer\nText", "Budapest"),

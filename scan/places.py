@@ -15,7 +15,7 @@ import rules
 # The posting names a place on your list and also restricts hiring. Only you can settle that.
 DISPUTED = 'Hiring scope may include an eligible location. Check the restriction.'
 # Raise it when a rule changes, so the saved reviews get the new rules once.
-VERSION = 4
+VERSION = 5
 REMOTE, OFFICE = 'Remote', 'Hybrid'
 names_place = rules.names_place
 _REMOTE_WORD, _OFFICE_WORD = rules.REMOTE_WORD, rules.OFFICE_WORD
@@ -244,7 +244,13 @@ def _known_site(url, title, body):
         return _labelled(header[1], header[2]) if header else ''
     if host.endswith('.breezy.hr'):
         header = re.search(r'\n([^\n]{3,80}?) [-–] (' + _OFFICE_WORD + '|' + _REMOTE_WORD + r')\b', text[:800], re.I)
-        return _labelled(header[1], header[2]) if header else ''
+        if header:
+            return _labelled(header[1], header[2])
+        # "Kaunas, LTFull-TimeLithuania" stands right above "Job OpeningsTest Engineer".
+        place = _first(r'\n([^\n]{2,160})\nJob Openings', text[:800])
+        kind = _JOB_TYPE.search(place)
+        place = clean(place[:kind.start()] if kind else place)
+        return place if known(place) else ''
     lines = text.split('\n')
     if len(lines) > 1 and len(lines[0]) > 8 and (title or '').casefold().startswith(lines[0].casefold()) and len(lines[1]) < 80:
         second = clean(lines[1])
