@@ -76,9 +76,10 @@ GOOGLE_SALARY_EXCLUSIONS = ""
 # (page url, host of its job links, regex of a job link path, short name).
 LISTING_CARDS = []
 
-# LinkedIn Jobs and hiring posts, read in the signed-in Chrome profile.
+# LinkedIn Jobs, read in the signed-in Chrome profile.
 LINKEDIN_SCAN = False
 LINKEDIN_SEARCHES = []        # LinkedIn job search URLs
+LINKEDIN_FEED = False         # also read hiring posts in the feed; clicks "Embed this post" on a post
 LINKEDIN_FEED_MATCH = ""      # what counts as a hiring post, in plain words
 LINKEDIN_LANGUAGE = "English"
 

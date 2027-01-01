@@ -162,6 +162,7 @@ def linkedin_feed():
     import linkedin_scan
 
     enabled('LINKEDIN_SCAN')
+    enabled('LINKEDIN_FEED')
     result = linkedin_scan.read_feed()
     if result['status'] != 'ok' or not result['items']:
         raise ValueError(f'{result["status"]}; {len(result["items"])} feed posts parsed')
