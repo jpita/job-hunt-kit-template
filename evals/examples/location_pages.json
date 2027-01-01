@@ -455,5 +455,22 @@
    "arrangement": "onsite",
    "reason": "The posting requires the candidate to be in greater Vancouver, BC, outside the accepted hiring scope, and describes in-person interactions. It is a software test automation role."
   }
+ },
+ {
+  "id": "gritmind-kaunas",
+  "url": "https://gritmind.breezy.hr/p/aa8924f098e701-test-engineer",
+  "title": "Test Engineer at gritmind",
+  "read_on": "2027-01-01",
+  "expected": "wrong place",
+  "why": "office job in Kaunas. The place, job type and country share one line",
+  "page": "Test Engineer\nKaunas, LTFull-TimeLithuania€3,500 – €5,000 / Month\nJob OpeningsTest Engineer\nApply To Position\nTest engineer\nWhere natural & artificial intelligence meet - we are a consulting company that specializes in product development, data as a product, infrastructure as code, and AI readiness.\nWe research, design, test, and ship category leading software for mid-market and large enterprises in financial services, manufacturing, logistics, and technology.\nResponsibilities:\nExecute test plans and test cases based on software requirements and technical specifications;\nPerform functional, non-functional testing activities;\nIdentify, document, and track defects using appropriate tools and methodologies;\nCollaborate closely with the team to understand the architecture and domain of the project;\nParticipate in the review and analysis of requirements and design;\nContribute to improving the QA process and practices;\nStay informed about emerging trends and technologies in software testing.\nRequirements:\nFrom 2 years experience in demonstrating effective testing practices with a focus on quality;\nGood understanding of the software development life cycle and software testing life cycle;\nFamiliarity with test management tools (e.g., JIRA or equivalent);\nExposure to test automation tools and frameworks;\nStrong attention to detail and commitment to quality;\nWillingness to learn and adapt to new technologies and frameworks;\nExperience working in Agile development environments;\nProficient communication skills in English.\nWe offer:\nMeaningful Work: Acting with purpose means that every task and project has a clear objective and contributes directly to the team’s success;\nFocus on Results: employees are recognized and rewarded for their contributions to actual achievements;\nHigh Standards: Setting a high bar and striving for excellence fosters a culture of continuous improvement;\nOpen Communication: Speaking the truth and communicating openly create an environment of trust and transparency. We invite to feel comfortable sharing ideas, giving feedback, and addressing challenges openly, leading to stronger collaboration and problem-solving;\nSimplicity: Keeping things simple eliminates unnecessary complexity and streamlines processes. This allows us to focus time and energy on what truly matters;\nOpportunities for Growth: Opportunities for career advancement and personal development within the team with leading market competencies.\nGross salary from 3500 EUR – 5000 EUR month (depending on your experience).\nWe invite You to join intentionally small, senior teams. We strongly believe that values – driven environment can offer a fulfilling and rewarding experience, where every team member is empowered to do their best work, collaborate effectively, and contribute to the team’s success.\nPowered bybreezy",
+  "role": "yes",
+  "answer": {
+   "bucket": "country",
+   "location_eligible": "no",
+   "software_qa": "yes",
+   "arrangement": "unclear",
+   "reason": "Software testing role; the posting lists Kaunas, Lithuania and offers no remote work."
+  }
  }
 ]

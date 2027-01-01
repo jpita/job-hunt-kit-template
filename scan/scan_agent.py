@@ -84,7 +84,7 @@ NO_QUOTE = 'Exclusion lacked a verified posting quote.'
 # The reason of a removed rule that put a rejected role back on the list for words like "test automation".
 ROLE_OVERRIDE = 'Role title and required tools conflict with the exclusion.'
 # Raise it when guard_exclusion accepts more quotes, so the jobs the older check turned down are judged again.
-QUOTE_RULE = 4
+QUOTE_RULE = 5
 SAVED_TEXT = 'saved text'
 LIMIT = re.compile(r"you.ve hit your .*limit|usage limit|rate limit", re.I)
 
