@@ -184,6 +184,24 @@ class OldLinks(unittest.TestCase):
                     old_links.remove(TODAY, apply=True)
                 self.assertEqual(before, {file: file.read_bytes() for file in report.HERE.rglob('*') if file.is_file()})
 
+    def test_one_bad_mark_stops_the_cleanup(self):
+        self.fill()
+        marks.F.write_text(json.dumps({**json.loads(marks.F.read_text()), link('bad'): None}))
+        with self.assertRaises(ValueError):
+            old_links.remove(TODAY, apply=True)
+        self.assertEqual({link('old'), link('mine')}, set(json.loads(report.BOARD.read_text())))
+
+    def test_a_click_is_kept_when_the_page_build_fails(self):
+        self.fill()
+
+        def build():
+            marks.set_fields(link('old'), row=dict(company='acme', title='QA'), state='wont')
+            raise OSError('no space')
+        with mock.patch.object(report, 'main', side_effect=build), self.assertRaises(OSError):
+            old_links.remove(TODAY, apply=True)
+        self.assertEqual({True}, set(self.everywhere(link('old')).values()))
+        self.assertEqual({link('old'), link('mine')}, set(marks.read()))
+
     def test_open_jobs_wait_their_turn_after_weeks_without_a_scan(self):
         found = {link(f'open{n}'): mark() for n in range(5)}
         self.save(found, {url: row(last_seen='2026-12-05') for url in found})

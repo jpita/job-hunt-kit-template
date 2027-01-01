@@ -53,6 +53,8 @@ def check():
     for path, empty in ((marks.F, {}), (rule_reports.F, []), (scan_agent_state.F, {}),
                         *((path, {}) for path in (report.HERE / 'sources').glob('*.json'))):
         read(path, empty)
+    if not all(isinstance(mark, (str, dict)) for mark in read(marks.F, {}).values()):
+        raise ValueError(f'{marks.F.name} is not as expected')
     if report.LINKEDIN:
         import linkedin_scan
         read(linkedin_scan.CACHE, {})
@@ -141,9 +143,13 @@ def remove(today, apply=False):
         dict(taken, marks={url: found[url] for url in old & set(found)})).encode()))
     write(left)
     # The page shows the saved rows with the live marks. Without this build, a removed mark would show its job again.
-    report.main()
+    failed = None
+    try:
+        report.main()
+    except Exception as error:
+        failed = error
     with marks.locked(), rule_reports.locked():
-        read(marks.F, {})
+        check()
         now = marks.read()
         # You can click on a job while this runs. That job gets its records back.
         touched = {url for url in {*now, *found} if now.get(url) != found.get(url)}
@@ -152,6 +158,8 @@ def remove(today, apply=False):
         back = {url for url in old if names(url) & keep}
         if back:
             put_back(taken, back)
+        if failed:
+            raise failed
         marks.save({url: mark for url, mark in now.items() if url not in old - back})
     if back:
         report.main()
