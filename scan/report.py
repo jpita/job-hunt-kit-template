@@ -754,7 +754,12 @@ def one_per_posting(rows):
         found.setdefault(job_identity(r['url']), []).append(r)
     out = []
     for same in found.values():
-        same.sort(key=lambda r: (r.get('state') not in ('applied', 'wont'), r.get('state') == 'luna_filtered', r['bucket'] == 'failed', bool(r.get('agent_pending')),
+        # A board can give an open job a new link. Its old link is closed and says nothing about the job.
+        listed = [r for r in same if not r.get('closed') and r['bucket'] != 'failed']
+        on_board = any('boards' in r['sources'] for r in listed)
+        replaced = {r['url'] for r in same if r.get('closed') and listed and (on_board or 'boards' not in r['sources'])}
+        same.sort(key=lambda r: (r.get('state') not in ('applied', 'wont'), r.get('state') == 'luna_filtered',
+                                 r['url'] in replaced, r['bucket'] == 'failed', bool(r.get('agent_pending')),
                                  'boards' not in r['sources'], len(r['url'])))
         head = same[0]
         if len(same) > 1:
@@ -1142,7 +1147,8 @@ def render(rows, today, sections=None, aside=True, started=0):
     rows = one_section(rows)
 
     rows = [r for r in rows if not is_jobgether(r)]
-    waiting = [r for r in rows if r.get('agent_pending')
+    # A job that you reported waits for a rules fix, so it leaves this list too.
+    waiting = [r for r in rows if r.get('agent_pending') and r['bucket'] != 'reported'
                and r.get('state') not in ('applied', 'wont')]
     waiting_urls = {r['url'] for r in waiting}
     if not aside:

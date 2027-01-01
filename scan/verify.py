@@ -33,6 +33,8 @@ HERE = config.STATE
 RESULTS = HERE / "link-checks.json"
 
 GH_JID = re.compile(r"[?&]gh_jid=(\d+)")
+# The page of a Greenhouse job that an employer shows in a frame.
+EMBED = "/embed/job_app"
 PATH_ID = re.compile(r"/(?:jobs/)?([0-9a-f]{8}-[0-9a-f-]+|\d{4,})(?:[/?#]|$)")
 
 
@@ -72,6 +74,9 @@ def link_works(url, jid):
     # only in the page data.
     if "error=true" in final or re.search(r'"posting"\s*:\s*null', page):
         return False
+    if urlsplit(url).path == EMBED:
+        # Chrome gives this address without its job id. A removed job opens the list of jobs instead.
+        return urlsplit(final).path == EMBED and "<title>Job Application for " in page
     return jid in final
 
 
@@ -92,7 +97,7 @@ def working_link(src, slug, jid, current):
         return current
     if src == "greenhouse":
         tries = [f"https://job-boards.greenhouse.io/{slug}/jobs/{jid}",
-                 f"https://job-boards.greenhouse.io/embed/job_app?for={slug}&token={jid}"]
+                 f"https://job-boards.greenhouse.io{EMBED}?for={slug}&token={jid}"]
     elif src == "lever":
         tries = [f"https://jobs.lever.co/{slug}/{jid}"]
     else:
