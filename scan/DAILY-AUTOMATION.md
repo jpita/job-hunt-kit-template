@@ -5,7 +5,7 @@ All state and output is in `me/scan/`.
 
 ## Steps
 
-1. Private `me/sources/*.py`, then `scan_agent.py --snapshot` when the classify skill is present.
+1. `old_links.py --apply` if `KEEP_LINKS_DAYS` is set, then private `me/sources/*.py`, then `scan_agent.py --snapshot` when the classify skill is present.
 2. `discover.py` and `scan.py --slice`. No browser.
 3. `claude_login.py` reads `claude auth status` and records a `login` run.
 4. `linkedin_scan.py` if `LINKEDIN_SCAN` is on. It uses the signed-in Chrome profile. It reads the feed only if `LINKEDIN_FEED` is on.
@@ -14,6 +14,13 @@ All state and output is in `me/scan/`.
    - With the job-classify skill at `CLASSIFY_SKILL`: `scan_agent.py --since`.
    - Without it: `scan_agent.py review`.
 7. `report.py`, `notify.py`, the daily record, then `cleanup_work.py`.
+
+`old_links.py` removes a link with its saved review and page text, `KEEP_LINKS_DAYS` days after it was saved.
+
+- Links that you marked, rated or reported stay.
+- At most 100 links that are still advertised go in one run, because each can come back and need a review.
+- A copy of the removed records is in `me/scan/work/old-links/` for seven days, then in the Trash.
+- `python3 scan/old_links.py` only counts.
 
 A few hours later `watchdog.py` shows a Mac notification if today's run is missing or failed. Rerun with `scan/daily-agent.sh`.
 
