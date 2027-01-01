@@ -155,11 +155,14 @@ class SettledPlaceTests(unittest.TestCase):
 
     def test_an_office_job_at_home_is_not_a_wrong_country(self):
         self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", "Test the product.", "onsite"), "onsite")
+        self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", "Test the product."), "onsite")
+        self.assertEqual(self.decide("Hybrid / São Paulo, Brazil", "You can work remotely from anywhere in Brazil."), "check")
         self.assertEqual(self.decide("São Paulo, Brazil", "Test the product.", "onsite"), "check")
 
     def test_a_remote_choice_in_the_location_line_counts_under_a_hybrid_label(self):
         self.assertEqual(self.decide("Hybrid / Santa Clara, CA", "Location: Santa Clara, CA / Remote, US. Test the product."), "check")
         self.assertEqual(self.decide("Hybrid / Santa Clara, CA", "Location: Santa Clara, CA. Test the product."), "country")
+        self.assertEqual(self.decide("Hybrid / Santa Clara, CA", "As a fully remote employer, we pay local rates."), "country")
 
 
 class FindTests(unittest.TestCase):
