@@ -402,11 +402,12 @@ COUNTRY_QUOTE = re.compile(
     r'|\b(?:US|USA|UK|Canada|United States|Germany|India)[ -]only\b'
     r'|\bnot based in\b.{0,80}\bnot a fit\b'
     r'|\breside in one of the following\b|\blocals only\b|\b(?:necessary|required|need) to live\b', re.I)
-# The sentence says where the person hired lives or works, not where the customers or the offices are.
+# The sentence says where the person hired lives or works, not where the customers or the offices are,
+# and not what people in one country are paid.
 ABOUT_YOU = re.compile(
     r'\b(?:located|based|resid\w+|live|living|candidates?|applicants?|hir(?:e|es|ing)|eligible|authori[sz]\w+|open to|remote\w*'
     r'|work(?:ing)? (?:from|in|within)|(?:role|position|job|contract) (?:is|in)|relocat\w+)\b', re.I)
-ABOUT_OTHERS = re.compile(r'\b(?:customers?|clients?|users?|offices|headquarter\w*|founded)\b', re.I)
+ABOUT_OTHERS = re.compile(r'\b(?:customers?|clients?|users?|offices|headquarter\w*|founded)\b|' + rules.PAY_CONTEXT.pattern, re.I)
 # A posting states the work arrangement as a one or two word label.
 ONSITE_LABEL = re.compile(r'\b(?:hybrid|h[íi]brid[oa]|on[- ]?site|presencial|in[- ]office)\b', re.I)
 
@@ -436,10 +437,18 @@ def foreign_place(job, value, quotes):
     if value.get('arrangement') != 'remote' and not (value.get('arrangement') != 'onsite' and places.remote_offered(job, loc)):
         if places.names_place(loc):
             return places.known(loc) and not rules.location_allowed(loc)
+    return any(len(quote.split()) >= 6 and ABOUT_YOU.search(quote) and not ABOUT_OTHERS.search(quote)
+               and hires_abroad(quote) for quote in quotes)
+
+
+def hires_abroad(quote):
+    """The sentence names a country or city abroad, and no place where a remote job is valid for you."""
     # "Anywhere in Canada" is Canada, and the word "us" is not the United States.
-    named = [re.sub(r'\b(?:[Aa]nywhere (?:in|within) |us\b)', '', quote) for quote in quotes
-             if len(quote.split()) >= 6 and ABOUT_YOU.search(quote) and not ABOUT_OTHERS.search(quote)]
-    return any(places.known(quote) and not rules.location_allowed(quote, remote=True) for quote in named)
+    quote = re.sub(r'\b(?:[Aa]nywhere (?:in|within) |us\b)', '', quote)
+    code = rules.remote_country(quote)
+    return bool((rules.COUNTRY_RX.search(quote) or rules.PLACE_RX.search(quote))
+                and not rules.location_allowed(quote, remote=True)
+                and not (code and not places.locked_to(quote, rules.REMOTE_COUNTRIES[code])))
 
 
 def guard_exclusion(job, value):

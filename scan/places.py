@@ -411,7 +411,8 @@ def settle(job, row=None, arrangement=''):
 
 
 # The western half of North America. Nobody lives there and in a place on the usual lists at the same time.
-_FAR_ZONE = re.compile(r'\b(?:must|need to|required to) be (?:located|based) in (?:the |a )?(?:PST|PT|PDT|MST|MT|Pacific|Mountain)\b(?: ?(?:/|or|and) ?(?:PST|PT|PDT|MST|MT|Pacific|Mountain)\b)? time ?zones?\b'
+_FAR_ZONE = re.compile(r"(?<!not )(?<!n't )(?<!n’t )(?<!never )"
+                       r'\b(?:must|need to|required to) be (?:located|based) in (?:the |a )?(?:PST|PT|PDT|MST|MT|Pacific|Mountain)\b(?: ?(?:/|or|and) ?(?:PST|PT|PDT|MST|MT|Pacific|Mountain)\b)? time ?zones?\b'
                        r'(?! ?(?:/|,|or\b|and\b) ?(?:the )?(?:[ECA][SD]?T|Eastern|Central|Atlantic|GMT|UTC|CET|BRT)\b)', re.I)
 
 

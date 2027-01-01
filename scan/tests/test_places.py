@@ -148,6 +148,7 @@ class SettledPlaceTests(unittest.TestCase):
         self.assertEqual(self.decide("Remote / Boston", "Must be based in the Pacific time zone."), "country")
         for loc, body in (("Remote / Boston", "Must be located in the PST or EST time zone."),
                           ("Remote / Boston", "Must be located in the Pacific or Eastern time zone."),
+                          ("Remote / Boston", "You do not need to be located in the Pacific time zone."),
                           ("Remote / Boston", "You overlap with the PST time zone."), ("Remote / Boston", "Must be located in the EST time zone."),
                           ("Remote / Brazil", "Must be located in the PST/MST timezone.")):
             self.assertNotEqual(self.decide(loc, body), "country")
