@@ -89,6 +89,12 @@ class LinkSpellingTests(HolesCase):
                       self.CLEAN + "?utm_source=x",
                       self.CLEAN.replace("Natixis", "natixis")):
             self.assertEqual(report.job_identity(other), report.job_identity(self.CLEAN), other)
+        page = "https://a.example/careers/8238502003"
+        for other in (page + "?gh_jid=8238502003", page + "/", "https://boards.greenhouse.io/a/jobs/8238502003"):
+            self.assertEqual(report.job_identity(other), report.job_identity(page), other)
+        for other in ("https://a.example/careers/8238502004", "https://a.example/careers/82385020",
+                      "https://a.example/blog/8238502003", "https://www.linkedin.com/jobs/view/8238502003/"):
+            self.assertNotEqual(report.job_identity(other), report.job_identity(page), other)
         self.assertNotEqual(report.job_identity("https://a.example/jobs?gh_jid=1"),
                             report.job_identity("https://a.example/jobs?gh_jid=2"))
         self.assertNotEqual(report.job_identity("https://a.example/careers#/job/1"),

@@ -256,6 +256,8 @@ POSTING_IDS = [(site, re.compile(pattern, re.I)) for site, pattern in (
     ("workday", r"https?://([^/]+\.myworkdayjobs\.com)/(?:[^/?#]+/)*job/(?:[^/?#]+/)*[^/?#_]*_([^/?#]*\d[^/?#]*)/?(?:[?#]|$)"),
     ("gupy", r"https?://([^/]+\.gupy\.io)/jobs/(\d+)"),
     ("linkedin", r"https?://(?:[^/]+\.)?linkedin\.com/jobs/view/(?:[^/?#]*-)?(\d{6,})(?:[/?#]|$)"),
+    # A company page of a Greenhouse job, with the gh_jid part of its link left out.
+    ("greenhouse", r"https?://[^/?#]+/(?:[^?#]+/)?(?:careers|jobs?)/(\d{10})/?(?:[?#]|$)"),
 )]
 GUPY_LINK = re.compile(r"https?://([^/]+\.gupy\.io)/job/([\w-]+)", re.I)
 
